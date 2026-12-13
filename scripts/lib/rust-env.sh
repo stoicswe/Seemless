@@ -26,10 +26,14 @@ seemless_find_rustup_bin() {
     candidates+=("$(brew --prefix rustup 2>/dev/null)/bin")
   fi
   for dir in "${candidates[@]}"; do
-    # The proxies are links to the rustup binary itself (hard links from the
-    # installer, symlinks from Homebrew), so `-ef` tells a proxy from another
-    # cargo that happens to sit in the same directory.
-    if [[ -x "$dir/rustup" && -x "$dir/cargo" && "$dir/cargo" -ef "$dir/rustup" ]]; then
+    [[ -x "$dir/rustup" && -x "$dir/cargo" ]] || continue
+    # The proxies are links to the rustup binary itself, so `-ef` tells a
+    # proxy from another cargo that happens to sit in the same directory:
+    #   - rustup.rs: links in the same directory;
+    #   - Homebrew: bin/ holds wrapper scripts (env_script_all_files) that
+    #     exec the links in ../libexec/bin.
+    if [[ "$dir/cargo" -ef "$dir/rustup" ]] ||
+       [[ -e "$dir/../libexec/bin/cargo" && "$dir/../libexec/bin/cargo" -ef "$dir/../libexec/bin/rustup" ]]; then
       printf '%s\n' "$dir"
       return 0
     fi

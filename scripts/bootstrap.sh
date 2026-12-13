@@ -56,8 +56,15 @@ ok "performance cores" "$pcores (default vCPU count, docs/02)"
 
 # ---------------------------------------------------------------- M0: required now
 section "Needed now (scaffolding, Swift package, agent logic tests)"
-if xcode-select -p >/dev/null 2>&1 && have xcodebuild; then
-  ok "Xcode" "$(xcodebuild -version 2>/dev/null | head -1) at $(xcode-select -p)"
+devdir="$(xcode-select -p 2>/dev/null || true)"
+if [[ "$devdir" == */CommandLineTools* ]]; then
+  # swift builds kit with the Command Line Tools, but the app needs Xcode:
+  # they lack SwiftUI's macro plugins ("plugin for module 'SwiftUIMacros'
+  # not found"). xcode-select -p honours DEVELOPER_DIR.
+  bad "Xcode" "the selected developer directory is the Command Line Tools ($devdir)" \
+    "export DEVELOPER_DIR=/Applications/<Xcode>.app/Contents/Developer, or: sudo xcode-select -s /Applications/<Xcode>.app" 1
+elif [[ -n "$devdir" ]] && have xcodebuild; then
+  ok "Xcode" "$(xcodebuild -version 2>/dev/null | head -1) at $devdir"
 else
   bad "Xcode" "not found" "install Xcode, then: sudo xcode-select -s /Applications/Xcode.app" 1
 fi

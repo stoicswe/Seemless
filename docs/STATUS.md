@@ -532,15 +532,34 @@ items fixed, CI failure recorded)
   for this project only. A guest-initiated restart (Start ▸ Restart) was
   not separately tested; `vm restart` hits the same `virtio_gpu_reset`
   path.
-- **CI fails on every push** (checked 2026-12-13 with `gh run list`: the
-  runs of 2026-11-24 and 2026-11-28 all failed after ~40 s).
-  `scripts/bootstrap.sh` inside `scripts/check.sh` stops with "1 required
-  tool(s) missing": it reports `rustup not found` on the `macos-26` runner,
-  even though the workflow's rustup step before it passed. Probably the
-  runner's rustup/cargo are not where bootstrap looks (`~/.cargo/bin`).
-  The runner also has Xcode 26.6 / Swift 6.3.3 (this Mac: Swift 6.4.2),
-  lacks meson, llvm@15 and protoc (warnings only), and warns that
-  `actions/checkout@v4` targets the deprecated Node 20. No test has run in CI yet.
+- **CI fix, second round waiting for a push** (2026-12-13). Every run
+  before 3e22e8d failed in `bootstrap.sh` with "rustup not found": GitHub's
+  macOS images install rustup with Homebrew (keg-only, no `~/.cargo/bin`),
+  and every script looked only in `~/.cargo/bin`. Run 49168540260 (3e22e8d)
+  got further: `xcode-27` with Xcode 27.2 / Swift 6.4.2 and the pinned
+  toolchain plus the Windows target worked, but bootstrap said
+  "`/opt/homebrew/opt/rustup/bin/rustup` has no cargo proxy beside it".
+  Homebrew's formula puts wrapper scripts in `bin/` that exec the proxy
+  links in `libexec/bin/` (`env_script_all_files`), so `bin/cargo` is not
+  the same file as `bin/rustup`. The helper now accepts that layout too
+  (uncommitted). Fixes so far:
+  - `scripts/lib/rust-env.sh` finds rustup's proxies in either place and is
+    sourced by `check.sh`, `gen-proto.sh`, `bootstrap.sh` and
+    `guest/tools/build-agent.sh`;
+  - bootstrap checks the Windows target in `guest/agent` (the pinned
+    toolchain), fails when the developer directory is the Command Line
+    Tools (no SwiftUI macro plugins, so the app can't build), and no longer
+    checks `protoc` (not needed since WP4.1);
+  - `ci.yml` runs on `xcode-27` with Xcode 27.2 (`macos-26` only has Xcode
+    26.x / Swift 6.3), `actions/checkout@v5` (Node 24), and
+    `rustup toolchain install --no-self-update`.
+
+  Verified locally: bootstrap passes with a copy of the Homebrew layout
+  (wrapper scripts in `bin/`, proxy links in `libexec/bin/`, no `~/.cargo`)
+  and `cargo test -p windows-model` runs through it. A cargo that is not a
+  proxy is still rejected. `DEVELOPER_DIR=<Xcode 27.3 RC>
+  scripts/check.sh` → "All checks passed" (219 Swift tests, 71 Rust tests,
+  Windows-target check). Not verified: a real GitHub run (needs a push).
 - **Guest pointer shape:** `DisplayClient` receives the guest cursor
   (`SLD_EV_CURSOR`) and `seemlessctl display` prints it, but neither the
   desktop window nor Zen draws it; the Mac pointer is shown.
@@ -675,6 +694,10 @@ Open questions come last.
 - virglrenderer defaults to **D3DMetal** when `NPT_BACKEND` is unset; the
   launcher always sets it (`dxmt` by default).
 - QEMU serves one client per QMP monitor; we run two (owner + controllers).
+- This Mac's `xcode-select` points at the Command Line Tools: kit builds,
+  but the app doesn't (no SwiftUI macro plugins). Run checks with
+  `DEVELOPER_DIR=/Applications/Xcode-27.3.0-Release.Candidate.app/Contents/Developer`
+  or switch with `sudo xcode-select -s` (owner's call).
 - Homebrew's Rust (1.100.0) shadows rustup's on PATH. Seemless scripts find
   rustup's cargo themselves through `scripts/lib/rust-env.sh`: in
   `~/.cargo/bin` (rustup.rs, this Mac) or in Homebrew's `rustup` keg
@@ -724,6 +747,7 @@ Open questions come last.
 | 2026-11-24 | S9 | Shape B chosen, E2–E4 dropped; E1 done (argv, lifetime = playing, Stop = SIGTERM); E5/E6 build stopped and deleted at owner's request, to run on WP4.2's VM |
 | 2026-11-28 | S9 | E5: hot-added virtio-serial port, round trip p50 ~86–95 µs up to 4 KiB, ~2.2 ms at 64 KiB. E6: Steam redists installed via installscript runner (all exit 0; VC++ CRT lands as ARM64); REKA ran 4.5 min with no Steam client, but on WARP (`wp42` has no viogpu3d) |
 | 2026-12-13 | Docs check | STATUS, roadmap and README checked against the source: stale "Not done" items rewritten, WP4.2/WP5.1/P2 marked done in the roadmap, CI failure on GitHub recorded (bootstrap can't find rustup on the runner) |
+| 2026-12-13 | CI fix | rustup found in Homebrew's keg too (`scripts/lib/rust-env.sh`), runner `xcode-27` / Xcode 27.2, bootstrap fails on Command Line Tools; `check.sh` passes locally with Xcode 27.3. GitHub run 49168540260 then failed on Homebrew's wrapper layout (`bin/` scripts → `libexec/bin/` proxies); helper fixed for it, waiting for the next push |
 | 2026-11-23 | S6 | Suspend = guest hibernate (QEMU snapshot/migrate blocked by virgl, nvme, usb-audio); hibernate not yet validated; admfix boot-damaged by repeated hard resets |
 | 2026-11-23 | WP7b.0 | Trigger not fired: upstream Triton ships a D3D12 UMD; D3D12 work is host-only (WP7.5, vkd3d-proton dylib) |
 | 2026-11-23 | S2 (partial) | Renderer runs (DXMT D3D11, FL 11_1, DWM accelerated); D12 confirmed in guest; QEMU aborts on virtio-gpu reset (eglDestroyImageKHR unresolved) |
