@@ -20,10 +20,9 @@ while [[ $# -gt 0 ]]; do
     *) echo "usage: $0 [--out <dir>]" >&2; exit 2 ;;
   esac
 done
-CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
-# ...and rustup's rustc: cargo runs `rustc` from PATH, and Homebrew's has no
-# Windows target ("can't find crate for `core`").
-[[ -d "$HOME/.cargo/bin" ]] && export PATH="$HOME/.cargo/bin:$PATH"
+# rustup's cargo and rustc (Homebrew's rustc has no Windows target: "can't
+# find crate for `core`"), wherever rustup lives (scripts/lib/rust-env.sh).
+source "$ROOT/scripts/lib/rust-env.sh"
 TARGET=aarch64-pc-windows-msvc
 # Only the ARM64 CRT/SDK (cargo-xwin defaults to x86_64 too).
 export XWIN_ARCH="${XWIN_ARCH:-aarch64}"

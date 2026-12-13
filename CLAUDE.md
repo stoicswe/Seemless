@@ -53,7 +53,8 @@ and shows each Windows window as a native Mac window. The plan lives in
 - CLI: `kit/.build/debug/seemlessctl --help`
 - Rust: always use rustup's cargo, `~/.cargo/bin/cargo`. On this Mac Homebrew's
   `cargo` comes first on PATH and ignores `guest/agent/rust-toolchain.toml`
-  (pinned 1.99.1).
+  (pinned 1.99.1). Scripts source `scripts/lib/rust-env.sh`, which also
+  finds Homebrew's keg-only `rustup` (how GitHub's runners install it).
 - Agent logic tests (macOS): `~/.cargo/bin/cargo test --manifest-path guest/agent/Cargo.toml -p windows-model`
 - Agent Windows build (from M4; needs the target and cargo-xwin, see bootstrap):
   `guest/tools/build-agent.sh` (stages `build/guest-tools/agent`). By hand, run

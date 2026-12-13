@@ -30,8 +30,9 @@ release to download yet; you can build it from source (below). Current state:
 - **Direct3D 11** on Metal through UTM's Neptune/Triton stack and DXMT.
 - **Experimental:** Direct3D 12 through vkd3d-proton on MoltenVK (simple
   programs only, older DXBC shaders only), and **Zen mode**: Windows app
-  windows as borderless Mac windows. Zen runs against a test agent until the
-  Windows guest agent lands.
+  windows as borderless Mac windows. A Windows guest agent is installed in
+  every VM (theme, time sync, clean shutdown), but it doesn't track windows
+  yet, so Zen runs against a test agent for now.
 
 ## How it works
 

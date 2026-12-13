@@ -70,20 +70,27 @@ fi
 
 # Rust: the agent cross-compiles to Windows, which needs rustup-managed
 # toolchains. A Homebrew `cargo` earlier on PATH ignores rust-toolchain.toml
-# and rustup targets, so detect that case explicitly.
-RUSTUP_CARGO="$HOME/.cargo/bin/cargo"
-if have rustup && [[ -x "$RUSTUP_CARGO" ]]; then
-  ok "rustup" "$(rustup --version 2>/dev/null | head -1)"
-  first_cargo=$(command -v cargo)
-  if [[ "$first_cargo" != "$RUSTUP_CARGO" ]]; then
+# and rustup targets, so detect that case explicitly. rustup may live in
+# ~/.cargo/bin (rustup.rs) or in Homebrew's keg (GitHub's runners).
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ORIG_PATH="$PATH"
+CARGO_ENV="${CARGO:-}"; unset CARGO
+source "$ROOT/scripts/lib/rust-env.sh"
+if [[ -n "$RUSTUP_CARGO" ]]; then
+  ok "rustup" "$("$RUSTUP_BIN/rustup" --version 2>/dev/null | head -1) in $RUSTUP_BIN"
+  first_cargo=$(PATH="$ORIG_PATH" command -v cargo || true)
+  if [[ -n "$first_cargo" && ! "$first_cargo" -ef "$RUSTUP_CARGO" ]]; then
     bad "cargo on PATH" "$first_cargo shadows rustup's cargo" \
-      "put \$HOME/.cargo/bin before /opt/homebrew/bin in PATH, or 'brew uninstall rust'. Seemless scripts use $RUSTUP_CARGO directly" 0
+      "put $RUSTUP_BIN before it in PATH, or 'brew uninstall rust'. Seemless scripts find rustup's cargo themselves (scripts/lib/rust-env.sh)" 0
   else
-    ok "cargo on PATH" "$first_cargo"
+    ok "cargo on PATH" "${first_cargo:-none (Seemless scripts use $RUSTUP_CARGO)}"
   fi
+elif have rustup; then
+  bad "rustup" "$(command -v rustup) has no cargo proxy beside it" "reinstall rustup from https://rustup.rs or 'brew install rustup'" 1
 else
   bad "rustup" "not found" "install from https://rustup.rs" 1
 fi
+[[ -n "$CARGO_ENV" ]] && CARGO="$CARGO_ENV"
 
 # ---------------------------------------------------------------- M0 spikes / M1: host stack build
 section "Needed for S1 (building QEMU and the graphics stack)"
@@ -109,17 +116,18 @@ fi
 
 # ---------------------------------------------------------------- M4: guest agent
 section "Needed for M4 (guest agent for Windows on ARM)"
-if have rustup && rustup target list --installed 2>/dev/null | grep -qx aarch64-pc-windows-msvc; then
-  ok "rust target" "aarch64-pc-windows-msvc"
+# Ask inside guest/agent: the target belongs to the toolchain pinned there,
+# not to rustup's default toolchain.
+if have rustup && (cd "$ROOT/guest/agent" && rustup target list --installed 2>/dev/null) | grep -qx aarch64-pc-windows-msvc; then
+  ok "rust target" "aarch64-pc-windows-msvc (pinned toolchain)"
 else
   bad "rust target" "aarch64-pc-windows-msvc not installed" "rustup target add aarch64-pc-windows-msvc" 0
 fi
-if [[ -x "$HOME/.cargo/bin/cargo-xwin" ]] || have cargo-xwin; then
+if [[ -n "$RUSTUP_BIN" && -x "$RUSTUP_BIN/cargo-xwin" ]] || [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-xwin" ]] || have cargo-xwin; then
   ok "cargo-xwin" "found"
 else
-  bad "cargo-xwin" "not found" "$RUSTUP_CARGO install --locked cargo-xwin  (its first build downloads Microsoft's CRT/SDK and asks you to accept Microsoft's licence)" 0
+  bad "cargo-xwin" "not found" "${RUSTUP_CARGO:-cargo} install --locked cargo-xwin  (its first build downloads Microsoft's CRT/SDK and asks you to accept Microsoft's licence)" 0
 fi
-if have protoc; then ok "protoc" "$(protoc --version)"; else bad "protoc" "not found" "brew install protobuf  (Swift codegen in WP4.1)" 0; fi
 
 # ---------------------------------------------------------------- summary
 printf '\n'

@@ -1,6 +1,7 @@
 # Status
 
-Updated: 2026-11-24 (experimental WacOS desktop as a VM setup option, WP2.7)
+Updated: 2026-12-13 (docs checked against the source; stale "Not done"
+items fixed, CI failure recorded)
 
 ## Done
 
@@ -341,10 +342,27 @@ Updated: 2026-11-24 (experimental WacOS desktop as a VM setup option, WP2.7)
     FineWine, which holds the Valve-licensed code.
   - **E1 done** (Portal 2): Steam passes `waitforexitandrun <exe>`;
     "playing" lasts as long as the tool's process; Stop sends SIGTERM.
-  - **E5/E6 not run yet:** a throwaway build in `build/s9/root` was stopped
-    part-way and deleted (owner: too many VMs at once). They will run on
-    WP4.2's agent VM. Scripts are in `spikes/S9-steam/`, and the test USB
-    image (redists + REKA, never committed) is `build/s9/s9-usb.img`.
+  - **E5 done** (2026-11-28, VM `wp42`): a third virtio-serial port was
+    added to the running VM over QMP, with no change to kit. Round trips, in
+    µs (p50 / p90 / p99 / max):
+    - 16 B: 95 / 207 / 527 / 2233
+    - 256 B: 88 / 130 / 305 / 3891
+    - 4 KiB: 86 / 117 / 175 / 325
+    - 64 KiB: 2195 / 5002 / 11475 / 98311
+
+    So a Steamworks call costs about 0.1 ms. Large messages should be sent
+    in chunks of 4 KiB or less.
+  - **E6 done, with software rendering only** (2026-11-28, VM `wp42`):
+    - A guest installscript runner installed DirectX Jun2010 and VC++
+      2012/2019/2022 (x64 and x86), all exit 0, in about 75 s.
+    - The VC++ 14.x CRT lands as ARM64 DLLs in `System32` (an arm64
+      runtime is registered too). The DirectX and VC++ 2012 DLLs land as
+      x64.
+    - REKA (x64 Unity, D3D11) ran for 4.5 min with no Steam client. It
+      rendered through WARP because `wp42` has no viogpu3d, so it never got
+      past loading.
+    - Still to do: rerun REKA on a VM with viogpu3d.
+    - Scripts: `spikes/S9-steam/`. Results: `build/s9/results/`.
   - E2–E4 are dropped: each needs Windows Steam in the guest.
   - Note: `docs/spikes/S9-steam-in-vm.md`. FineWine untouched.
 - **S6 fast resume** (2026-11-23, S2's session, owner-requested): suspend
@@ -434,7 +452,9 @@ Updated: 2026-11-24 (experimental WacOS desktop as a VM setup option, WP2.7)
   - 24 new Swift tests; `scripts/check.sh` passes (192 Swift tests).
 - FAT image operations (`hdiutil`/`diskutil`) are serialised: in parallel
   they made tests 4-10x slower.
-- 163 Swift tests and 9 Rust tests, all passing (`scripts/check.sh`, 2026-11-24).
+- Tests in the tree (counted 2026-12-13, not run then): 219 Swift `@Test`s
+  and 71 Rust `#[test]`s. Last full pass recorded: 219 Swift tests,
+  `scripts/check.sh` (WP2.7, 2026-11-24).
 - Upstream research: UTM 5.0's Neptune/Triton DirectX stack and Tiny11
   Builder 0.2.0 state (see `11-references.md`).
 
@@ -512,33 +532,48 @@ Updated: 2026-11-24 (experimental WacOS desktop as a VM setup option, WP2.7)
   for this project only. A guest-initiated restart (Start ▸ Restart) was
   not separately tested; `vm restart` hits the same `virtio_gpu_reset`
   path.
-- **Agents can't see the 3D desktop:** `vm screendump` returns black once
-  the WDDM driver owns the display (the output is a GPU texture). The
-  IOSurface scanout dump (`seemlessctl screenshot`, from S3's backend) is
-  needed.
-- S2 not finished: the driver was not loaded, and dxdiag and Fire Strike were
-  not run, so virglrenderer/Neptune still have never run. Blocked by the
-  account bug, then by the usage limit. Resume steps: `docs/spikes/S2-windows-graphics.md`.
+- **CI fails on every push** (checked 2026-12-13 with `gh run list`: the
+  runs of 2026-11-24 and 2026-11-28 all failed after ~40 s).
+  `scripts/bootstrap.sh` inside `scripts/check.sh` stops with "1 required
+  tool(s) missing": it reports `rustup not found` on the `macos-26` runner,
+  even though the workflow's rustup step before it passed. Probably the
+  runner's rustup/cargo are not where bootstrap looks (`~/.cargo/bin`).
+  The runner also has Xcode 26.6 / Swift 6.3.3 (this Mac: Swift 6.4.2),
+  lacks meson, llvm@15 and protoc (warnings only), and warns that
+  `actions/checkout@v4` targets the deprecated Node 20. No test has run in CI yet.
+- **Guest pointer shape:** `DisplayClient` receives the guest cursor
+  (`SLD_EV_CURSOR`) and `seemlessctl display` prints it, but neither the
+  desktop window nor Zen draws it; the Mac pointer is shown.
+- **Agent ↔ windows:** the session agent claims no capabilities
+  (`session/src/lib.rs` `CAPABILITIES = []`), and the `capture`, `clip` and
+  `shell` crates are one-line stubs. `windows-model` (the classifier)
+  is not yet a dependency of the session agent. There is no Win32 enumerator
+  or WinEvent hook. On the host, `ZenSession` gets windows only from a
+  mock-agent socket (`SEEMLESS_ZEN_AGENT`). There is no clipboard code on
+  either side.
+- **`SetHostInfo` sends only the appearance:** `AgentLink` fills in no
+  scale, work area, locale, keyboard layout or time zone. The guest
+  validates those fields but applies only the theme.
+- **Guest tools are not in the release app:** `GuestTools.locate()` looks
+  for `Contents/Resources/guest-tools`, but `package-release.sh` doesn't
+  copy them in. The app has no tools-update action (only `seemlessctl
+  tools update`).
+- Not started: `seemlessctl bench` (WP3.5), the XPC helper (WP3.3), the
+  menu bar extra, diagnostics export, crash reporting or an updater (P5),
+  `vm suspend` (WP1.5), and any shared-folder device (S7, WP6.1).
+- S2 is partial: the renderer runs (DXMT D3D11, FL 11_1, and P2's VM was
+  built with the 3D driver), but dxdiag and Fire Strike were never recorded,
+  and the owner checked Fire Strike off. Resume steps:
+  `docs/spikes/S2-windows-graphics.md`.
 - Idle RAM and disk use, stock vs `seemless-default`, not measured (G4/WP2.5).
-- The agent protocol has crossed virtio-serial (WP4.2, VM `wp42`): Hello
-  and GuestInfo from the real service; a session-family request reached
-  the session agent in the logged-on user's session through the pipe and
-  came back (`UNSUPPORTED`, from the session agent: it claims no
-  capabilities yet). The bulk channel and `WindowModel` are not started.
-- Suspend/resume-from-disk (S6), sealing a golden image, guest agent (M4)
-  not started. App: VM manager, Zen preview and a first desktop window
-  (WP3.2 ◐: no resize → guest resolution yet). The helper, onboarding flow
-  and menu bar extra are not started.
-- App actions that start a VM from the app (buttons, sheets) were not
-  clicked in this session: they call the same `VMManager` paths the tests
-  cover, but the UI wiring itself is unverified by hand.
-- No vendored sources (S1 uses build-time checkouts in `build/src`).
-- virglrenderer, Venus and Neptune have not run: QEMU starts the renderer
-  only when a guest driver talks to it (S2).
-- CI workflow written but never run on GitHub.
-- Spikes S2–S8 not run. Every "Provisional" decision in
-  `01-architecture.md` is unproven.
-- Nothing in the plan has been tested on hardware.
+- Spikes S5 (atlas) and S7 (shared folders) not run; S2 and S6 are partial.
+  Check `01-architecture.md`'s "Provisional" decisions before building on
+  them.
+- App actions that start a VM from the app (buttons, sheets) have not been
+  clicked through by a person; they call the `VMManager` paths the tests
+  cover.
+- No vendored sources: `vendor/` holds only a README, and S1 uses build-time
+  checkouts in `build/src`.
 
 ## Next
 
@@ -594,8 +629,11 @@ Open questions come last.
    settings changed from here; the same code path ran with an injected
    value), the app's link (built, not clicked), DPI/locale/time zone
    (not applied yet), `secure_desktop` (always false).
-2. WP5.1 (guest `windows-model`) and the host `WindowModel`: both can be
-   driven by the mock agent now.
+2. WP5.1 ✅ (guest `windows-model`, logic and synthetic dumps) and the host
+   `ZenWindowModel` exist and run against the mock agent. Next is WP5.2
+   (P4): the Win32 enumerator and event hook in the session agent, sending
+   `windows.v1` through the service, and `ZenSession` attached to the real
+   agent.
 3. WP7.5, D3D12 (◐ 2026-11-24; note `docs/spikes/WP7.5-d3d12-host-backend.md`):
    - **Done:** vkd3d-proton (`osy` `neptune`) and MoltenVK v1.4.2 built
      from source by `build-deps.sh moltenvk vkd3d`, with H1–H4 patched in
@@ -609,9 +647,8 @@ Open questions come last.
      fails: needs a Triton change (WP4.6) or more host features. Then
      shared textures/heap import for vkd3d-proton (rung 4), FL 12_0 / SM 6.x
      work, and pointing Venus at the same MoltenVK.
-4. S9 phase 0, in parallel: experiments E5 (virtio-serial round trip on a
-   third port) and E6 (VC++ and DirectX redists, plus a D3D11 x64 game, on
-   build 26300). E2–E4 stay dropped: each installs Windows Steam in the
+4. S9 phase 0: E5 and E6 done (2026-11-28, see Done). Left: rerun REKA on a
+   VM with viogpu3d. E2–E4 stay dropped: each installs Windows Steam in the
    guest, which the owner ruled out (S9 decision 1).
 5. After WP4.2 (Zen): Z2 real window rectangles; Z3 input, focus, cursor
    shapes and the clipboard (Z3b, WP4.5); Z4 tier 1 atlas (S5, WP5.4); Z5
@@ -638,8 +675,10 @@ Open questions come last.
 - virglrenderer defaults to **D3DMetal** when `NPT_BACKEND` is unset; the
   launcher always sets it (`dxmt` by default).
 - QEMU serves one client per QMP monitor; we run two (owner + controllers).
-- Homebrew's Rust (1.100.0) shadows rustup's on PATH. Seemless scripts call
-  `~/.cargo/bin/cargo` directly. Fix permanently by reordering PATH or
+- Homebrew's Rust (1.100.0) shadows rustup's on PATH. Seemless scripts find
+  rustup's cargo themselves through `scripts/lib/rust-env.sh`: in
+  `~/.cargo/bin` (rustup.rs, this Mac) or in Homebrew's `rustup` keg
+  (GitHub's runners). Fix permanently by reordering PATH or
   `brew uninstall rust`.
 - cargo-xwin's first Windows build downloads Microsoft's CRT/SDK and requires
   accepting Microsoft's licence: that is the owner's decision.
@@ -648,10 +687,12 @@ Open questions come last.
 
 ## Needs the owner's input
 
-- A Windows 11 ARM64 ISO on this machine (for S2/S4).
 - (Optional) Apple's Game Porting Toolkit, only if we want D3DMetal numbers
   to compare against the MoltenVK path.
-- Open questions Q8, Q10, Q11 in `10-risks-licensing.md`.
+- Open questions Q8, Q11, Q12 and Q13 in `10-risks-licensing.md` (Q10 is
+  answered). They are asked last, before Preview 1 ships.
+- The self-signed release identity (`scripts/release/make-signing-cert.sh`,
+  P1).
 
 ## Log
 
@@ -681,6 +722,8 @@ Open questions come last.
 | 2026-11-24 | WP3.1 | ui/seemless display backend patch + SeemlessKit receiver + `seemlessctl screenshot`; 3D desktop visible to agents (VM wp31) |
 | 2026-11-24 | S9 | Steam-in-VM feasibility: pseudo-prefix design, shape A (Steam in VM) / B (cross-VM lsteamclient); experiments E1–E4 await owner |
 | 2026-11-24 | S9 | Shape B chosen, E2–E4 dropped; E1 done (argv, lifetime = playing, Stop = SIGTERM); E5/E6 build stopped and deleted at owner's request, to run on WP4.2's VM |
+| 2026-11-28 | S9 | E5: hot-added virtio-serial port, round trip p50 ~86–95 µs up to 4 KiB, ~2.2 ms at 64 KiB. E6: Steam redists installed via installscript runner (all exit 0; VC++ CRT lands as ARM64); REKA ran 4.5 min with no Steam client, but on WARP (`wp42` has no viogpu3d) |
+| 2026-12-13 | Docs check | STATUS, roadmap and README checked against the source: stale "Not done" items rewritten, WP4.2/WP5.1/P2 marked done in the roadmap, CI failure on GitHub recorded (bootstrap can't find rustup on the runner) |
 | 2026-11-23 | S6 | Suspend = guest hibernate (QEMU snapshot/migrate blocked by virgl, nvme, usb-audio); hibernate not yet validated; admfix boot-damaged by repeated hard resets |
 | 2026-11-23 | WP7b.0 | Trigger not fired: upstream Triton ships a D3D12 UMD; D3D12 work is host-only (WP7.5, vkd3d-proton dylib) |
 | 2026-11-23 | S2 (partial) | Renderer runs (DXMT D3D11, FL 11_1, DWM accelerated); D12 confirmed in guest; QEMU aborts on virtio-gpu reset (eglDestroyImageKHR unresolved) |

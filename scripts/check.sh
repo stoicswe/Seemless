@@ -5,12 +5,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# Use rustup's cargo even when Homebrew's comes first on PATH (see bootstrap.sh).
-CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
-[[ -x "$CARGO" ]] || CARGO="$(command -v cargo)"
-# ...and rustup's rustc: cargo runs `rustc` from PATH, and Homebrew's has no
-# Windows target ("can't find crate for `core`").
-[[ -d "$HOME/.cargo/bin" ]] && export PATH="$HOME/.cargo/bin:$PATH"
+# rustup's cargo and rustc, wherever rustup lives, even when Homebrew's
+# cargo comes first on PATH (scripts/lib/rust-env.sh).
+source "$ROOT/scripts/lib/rust-env.sh"
 
 step() { printf '\n== %s\n' "$1"; }
 

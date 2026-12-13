@@ -11,7 +11,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-cargo="${CARGO:-$HOME/.cargo/bin/cargo}"
+source "$root/scripts/lib/rust-env.sh"
+cargo="$CARGO"
 out="$root/kit/Sources/SeemlessKit/Agent/Generated"
 check=0
 [[ "${1:-}" == "--check" ]] && check=1

@@ -31,12 +31,12 @@ Preview 1 ships.
 | # | Item | Work packages | State / gate |
 |---|------|---------------|--------------|
 | P1 ◐ | **Self-contained, signed app**: QEMU, the graphics stack, swtpm and firmware inside `Seemless.app` (no `build/prefix`), Developer ID signing, hardened runtime with the hypervisor entitlement, notarization, a release zip/dmg, and GPL source offers plus third-party notices in the app | WP8.1, WP8.2, WP8.5 | Scripts done (2026-11-24, `docs/release.md`): the relocated app boots firmware with no `build/prefix` or Homebrew; every library is built from pinned source for macOS 26 (audit clean). Signing: self-signed, not notarized for Preview 1 (owner); the owner creates the identity with `scripts/release/make-signing-cert.sh` |
-| P2 | **First run without Terminal**: pick an ISO, build the VM, the user accepts the Windows licence in the VM window, progress and errors in the app; desktop mode complete (typing, resize changes the guest resolution, HiDPI); audio out | WP3.4, WP3.2, WP3.5 (audio, scaling) | Fast Startup is already off in the image (S6b) |
+| P2 ✅ | **First run without Terminal**: pick an ISO, build the VM, the user accepts the Windows licence in the VM window, progress and errors in the app; desktop mode complete (typing, resize changes the guest resolution, HiDPI); audio out | WP3.4, WP3.2, WP3.5 (audio, scaling) | Done 2026-11-24 (`docs/testing/desktop-mode.md`). Open: the guest pointer shape is received but not drawn; the welcome flow, drag-resize and menus not clicked by a person; Retina waits for DPI in `SetHostInfo` |
 | P3 ✅ | **Agent in every VM**: WP4.2, then tools install and update (WP4.3), then host info, time sync and graceful shutdown (WP4.4) | WP4.2–4.4 | Done 2026-11-24 on VM wp42. Open: bundling `build/guest-tools` into the app (P1), an update button in the app, DPI/locale/time zone in `SetHostInfo` |
 | P4 | **Zen, experimental, on the real agent**: real windows (Z2: WP5.2 with WP5.1's model), input and focus with native cursor shapes (Z3: WP5.3), the clipboard both ways (WP4.5). Tier 2 (crop) only, labelled experimental | WP5.2, WP5.3, WP4.5 | After P3's WP4.2 |
 | P5 | **Supportable**: a diagnostics export for bug reports (logs, configs, no disk contents or personal data), crash reporting, an updater | WP8.6, WP8.3 | After P1 |
-| P6 | **User docs**: README for testers (requirements: Apple silicon, macOS 26+, own ISO; install; known issues), GitHub release notes | WP8.7 (minimal) | Last before release |
-| P8 | **CI channels** (owner, 2026-11-24): PR builds, nightly, beta and release builds like Endfield FineWine's, with nothing announced outside GitHub. Spec: `docs/ci-plan.md` | WP8.2/8.3 tie-ins | Once Preview 1 is ready for testing; needs the owner's signing and Sparkle secrets |
+| P6 | **User docs**: README for testers (requirements: Apple silicon, macOS 26+, own ISO; install; known issues), GitHub release notes | WP8.7 (minimal) | Last before release. `README.md` already has requirements, the self-signed first-launch steps and limits; it needs a downloadable-release install section, known issues and release notes |
+| P8 | **CI channels** (owner, 2026-11-24): PR builds, nightly, beta and release builds like Endfield FineWine's, with nothing announced outside GitHub. Spec: `docs/ci-plan.md` | WP8.2/8.3 tie-ins | Once Preview 1 is ready for testing; needs the owner's signing and Sparkle secrets. First fix the existing `ci.yml`: every run on GitHub so far failed in `bootstrap.sh` (rustup not found on the runner; see STATUS) |
 | P7 | **Owner decisions before shipping**: ~~Q10 licence~~ (answered: MIT for our code, upstream keep theirs, no ISO distribution), Q11 name, Q12 agent CRT redistribution, Q13 guest drivers (with Q1, Q7), Q8 edition guidance; Apple Developer account | — | Owner; asked last |
 
 Not in Preview 1: suspend (guest hibernate with viogpu3d is broken, S6b),
@@ -101,7 +101,7 @@ fall back to SPICE/CocoaSpice for display and accept the latency.
 | ID | Work | Acceptance |
 |----|------|------------|
 | WP4.1 ✅ | `proto/seemless.proto`, Swift and Rust codegen, framing, handshake; mock agent | Mock agent ↔ `AgentClient` round-trip tests on macOS |
-| WP4.2 | Rust service + session agent skeleton, vioserial transport, named pipe, supervision | `seemlessctl agent info` returns `GuestInfo` from a real VM |
+| WP4.2 ✅ | Rust service + session agent skeleton, vioserial transport, named pipe, supervision | `seemlessctl agent info` returns `GuestInfo` from a real VM |
 | WP4.3 ✅ | Guest tools ISO build + install/update flow | Version bump updates agent in place; survives logoff |
 | WP4.4 ✅ | System messages: host info (resolution/DPI/work area/theme), time sync, shutdown, session state | Changing Mac appearance flips Windows theme; graceful shutdown works |
 | WP4.5 | Clipboard text/RTF/HTML/image both ways with lazy fetch and privacy rules | Manual matrix in `docs/testing/clipboard.md` passes |
@@ -114,7 +114,7 @@ order").
 
 | ID | Work | Acceptance |
 |----|------|------------|
-| WP5.1 | Guest `windows-model`: enumeration, events, classification, `rules.toml`, recorded-dump tests | Dumps from 10 common apps classify as expected (unit tests) |
+| WP5.1 ✅ | Guest `windows-model`: enumeration, events, classification, `rules.toml`, recorded-dump tests | Dumps from 10 common apps classify as expected (unit tests). Passed 2026-11-24 with hand-written dumps; replace them with real captures once the enumerator exists (WP5.2) |
 | WP5.2 | Host `WindowModel` + `WindowBridge` with **tier 2 (crop)** pixels, driven first by the mock agent, then real | Notepad, Explorer and a dialog appear as separate Mac windows; desktop hidden |
 | WP5.3 | Input model: pointer focus raise, activation handshake, deactivate, cursor shapes, stuck-key handling | Click-through and wrong-window clicks do not occur in the test script |
 | WP5.4 | **Tier 1 (atlas)**: capture crate, allocator, `AtlasFrame`, host sub-rect layers, per-window tier fallback | Two overlapping guest windows separated on the Mac with a Mac window between them, both live |

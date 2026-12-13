@@ -1,6 +1,6 @@
 # S9 — Steam games in the VM (feasibility, notes only)
 
-Date: 2026-11-24. Status: **desk spike + E1**; E5/E6 prepared, not run (see Experiments). No product code was changed in
+Date: 2026-11-24. Status: **desk spike + E1, E5, E6** (E6 with software rendering only; see Experiments). No product code was changed in
 either repository. Nothing was downloaded and no one signed in. For E1 the
 owner picked a temporary tool for Portal 2 in Steam (Q1). The evidence is source code, the Mac Steam client's own
 logs on this machine (read only), and web sources (listed at the end). Every
@@ -872,40 +872,147 @@ user app: through `Launch` from a share, or `vm open`. It never bundles them.
 - **Dependencies on ARM64:** x64 redistributables under Prism are mostly
   fine. Kernel-driver installers fail (E6).
 
-## Experiments needing the owner (none were run)
+## Experiments needing the owner
 
 | Id | What | Touches |
 |---|---|---|
 | E1 | Env/argv dump tool for one game | **Done 2026-11-24** (Portal 2), including Stop (SIGTERM); results in Q1 |
-| E5 | Virtio-serial round trip over a third port | Test VM only. The port is hot-added over QMP (`chardev-add` + `device_add virtserialport`), so kit's launch code is not touched |
-| E6 | `_CommonRedist` VC++ x64 + DirectX Jun2010 on 26300 ARM64, then a D3D11 x64 game (REKA, Unity, x64, 2.4 GB) | Test VM; copies redists and the game from the Mac library |
-
-**E5/E6 status (2026-11-24): not run.**
-- A throwaway VM build (`build/s9/root`, build 26300, recipe `seemless-gaming`,
-  UTM's ARM64 vioserial, NetKVM and viogpu3d drivers injected) was started.
-  At the owner's request it was stopped part-way (too many VMs at once) and
-  deleted with `vm delete`. No results.
-- Both experiments will run on WP4.2's agent VM (`build/wp42/root`) once it
-  is up. Ready to use:
-  - `spikes/S9-steam/qmp.py`: a QMP helper that hot-adds the port, types into
-    the guest with `send-key`, and takes screendumps.
-  - `spikes/S9-steam/e5-host.py` and `e5-guest.ps1`: an echo over
-    `\\.\Global\seemless.steam` (C# via `Add-Type`). The host reports
-    p50/p90/p99/max at 16 B, 256 B, 4 KiB and 64 KiB.
-  - `spikes/S9-steam/e6-guest.ps1`: a minimal installscript runner (reads
-    each `installscript.vdf` "Run Process" entry, honours `HasRunKey` and
-    `Is64BitWindows`). It records which DLLs landed and their machine type,
-    then starts REKA with `steam_appid.txt` and no Steam client, and watches
-    it for 2 min.
-  - `build/s9/s9-usb.img` (FAT32, label S9): `_CommonRedist`, REKA and the
-    guest scripts. A copy of game files for this test only; never commit or
-    bundle it.
-  - `build/s9/drivers/`: the three ARM64 drivers, copied from
-    `build/s2-downloads/utm-guest-tools-0.1.276.iso`.
-- To run them, the VM needs vioserial (E5) and viogpu3d (E6). Check that
-  WP4.2's VM has both.
+| E5 | Virtio-serial round trip over a third port | **Done 2026-11-28** on VM `wp42`; results below |
+| E6 | `_CommonRedist` VC++ + DirectX Jun2010 on 26300 ARM64, then a D3D11 x64 game (REKA) | **Done 2026-11-28** on VM `wp42`, but with software rendering only (no viogpu3d); results below |
 | ~~E2~~ | Two clients, one account | Dropped: no Windows Steam in the guest (owner decision 1) |
 | ~~E3~~, ~~E4~~ | Windows Steam adopting the share; Windows Steam on ARM64 | Dropped for the same reason |
+
+### How E5/E6 were run (2026-11-28) [seen]
+
+- **VM:** `wp42` (`build/wp42/root`): build 26300 ARM64, 4 vCPUs, 8 GiB, agent
+  0.0.4, run with `--export-display --usb build/s9/s9-usb.img`. A first attempt
+  on 2026-11-24 (own VM, `build/s9/root`) was stopped part-way at the owner's
+  request and deleted.
+- **Driving the guest:** the agent's `RunCommand` replies "unsupported", so the
+  host typed into an elevated PowerShell over QMP `send-key`
+  (`spikes/S9-steam/qmp.py`). The guest's own UAC prompt was answered the
+  same way, and `seemlessctl screenshot` was used to see the screen.
+- **Execution policy:** PowerShell refused to run scripts from the USB drive.
+  `Set-ExecutionPolicy -Scope Process Bypass` (that one process, nothing
+  persistent) fixed it.
+- **Defender:** it flagged one of the test's own commands as
+  `Behavior:Win32/SuspClickFix.SA` and stopped that `cmd.exe`. The command was
+  a `cmd /k …` line typed into Win+R, which matches the "ClickFix" lure
+  pattern. Lesson: never type commands into the Run dialog; use the agent
+  (`RunCommand`) or a terminal window.
+- **Inputs:** `build/s9/s9-usb.img` holds `_CommonRedist` and REKA (Steam
+  build 26598277). It was checked against the library before the run: same
+  247 files and hashes, apart from two macOS `._` files.
+- **Outputs:** saved as raw logs in `build/s9/results/` (`e6.log`,
+  `player.log`, `dxdiag.txt`, `e5.log`) and screenshots in `build/s9/shots/`.
+
+### E5 result: round trip over a hot-added third port [seen]
+
+- **Hot-plug works.** QMP `chardev-add` + `device_add virtserialport
+  name=seemless.steam` on the running VM. The guest's vioserial driver showed
+  `\\.\Global\seemless.steam` within about 4 s, with no reboot and no
+  change to kit's launch code.
+- **Guest echo:** `e5-guest.ps1`, C# via `Add-Type` on a synchronous handle,
+  one thread.
+- **Host:** `e5-host.py`. Each message is sent and its echo read back whole
+  before the next is sent, so these are full round trips including the
+  guest's user-mode echo.
+
+Run 3 (5000 per size, after warm-up), in µs:
+
+| Size | p50 | p90 | p99 | max | Both ways |
+|---|---|---|---|---|---|
+| 16 B | 94.5 | 206.6 | 527.3 | 2232.6 | 0.3 MB/s |
+| 256 B | 87.8 | 130.3 | 304.6 | 3890.7 | 5.1 MB/s |
+| 4 KiB | 85.7 | 117.0 | 175.2 | 325.2 | 90.9 MB/s |
+| 64 KiB | 2195.1 | 5002.0 | 11474.9 | 98311.2 | 44.5 MB/s |
+
+Run 2 (2000 per size, the first after connecting), in µs:
+
+| Size | p50 | p90 | p99 | max |
+|---|---|---|---|---|
+| 16 B | 220.9 | 369.3 | 646.6 | 1568.5 |
+| 256 B | 99.0 | 170.8 | 320.5 | 468.9 |
+| 4 KiB | 110.6 | 178.6 | 273.6 | 476.1 |
+| 64 KiB | 1793.2 | 3980.4 | 6064.3 | 8779.8 |
+
+What it means for the bridge:
+
+- **A small Steamworks call costs about 0.1 ms per round trip** (p99 about
+  0.2–0.5 ms). A game calling Steam a few hundred times a second costs only
+  a few percent of a core. Bulk data such as Cloud files or avatars belongs
+  on the bulk channel.
+- **Callbacks should be pushed or batched, not polled per frame.** For
+  example, return queued callbacks with `RunCallbacks`.
+- **64 KiB messages are 20× slower than 4 KiB, with a long tail** (max 98 ms).
+  So frame anything over about 4 KiB in chunks, as the agent does.
+- **The guest must read in 4 KiB chunks.** A 128 KiB `ReadFile` failed with
+  error 1450 (insufficient resources).
+- **Guest writes fail while no host client is connected** (error 554 was
+  seen). The guest side must retry or wait for the host. The agent's
+  transport already handles both.
+
+### E6 result: redists via an installscript runner, then REKA with no Steam [seen]
+
+**Redistributables.** `e6-guest.ps1` read every `installscript.vdf` under
+`_CommonRedist` and ran each "Run Process" entry once, setting `HasRunKey`
+afterwards. All exited 0:
+
+| Entry | Process | Time |
+|---|---|---|
+| DirectX Jun2010 `dxsetup` | `DXSETUP.exe /silent` | 45.7 s |
+| VC++ 2012 x64 / x86 Update 4 | `vcredist_x64.exe` / `vcredist_x86.exe /quiet /norestart` | 4.2 s / 2.1 s |
+| VC++ 2019 x86 / x64 14.28.29334 | the `.cmd` wrappers (`VC_redist.* /q /norestart`) | 3.0 s / 3.1 s |
+| VC++ 2022 x64 / x86 14.51.36247 | the `.cmd` wrappers | 5.1 s / 9.1 s |
+
+**What landed** (PE machine type: `aa64` = ARM64, `8664` = x64, `14c` = x86):
+
+| File | Version | Machine |
+|---|---|---|
+| `System32\vcruntime140.dll` | 14.51.36247.0 | **0xaa64** |
+| `System32\msvcp140.dll` | 14.51.36247.0 | **0xaa64** |
+| `System32\vcruntime140_1.dll` | 14.51.36247.0 | 0x8664 |
+| `System32\msvcr110.dll` (VC++ 2012) | 11.00.51106.1 | 0x8664 |
+| `System32\d3dx9_43`, `d3dx11_43`, `d3dcompiler_43`, `xinput1_3`, `xactengine3_7` | DX Jun2010 | 0x8664 |
+| `SysWOW64\vcruntime140`, `msvcp140`, `d3dx9_43`, `xinput1_3` | as above | 0x014c |
+
+- The VC++ 2022 x64 package also registers an **arm64** runtime (`VC\Runtimes\arm64
+  14.51.36247 installed=1`, next to `x64`). The main `System32` CRT DLLs are
+  the ARM64 builds, presumably ARM64X forwarders that x64 code loads under
+  Prism. Steam's own redists therefore work unchanged on ARM64 Windows, with
+  no ARM64-specific catalogue needed for these four.
+- The x64-only DirectX and VC++ 2012 DLLs land as plain x64 DLLs in
+  `System32`, which x64 games load under emulation.
+- Copying the 164 MB `_CommonRedist` folder into the guest and running the
+  whole set took about 75 s. The proposed "once per HasRunKey" runner is the
+  right shape: it is about 100 lines of PowerShell here.
+
+**REKA** (Unity 6000.1.17f1, IL2CPP, x64; `steam_appid.txt` = 1737870; no
+Steam client in the guest):
+
+- It started and **stayed up for the full 2-minute watch, and about 4.5
+  minutes in all**. At 120 s it had used 378 s of CPU time (about 3 of 4
+  vCPUs busy) with a 2.2 GB working set, and its window was titled "Reka".
+- **No Steam client did not stop it.** It did not exit or try to restart
+  through Steam. Without a client `SteamAPI_Init` presumably fails, which
+  the shape-B bridge would supply.
+- **Rendering was software only.** `player.log` shows `Direct3D 11.0 [level
+  11.1]` on **Microsoft Basic Render Driver (WARP)**, and dxdiag shows
+  "Microsoft Basic Display Driver" at 800×600. The reason: `wp42` was built
+  with NetKVM and vioserial only (`build/wp42/drivers`), and viogpu3d was
+  never installed.
+- At about 20 frames per 5 s it was still on "Loading Game Assets" ("loading
+  scriptable objects") after about 4.5 minutes and never reached the menu.
+  Expected for WARP under x64 emulation.
+- Screenshot: `build/s9/shots/e6-reka-loading.png` (title art and loading
+  spinner, rendered by the game).
+
+**Still open from E6:**
+
+- D3D11 through viogpu3d/Neptune. Rerun `e6-guest.ps1` (REKA only) on a VM
+  that has viogpu3d. `build/s9/drivers/viogpu3d` is ready to inject or
+  `pnputil`-install.
+- Whether REKA gets past loading with a real GPU.
 
 ## Sources
 

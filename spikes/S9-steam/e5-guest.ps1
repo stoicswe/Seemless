@@ -28,8 +28,8 @@ public static class S9Echo {
         return null;
     }
     public static string Echo(SafeFileHandle h) {
-        var buf = new byte[1 << 17];
-        var tail = new byte[1 << 17];
+        var buf = new byte[4096];
+        var tail = new byte[4096];
         long total = 0;
         while (true) {
             int r;
@@ -40,7 +40,8 @@ public static class S9Echo {
                 byte[] src = buf;
                 if (off > 0) { Array.Copy(buf, off, tail, 0, r - off); src = tail; }
                 int w;
-                if (!WriteFile(h, src, r - off, out w, IntPtr.Zero)) return "write failed, error " + Marshal.GetLastWin32Error();
+                // Writes fail while no host client is connected: retry.
+                if (!WriteFile(h, src, r - off, out w, IntPtr.Zero)) { Thread.Sleep(200); continue; }
                 off += w;
             }
             total += r;

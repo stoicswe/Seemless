@@ -10,7 +10,8 @@ Releases, tags, job summaries, and the app's own update check against
 GitHub.
 
 Roadmap item: Preview 1 P8 (`docs/09-roadmap.md`). The current CI is
-`.github/workflows/ci.yml` (it runs `scripts/check.sh` on `macos-26`).
+`.github/workflows/ci.yml` (it runs `scripts/check.sh` on the `xcode-27`
+image with Xcode 27.2).
 
 ## Channels
 
@@ -78,7 +79,10 @@ model secret. It is optional and off by default.
   downloads them through cargo-xwin, which accepts Microsoft's licence
   (Q12). Until the owner decides, CI uses a prebuilt agent that the owner
   stages, or it skips the agent and labels the build.
-- **Runner:** an Apple silicon `macos-26` image with Xcode 26+. The label
-  is still unverified on GitHub; check it before relying on it.
+- **Runner:** GitHub's Apple silicon `xcode-27` image (macOS 27, Xcode
+  27.0–27.2; `DEVELOPER_DIR` picks 27.2), the Xcode line the project is
+  developed with. `macos-26` works as a label but only has Xcode 26.x
+  (Swift 6.3). Both images install rustup with Homebrew (keg-only, no
+  `~/.cargo/bin`), which `scripts/lib/rust-env.sh` handles.
 - **Repository settings:** immutable releases, and tag protection for
   `nightly_*`, `beta_*` and version tags.

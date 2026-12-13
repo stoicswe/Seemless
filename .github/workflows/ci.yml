@@ -7,17 +7,25 @@ on:
 
 jobs:
   checks:
-    # Apple silicon runner with Xcode 26+: Seemless is arm64-only and needs
-    # the macOS 26 SDK (docs/01 D10). Label not yet verified on GitHub.
-    runs-on: macos-26
+    # Apple silicon runner with Xcode 27, the toolchain the project is
+    # developed with (docs/01 D10 needs at least the macOS 26 SDK). The
+    # macos-26 image only has Xcode 26.x (Swift 6.3).
+    runs-on: xcode-27
+    env:
+      # Newest Xcode on the image; the image's default is older.
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
+      # GitHub's macOS images install rustup with Homebrew (keg-only, no
+      # ~/.cargo/bin); scripts/lib/rust-env.sh finds it there.
       - name: Rust toolchain from guest/agent/rust-toolchain.toml, plus the Windows target
         working-directory: guest/agent
         run: |
-          rustup show active-toolchain || rustup toolchain install
+          rustup --version
+          rustup toolchain install --no-self-update
           rustup target add aarch64-pc-windows-msvc
+          rustup show active-toolchain
 
       - name: Checks
         run: scripts/check.sh
