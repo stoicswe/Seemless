@@ -24,12 +24,16 @@ public enum ProcessRunner {
     @discardableResult
     public static func run(_ executable: URL, _ arguments: [String],
                            environment: [String: String]? = nil,
+                           inheritEnvironment: Bool = true,
                            check: Bool = true) async throws -> Output {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
         if let environment {
-            process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
+            // inheritEnvironment false: `environment` is the whole
+            // environment (e.g. `QEMUCommand.processEnvironment`).
+            process.environment = inheritEnvironment
+                ? ProcessInfo.processInfo.environment.merging(environment) { $1 } : environment
         }
         let out = Pipe(), err = Pipe()
         process.standardOutput = out

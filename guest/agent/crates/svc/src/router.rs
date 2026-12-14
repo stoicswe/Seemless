@@ -578,7 +578,7 @@ fn base_capabilities() -> Vec<String> {
 
 /// Capabilities the session agent may claim. Others are not forwarded.
 fn session_capabilities() -> Vec<&'static str> {
-    vec![capability::WINDOWS, capability::APPS, capability::CLIPBOARD, capability::DRAG_DROP]
+    vec![capability::WINDOWS, capability::APPS, capability::CLIPBOARD, capability::DRAG_DROP, capability::ATLAS]
 }
 
 /// Host requests the session agent answers.
@@ -591,6 +591,7 @@ fn is_session_request(body: &Body) -> bool {
             | Body::SetWindowRect(_)
             | Body::WindowCommand(_)
             | Body::HitTest(_)
+            | Body::SetAtlas(_)
             | Body::ListApps(_)
             | Body::GetIcon(_)
             | Body::Launch(_)
@@ -608,7 +609,7 @@ fn is_session_request(body: &Body) -> bool {
 fn is_session_reply(body: &Body) -> bool {
     matches!(
         body,
-        Body::Ack(_) | Body::Error(_) | Body::HitTestResult(_) | Body::AppList(_) | Body::BulkOffer(_) | Body::Activated(_)
+        Body::Ack(_) | Body::Error(_) | Body::HitTestResult(_) | Body::AppList(_) | Body::BulkOffer(_) | Body::Activated(_) | Body::IconImage(_)
     )
 }
 
@@ -623,6 +624,7 @@ fn is_session_event(body: &Body) -> bool {
             | Body::AtlasFrame(_)
             | Body::ForegroundChanged(_)
             | Body::CursorState(_)
+            | Body::CursorShape(_)
             | Body::FullscreenState(_)
             | Body::AppsChanged(_)
             | Body::Notification(_)

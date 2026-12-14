@@ -11,8 +11,8 @@
 #
 # Default output: build/guest-tools/ (staging folder iso/ and
 # seemless-tools.iso). Volume label SEEMLESS_TOOLS: the agent service finds
-# the update medium by it. The agent comes from build-agent.sh (needs
-# cargo-xwin; see that script for the owner's one-time licence step).
+# the update medium by it. The agent comes from build-agent.sh (LLVM-MinGW,
+# docs/10 Q12; see that script).
 #
 # Redistributables (VC++, DirectX, WebView2) are not included: docs/10 Q7.
 # Drivers are included only when asked for: their redistribution is Q1/Q13.

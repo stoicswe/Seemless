@@ -56,25 +56,51 @@ and shows each Windows window as a native Mac window. The plan lives in
   (pinned 1.99.1). Scripts source `scripts/lib/rust-env.sh`, which also
   finds Homebrew's keg-only `rustup` (how GitHub's runners install it).
 - Agent logic tests (macOS): `~/.cargo/bin/cargo test --manifest-path guest/agent/Cargo.toml -p windows-model`
-- Agent Windows build (from M4; needs the target and cargo-xwin, see bootstrap):
-  `guest/tools/build-agent.sh` (stages `build/guest-tools/agent`). By hand, run
-  cargo **inside `guest/agent`**: rustup picks the pinned toolchain by the
-  current directory, not by `--manifest-path`, and only 1.99.1 has the Windows
-  target: `cd guest/agent && ~/.cargo/bin/cargo xwin build --target aarch64-pc-windows-msvc --release`
+- Agent Windows build (from M4): `guest/tools/build-agent.sh` (stages
+  `build/guest-tools/agent`). Published builds use LLVM-MinGW,
+  `aarch64-pc-windows-gnullvm` (docs/10 Q12): no Microsoft CRT/SDK. Needs
+  `rustup target add aarch64-pc-windows-gnullvm` (inside `guest/agent`) and the
+  toolchain pinned in `versions.lock`, fetched by `scripts/bootstrap.sh
+  --fetch-llvm-mingw` into `build/toolchains/` (owner approved 2026-12-14).
+  The script fails if an exe imports a non-system DLL. `--msvc` is the
+  optional local cargo-xwin path (Microsoft's CRT/SDK; never publish it).
+  By hand, run cargo **inside `guest/agent`** (rustup picks the pinned
+  toolchain by the current directory, not by `--manifest-path`) with
+  `CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=<llvm-mingw>/bin/aarch64-w64-mingw32-clang`:
+  `cd guest/agent && ~/.cargo/bin/cargo build --target aarch64-pc-windows-gnullvm --release`
 - Host stack (S1): `scripts/build-deps.sh fetch`, then `scripts/build-deps.sh all`
   (or named components; `--force <name>` to rebuild). Output in `build/prefix`,
   logs in `build/logs/`.
 - VM (M1): `seemlessctl vm create|show|run|status|pause|resume|stop|delete`,
   `seemlessctl disk info|snapshot|reset|resize`, `seemlessctl stack`. Use
-  `--root <dir>` for a throwaway storage root in experiments.
+  `--root <dir>` for a throwaway storage root in experiments. Where things
+  are is typed options, never environment variables (D17): `--prefix <dir>`
+  (host stack, any VM command and `stack`), `image build|payload` and
+  `vm open --image-assets <dir>`, `tools --tools <dir>`,
+  `drivers status --guest-drivers <dir>`; `vm run --agent-link-skip
+  all|time|hostinfo` (repeatable) is the agent-link debugging switch.
 - VM settings: `seemlessctl vm set` (cpus, memory, disk grow, boot order, TPM,
   firmware wait, forwards), `vm media attach|detach|list`, `vm restart`,
   `vm firmware reset-vars|reset-tpm`, `vm screendump --out x.png` (see the
   guest screen yourself), `vm run --firmware-setup|--cd-prompt`,
   `vm open <installer.exe|.msi>` (Open in Seemless; VM must be running).
 - App (WP3.0): `scripts/build-app.sh [--open]` → `build/app/Seemless.app`.
-  `SEEMLESS_ROOT=<dir>` for a throwaway root; `SEEMLESS_OPEN=new-vm`
-  (`-automatic`, `-about`) opens the New VM sheet for screenshots. Screenshot its window with
+  Signed with `SEEMLESS_SIGN_IDENTITY`, else "Seemless Self-Signed", else the
+  first "Apple Development:" identity, else ad-hoc (`-` forces it); a stable
+  identity keeps the Keychain's Always Allow for the Windows password across
+  rebuilds.
+  If `xcode-select` points at the Command Line Tools it fails (SwiftUIMacros):
+  set `DEVELOPER_DIR` to Xcode's `Contents/Developer`.
+  **The app reads no environment variables (D17):** settings are in
+  Seemless ▸ Settings (General: storage folder, screenshots; Developer:
+  host stack / image assets / guest drivers folders, driver URL, display
+  log), and checks use typed launch arguments (`AppLaunchArguments`, table
+  in `docs/testing/desktop-mode.md`), e.g.
+  `scripts/build-app.sh --open -- --root <dir> --open new-vm` (or
+  `open -n build/app/Seemless.app --args …`). `--root <dir>` is a throwaway
+  root; `--open new-vm` (`new-vm-automatic`, `new-vm-about`) opens the New VM
+  sheet for screenshots. `scripts/check.sh` fails on any environment read in
+  `app/` or `SEEMLESS_*` read in `kit/`. Screenshot its window with
   `screencapture -x -o -l <windowid>` (window id via CGWindowListCopyWindowInfo).
 - Release app (P1, WP8.1/8.2/8.5; runbook `docs/release.md`):
   `scripts/package-release.sh` → `build/release/` (self-contained
@@ -93,45 +119,99 @@ and shows each Windows window as a native Mac window. The plan lives in
   prefix other sessions use.
 - Windows image (M2): `seemlessctl image inspect <iso>`, `image build --iso`,
   `image payload --out`, `image result`. Runbook: `docs/testing/first-iso.md`.
+- Guest power and elevation (D15/D16, agent 0.0.12): the service re-applies
+  "never sleep" at every start (`svc/src/power.rs`) and launches the session
+  agent with the user's elevated token (`svc/src/launch.rs`). In the guest,
+  `seemless-agent-svc power` prints the power values (`power apply` sets
+  them); `HKLM\SOFTWARE\Seemless\Agent` `ElevateSession`=0 runs it unelevated.
 - Agent protocol (M4): schema `proto/seemless.proto`; after editing it run
   `scripts/gen-proto.sh` (Swift; `--check` in CI). Rust regenerates on build.
   `seemlessctl mock-agent --socket /tmp/x.sock [--script proto/mock/notepad.json]`
   serves a fake agent; `seemlessctl agent hello|info --socket <path>` (or
-  `--name <vm>`) talks to it. Socket paths must be under 104 bytes: use
+  `--name <vm>`) talks to it. `agent windows [--follow s]` prints a VM's
+  real window list, `agent hittest --id N x y` one hit test (WP5.2),
+  `agent programs [--search w] [--icons <dir>] [--launch <key|name>]` the installed
+  programs (ListApps/Launch, agent 0.0.13; the app's Programs grid, docs/05). `agent atlas [--seconds N]
+  [--check-pixels]` holds the atlas lease, prints validated `AtlasFrame`s
+  and checks every display frame's slots (WP5.4);
+  per VM, `seemlessctl zen --atlas off` (VM ▸ Use Per-Window Capture in Zen) runs Zen without the atlas (tier 2 only). Socket paths must be under 104 bytes: use
   `/tmp`, not the scratchpad.
 - Zen mode (Z1 preview, docs/05): needs a VM run with `--export-display`.
-  `SEEMLESS_OPEN=zen:<vm>` enters it at launch,
-  `SEEMLESS_ZEN_AGENT=<mock-agent socket>` drives windows from a script
-  until the Windows agent exists, and `SEEMLESS_ZEN_SCALE` sets points per
-  guest pixel. `SEEMLESS_OPEN=display:<vm>` runs Show Display at launch
-  (the desktop window for an exported display); `SEEMLESS_DISPLAY_TYPE='text\n'`
+  `--open zen:<vm>` (app launch argument) enters it at launch,
+  `seemlessctl developer --agent-socket <mock-agent socket>` (app: Settings ▸
+  Developer; `--clear-agent-socket` undoes it) drives windows from a script
+  instead of the VM's agent, and Zen draws guest pixels at the VM's display
+  scaling (standard 1 pt, Retina 1 screen pixel; `seemlessctl zen --scaling`).
+  `--open display:<vm>` runs Show Display at launch
+  (the desktop window for an exported display); `--display-type 'text\n'`
   then types into it through the window (lowercase, digits, space, `\n`;
   synthetic CGEvents need a permission this Mac lacks), and
-  `SEEMLESS_DISPLAY_SCALE` sets points per guest pixel.
-  `SEEMLESS_OPEN=select:<vm>` only selects a VM (for
-  screenshots of the running layout). `SEEMLESS_ZEN_STATS=1` logs hit
-  tests, `SetWindowRect`s and frames every 10 s, and each click's guest pixel.
+  `--display-scale <pt>` sets points per guest pixel.
+  `--open select:<vm>` only selects a VM (for
+  screenshots of the running layout). **No Zen environment switches (D17):**
+  per-VM Zen settings are in `display.json` (`seemlessctl zen [--app-hosts]
+  [--atlas] [--scaling]`, the VM menu), developer ones in `<root>/developer.json`
+  (`seemlessctl developer`, Settings ▸ Developer); both are read when Zen
+  starts. `developer --zen-stats on` logs hit
+  tests, `SetWindowRect`s and frames every 10 s, and each click's guest pixel;
+  `--zen-script '<steps>'` runs the WP5.3 test script (single-process Zen).
+  Per-app hosts (WP6.8, on by default; per VM: VM ▸ Show Programs as Separate Mac
+  Apps, `zen --app-hosts on|off`): each program is its
+  own Mac app (`<root>/app-hosts/`); `developer --minimize-test <s>` Dock-minimises and
+  restores each host's first window (check with `lsappinfo list`).
   Real Windows windows before the agent exists: run
   `proto/mock/zen-guest-helper.ps1` in the guest (needs the guest's network)
   and `mock-agent --script proto/mock/notepad-live.json`. Test list and
   results: `docs/testing/seamless.md`.
 - Desktop mode and first run (P2, `docs/testing/desktop-mode.md`): the app
-  starts VMs exported and opens its desktop window. `SEEMLESS_OPEN=welcome`
-  shows the first-run flow; `SEEMLESS_FIRSTRUN_ISO=<iso>`,
-  `SEEMLESS_FIRSTRUN_PROFILE=lean|leanXbox|fat`, `SEEMLESS_FIRSTRUN_GO=1`
-  run it without clicks. Desktop window switches: `SEEMLESS_DISPLAY_RESIZE=WxH`
-  (points), `_FULLSCREEN=1`, `_KEYS=ctrlAltDelete` (any `GuestKeyCombo`),
-  `_TYPE` now takes `{cmd}`, `{cmd+a}`, `{shift+h}`, `{ret}`, `{wait}`;
-  `_LOG=1` logs size requests. Guest drivers for installs:
-  `$SEEMLESS_GUEST_DRIVERS`, the bundle's `Resources/guest-drivers`, or
+  starts VMs exported and opens its desktop window. Launch arguments:
+  `--open welcome` shows the first-run flow; `--firstrun-iso <iso>`,
+  `--firstrun-profile lean|leanXbox|fat`, `--firstrun-go`
+  run it without clicks. Desktop window: `--display-resize WxH`
+  (points), `--display-fullscreen`, `--display-keys ctrlAltDelete` (any
+  `GuestKeyCombo`), `--display-type` takes `{cmd}`, `{cmd+a}`, `{shift+h}`,
+  `{ret}`, `{wait}`; `--display-delay <s>`; `--display-log` (or Settings ▸
+  Developer) logs size requests. Guest drivers for installs: an explicit
+  folder (Settings ▸ Developer, `--guest-drivers`; `seemlessctl drivers
+  status --guest-drivers`), the bundle's `Resources/guest-drivers` (empty
+  in releases), the downloaded `<root>/guest-drivers`, or
   `build/guest-drivers` (viogpu3d + netkvm + vioserial copied from
-  `build/s3/drivers` and `build/wp42/drivers`). Per-VM display settings:
+  `build/s3/drivers` and `build/wp42/drivers`). Releases download UTM's
+  signed viogpu3d on first run (Q13): `seemlessctl drivers [status]`,
+  `drivers fetch [--root] [--url]`; the app's Driver download URL setting
+  (or `--drivers-url`) fetches
+  the same pinned file from a local server for tests. A developer's
+  `build/guest-drivers` means no download: test the download with a bundle
+  copied outside the repo. Per-VM display settings:
   `vms/<name>/display.json`.
 - D3D12 backend (WP7.5): `scripts/build-deps.sh moltenvk vkd3d`, then
   `scripts/d3d12-host/build.sh` and `build/wp75/bin/d3d12hosttest
   build/prefix/lib/libvkd3d-proton-d3d12.dylib` (ladder rungs 1–3 on the
   host); `guest/tools/d3d12test/build.sh` builds the guest test exe.
   Runbook: `docs/spikes/WP7.5-d3d12-host-backend.md`.
+- D3D12 → Metal backend (WP7.10, D3c): `scripts/wp76/build-dxmt-d3d12.sh`
+  (DXMT pin + `patches/dxmt-d3d12/` + generated DirectX-Headers; needs
+  Xcode's Metal Toolchain) → `build/wp76/prefix/lib/libdxmt-native.dylib`
+  (D3D11 + D3D12); test with `d3d12hosttest` on it. `--virgl` also builds
+  virglrenderer + `patches/virglrenderer/` into `build/wp76/virgl-prefix`.
+  In the guest (WP7.10b): `bench d3d12 --library <dylib> --d3d11-library <dylib>
+  --renderer-prefix build/wp76/virgl-prefix` (absolute paths; no capset overrides).
+  `scripts/wp76/test-shader-frontend.sh` tests the DXIL front-end selection
+  and the Metal Shader Converter loader. D3D12 submits through Metal 4 by
+  default (WP7.10d); Metal 3 is the per-VM setting "Direct3D 12 submission"
+  (VM Settings ▸ Graphics & Network, `vm set --d3d12-submission metal3`, bench
+  `--d3d12-submission`). **No environment switches anywhere (owner,
+  2026-12-14):** every setting is configuration in the app or a typed CLI
+  option; QEMU and the bench host never inherit renderer variables
+  (`QEMUCommand.processEnvironment`). Never remove single allocations from a
+  long-lived `MTLResidencySet`: it panicked macOS once (note §9). Notes:
+  `docs/spikes/WP7.6-d3d12-metal4.md` §7–9.
+- D3D12 bench (WP7.10c, `docs/testing/d3d12-bench.md`): `guest/tools/d3d12bench/build.sh`,
+  then `seemlessctl bench d3d12 --root build/wp75/root --name wp75 --capset-caps 0xf7
+  --vkd3d-shader-model 6_6 --out x.json` (guest; boots a stopped VM, types into cmd over
+  QMP, reads results after power-off) or `--target host [--library <dylib>]` (no VM).
+  `bench compare before.json after.json` (exit 1 if worse), `bench show x.json`.
+  Baselines in `docs/bench/`.
 - Tests: `swift test --package-path kit` (integration tests boot real QEMU to
   firmware; they skip themselves if `build/prefix` is missing).
 - Smoke-boot the stack: `scripts/smoke-qemu.sh` (headless) or `--window`

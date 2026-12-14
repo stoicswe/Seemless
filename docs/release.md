@@ -52,7 +52,9 @@ Seemless.app/Contents/
   `LC_RPATH` (`man dlopen`), so no `DYLD_*` variable is needed. Binaries with
   entitlements ignore `DYLD_*` anyway.
 - `HostStack` (`kit/Sources/SeemlessKit/QEMUCommand.swift`) has two layouts.
-  `locate()` checks `$SEEMLESS_PREFIX`, then the app bundle containing the
+  `locate(explicit:)` takes an explicit prefix first (`seemlessctl --prefix`,
+  the app's Settings ▸ Developer ▸ Host stack folder or `--prefix` launch
+  argument; no environment variable, docs/01 D17), then the app bundle containing the
   running executable (the app in `Contents/MacOS` or `seemlessctl` in
   `Contents/Helpers`), then `build/prefix` (development). In the bundle
   layout QEMU gets `-L Contents/Resources/qemu` and
@@ -65,7 +67,35 @@ Seemless.app/Contents/
   `@executable_path` resolving inside the bundle; an absolute rpath; a
   dylib id that is not `@rpath/<leaf>`; anything naming `build/prefix`, a
   home directory or Homebrew; a minimum macOS newer than
-  `LSMinimumSystemVersion`.
+  `LSMinimumSystemVersion`. It also fails on any Windows driver file
+  (`.inf`, `.sys`, `.cat`) or a `Resources/guest-drivers` folder.
+
+### Guest drivers: downloaded on the user's Mac, not bundled (Q13)
+
+The app contains no Windows guest drivers (owner decision Q13,
+2026-12-14, docs/10). On first run the welcome flow downloads UTM's signed
+Neptune release, pinned in kit (`GuestDriverRelease.pinned`) and in
+`scripts/versions.lock` (`neptune-drivers`: v0.6,
+`viogpu3d-arm64x-signed.zip`, 2,784,710 bytes, SHA-256 `723131a1…`; a kit
+test checks the two agree). `GuestDriverInstaller` resumes a partial
+download (HTTP Range, `<root>/cache/guest-drivers/<sha>.zip.part`), checks
+size and SHA-256 before using the file, unpacks it with `ditto` and moves
+`drivers/viogpu3d` to `<root>/guest-drivers/viogpu3d` with a `.release`
+record. `GuestDrivers.locate()` looks there after an explicit folder
+(`seemlessctl drivers status --guest-drivers`, the app's Developer setting or
+`--guest-drivers` launch argument)
+and the bundle's `Resources/guest-drivers` (kept empty in releases) and
+before a developer's `build/guest-drivers`. Offline, the welcome flow says
+so and offers Try Again; Windows can still install with basic graphics.
+
+- `seemlessctl drivers [status]` prints the pin, the install and the folder
+  installs would use; `seemlessctl drivers fetch [--root <dir>]` downloads
+  it (`--url` fetches the same file from elsewhere; the hash still decides).
+- The app's Settings ▸ Developer ▸ Driver download URL (or the
+  `--drivers-url <url>` launch argument) does the same for tests (a local
+  server serving the cached zip), so a first run can be checked without GitHub.
+- Bumping the driver: change both pins together, after S2-style checks of
+  the new release's signatures (docs/01 D12).
 
 ## Signing and notarization (WP8.2)
 
@@ -195,11 +225,10 @@ from pinned source for macOS 26 and QEMU drops gnutls, SDL, libusb and zstd
    repository licence is MIT).
 3. **UTM's logo in the firmware** (docs/10 rule 6): `edk2-aarch64-code.fd`
    is still QEMU/UTM's build.
-4. **Guest drivers and guest tools** are not in the app yet (Q1, Q13; the
-   agent waits for WP4.2/Q12). If Q13 says to bundle drivers, they go in
-   `Contents/Resources/guest-drivers/<driver>/` (P2's
-   `GuestDrivers.locate()` looks there), and `package-release.sh` plus
-   `THIRD_PARTY.md` need a copy step and notices rows.
+4. **Guest drivers** (Q13, decided 2026-12-14): never bundled; the app
+   downloads UTM's signed release on the user's Mac (above). NetKVM and
+   vioserial are not in that zip: releases have only `viogpu3d` until their
+   source is decided. Guest tools (the agent) wait for Q12.
 5. QEMU logs `rom: file vgabios-ramfb.bin … No such file` at start: the
    ramfb device looks for SeaBIOS's legacy VGA ROM, which UEFI on aarch64
    does not use. Not bundled on purpose (SeaBIOS is LGPL-3.0); harmless.

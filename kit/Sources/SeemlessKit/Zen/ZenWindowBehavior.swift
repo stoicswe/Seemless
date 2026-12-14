@@ -287,3 +287,22 @@ public struct LiveResizePacer: Sendable {
         lastSentAt = now
     }
 }
+
+/// An app's minimum window size, learned during a Mac-side resize: when the
+/// guest answers a `SetWindowRect` with a larger size than asked (Windows
+/// enforces the app's `WM_GETMINMAXINFO`), that size is the minimum, and the
+/// Mac window stops there instead of cropping the app (testing 2026-12-13:
+/// Microsoft Store, 502 px wide, was cut to 417 until the resize ended).
+public struct ZenMinimumSize: Sendable, Equatable {
+    public private(set) var width = 0, height = 0
+
+    public init() {}
+
+    /// Learns from one answer; true when the minimum grew.
+    public mutating func learn(requested: GuestRect, reported: GuestRect) -> Bool {
+        let old = self
+        if reported.width > requested.width { width = max(width, reported.width) }
+        if reported.height > requested.height { height = max(height, reported.height) }
+        return self != old
+    }
+}

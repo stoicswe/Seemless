@@ -37,8 +37,10 @@ final class DesktopSession: NSObject, NSWindowDelegate {
     private var scrollAccumulator = ScrollAccumulator()
     private var translator: KeyboardTranslator
     private(set) var preferences: DisplayPreferences
-    /// SEEMLESS_DISPLAY_SCALE: Mac points per guest pixel, overriding the preference.
+    /// `--display-scale`: Mac points per guest pixel, overriding the preference.
     private let scaleOverride: CGFloat?
+    /// Settings ▸ Developer ▸ Log display size requests (or `--display-log`).
+    private let logSizeRequests: Bool
     /// The size last asked of the guest; a scanout of (about) this size is
     /// our answer, anything else is the guest's own choice.
     private var lastRequest: (width: Int, height: Int)?
@@ -54,7 +56,8 @@ final class DesktopSession: NSObject, NSWindowDelegate {
 
     /// Connects to a running VM's exported display. Throws
     /// `DisplayError.notExported` when the VM has QEMU's own window instead.
-    static func start(vm: String, run: RunPaths, files: VMFiles, scaleOverride: CGFloat? = nil) async throws -> DesktopSession {
+    static func start(vm: String, run: RunPaths, files: VMFiles, scaleOverride: CGFloat? = nil,
+                      logSizeRequests: Bool = false) async throws -> DesktopSession {
         let display = try DisplayClient(run: run)
         // The size comes with the surface ring QEMU announces on connect; a
         // still screen sends no frame, so do not wait for one (as Zen).
@@ -79,11 +82,11 @@ final class DesktopSession: NSObject, NSWindowDelegate {
             throw error
         }
         return DesktopSession(vm: vm, files: files, display: display, qmp: qmp, renderer: renderer,
-                              geometry: geometry, scaleOverride: scaleOverride)
+                              geometry: geometry, scaleOverride: scaleOverride, logSizeRequests: logSizeRequests)
     }
 
     private init(vm: String, files: VMFiles, display: DisplayClient, qmp: QMPClient, renderer: ZenRenderer,
-                 geometry: DesktopGeometry, scaleOverride: CGFloat?) {
+                 geometry: DesktopGeometry, scaleOverride: CGFloat?, logSizeRequests: Bool) {
         self.vm = vm
         self.files = files
         self.display = display
@@ -91,6 +94,7 @@ final class DesktopSession: NSObject, NSWindowDelegate {
         self.renderer = renderer
         self.geometry = geometry
         self.scaleOverride = scaleOverride
+        self.logSizeRequests = logSizeRequests
         let prefs = DisplayPreferences.load(files)
         preferences = prefs
         translator = KeyboardTranslator(style: prefs.keyboard)
@@ -241,7 +245,7 @@ final class DesktopSession: NSObject, NSWindowDelegate {
         do {
             try display.requestSize(width: size.width, height: size.height, widthMM: mm.width, heightMM: mm.height)
             lastRequest = size
-            if ProcessInfo.processInfo.environment["SEEMLESS_DISPLAY_LOG"] != nil {
+            if logSizeRequests {
                 NSLog("Seemless display %@: requested %dx%d (%dx%d mm)", vm, size.width, size.height, mm.width, mm.height)
             }
         } catch {
@@ -258,7 +262,7 @@ final class DesktopSession: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Developer switch (SEEMLESS_DISPLAY_RESIZE=WxH): sets the content size
+    /// Launch argument `--display-resize WxH`: sets the content size
     /// in points and then does what the end of a live resize does.
     func resizeForTesting(points: CGSize) {
         let current = window.contentRect(forFrameRect: window.frame)
@@ -453,7 +457,7 @@ final class DesktopSession: NSObject, NSWindowDelegate {
 
     // MARK: Developer switches (checks without UI automation)
 
-    /// SEEMLESS_DISPLAY_TYPE: types `script` by sending key events through
+    /// `--display-type`: types `script` by sending key events through
     /// the window as the keyboard would (window → first responder or key
     /// equivalent → translator → QMP). Plain characters: lowercase letters,
     /// digits, space, `.`, `-`, newline. Braces hold keys and chords:

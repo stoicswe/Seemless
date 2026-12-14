@@ -105,6 +105,31 @@ import Testing
         #expect(command().environment["DYLD_FALLBACK_LIBRARY_PATH"] == "/p/lib:/p/ANGLE.xcarchive/Products/usr/local/lib")
     }
 
+    @Test func d3d12SubmissionComesFromTheVMSetting() {
+        // WP7.10d: Metal 4 by default, Metal 3 when the user picks it.
+        #expect(command().environment["DXMT_D3D12_METAL4"] == "1")
+        var cfg = VMConfig(cpuCount: 2, memoryMiB: 4096, macAddress: "02:00:00:00:00:01")
+        cfg.d3d12Submission = .metal3
+        #expect(command(config: cfg).environment["DXMT_D3D12_METAL4"] == "0")
+        cfg.graphicsBackend = .d3dmetal
+        #expect(command(config: cfg).environment["DXMT_D3D12_METAL4"] == nil)
+    }
+
+    @Test func userEnvironmentNeverReachesTheRenderer() {
+        // Owner, 2026-12-14: no environment switches. Renderer variables from
+        // the user's environment are dropped; the app's own values win.
+        let inherited = ["PATH": "/usr/bin", "HOME": "/Users/u", "DXMT_D3D12_METAL4": "0", "NPT_CAPSET_CAPS": "0xff",
+                         "VKD3D_SHADER_MODEL": "6_6", "MTL_DEBUG_LAYER": "1", "DYLD_INSERT_LIBRARIES": "/x.dylib",
+                         "MVK_CONFIG_LOG_LEVEL": "4", "DXMT_LOG_LEVEL": "debug"]
+        let env = QEMUCommand.processEnvironment(inherited: inherited, additions: command().environment)
+        #expect(env["PATH"] == "/usr/bin" && env["HOME"] == "/Users/u")
+        #expect(env["DXMT_D3D12_METAL4"] == "1")
+        for key in ["NPT_CAPSET_CAPS", "VKD3D_SHADER_MODEL", "MTL_DEBUG_LAYER", "DYLD_INSERT_LIBRARIES",
+                    "MVK_CONFIG_LOG_LEVEL", "DXMT_LOG_LEVEL"] {
+            #expect(env[key] == nil, "\(key) leaked from the user's environment")
+        }
+    }
+
     @Test func swtpmUsesPerVMStateAndRunSocket() {
         let args = command().swtpmArguments.joined(separator: " ")
         #expect(args == "socket --tpm2 --tpmstate dir=/vm/tpm/ --ctrl type=unixio,path=/r/swtpm.sock --log file=/r/swtpm.log,level=5 --terminate")
@@ -160,6 +185,17 @@ import Testing
                            portForwards: [.init(hostPort: 8080, guestPort: 80)], macAddress: "02:00:00:00:00:01")
         let data = try JSONEncoder().encode(cfg)
         #expect(try JSONDecoder().decode(VMConfig.self, from: data) == cfg)
+    }
+
+    @Test func d3d12SubmissionDefaultsToMetal4AndPersists() throws {
+        // Configs written before WP7.10d have no field: Metal 4.
+        var cfg = VMConfig(cpuCount: 4, memoryMiB: 8192, macAddress: "02:00:00:00:00:01")
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(cfg)) as! [String: Any]
+        json.removeValue(forKey: "d3d12Submission")
+        let old = try JSONDecoder().decode(VMConfig.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(old.d3d12Submission == .metal4)
+        cfg.d3d12Submission = .metal3
+        #expect(try JSONDecoder().decode(VMConfig.self, from: JSONEncoder().encode(cfg)).d3d12Submission == .metal3)
     }
 }
 
@@ -220,13 +256,15 @@ import Testing
         let qemu = helpers.appending(path: "qemu-system-aarch64")
         FileManager.default.createFile(atPath: qemu.path(percentEncoded: false), contents: Data(),
                                        attributes: [.posixPermissions: 0o755])
-        let found = HostStack.locate(environment: [:], executable: app.appending(path: "Contents/MacOS/Seemless"),
+        let found = HostStack.locate(executable: app.appending(path: "Contents/MacOS/Seemless"),
                                      currentDirectory: tmp)
         #expect(found?.layout == .appBundle)
         #expect(found?.qemu.resolvingSymlinksInPath() == qemu.resolvingSymlinksInPath())
-        let ctl = HostStack.locate(environment: [:], executable: helpers.appending(path: "seemlessctl"), currentDirectory: tmp)
+        let ctl = HostStack.locate(executable: helpers.appending(path: "seemlessctl"), currentDirectory: tmp)
         #expect(ctl?.layout == .appBundle)
-        // SEEMLESS_PREFIX still wins.
-        #expect(HostStack.locate(environment: ["SEEMLESS_PREFIX": "/x"], executable: qemu)?.layout == .prefix)
+        // An explicit prefix (`seemlessctl --prefix`) still wins.
+        let explicit = HostStack.locate(explicit: URL(filePath: "/x", directoryHint: .isDirectory), executable: qemu)
+        #expect(explicit?.layout == .prefix)
+        #expect(explicit?.prefix.path(percentEncoded: false) == "/x/")
     }
 }

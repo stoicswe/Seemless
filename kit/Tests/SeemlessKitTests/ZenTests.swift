@@ -22,6 +22,18 @@ private func window(_ id: UInt64, _ x: Int32, _ y: Int32, _ w: UInt32, _ h: UInt
 @Suite struct ZenWindowModelTests {
     let display = GuestRect(x: 0, y: 0, width: 1280, height: 800)
 
+    @Test func summaryLine() {
+        var m = ZenWindowModel(bounds: GuestRect(x: 0, y: 0, width: 1280, height: 800))
+        var w = window(7, 10, 20, 640, 480, title: "notes.txt - Notepad")
+        w.appKey = "c:\\program files\\windowsapps\\notepad.exe"
+        _ = m.apply(.windowSnapshot(.with { $0.windows = [w] }))
+        #expect(m.windows[7]?.summary == "* 7 normal normal 640x480+10+20 notepad.exe \"notes.txt - Notepad\"")
+        var d = window(8, 30, 40, 300, 200, title: "Open", kind: .dialog, owner: 7)
+        d.appKey = ""
+        _ = m.apply(.windowAdded(.with { $0.window = d }))
+        #expect(m.windows[8]?.summary == "* 8 dialog normal 300x200+30+40 owner=7 ? \"Open\"")
+    }
+
     @Test func snapshotAddsThenDiffs() {
         var m = ZenWindowModel(bounds: display)
         let first = m.apply(.windowSnapshot(.with { $0.windows = [window(1, 100, 80, 640, 480), window(2, 300, 200, 400, 300)] }))
@@ -108,6 +120,19 @@ private func window(_ id: UInt64, _ x: Int32, _ y: Int32, _ w: UInt32, _ h: UInt
     // Guest 1280x800 placed with its top-left at Mac point (100, 900), 1 pt per pixel.
     let g = ZenGeometry(guestWidth: 1280, guestHeight: 800, topLeft: CGPoint(x: 100, y: 900), pointsPerPixel: 1)
 
+    @Test func zenAsksForAGuestDisplayFillingTheUsableArea() {
+        // 1512x949 pt usable (MacBook Pro 14" below the menu bar), 1 pt per
+        // pixel: width to a multiple of 8, height plus the 48 px taskbar.
+        let s = ZenGeometry.guestDisplaySize(forUsableArea: CGSize(width: 1512, height: 949), pointsPerPixel: 1)
+        #expect(s.width == 1512 && s.height == 996)
+        // Half a point per pixel (Retina pixels): twice the pixels.
+        let r = ZenGeometry.guestDisplaySize(forUsableArea: CGSize(width: 1512, height: 949), pointsPerPixel: 0.5)
+        #expect(r.width == 3024 && r.height == 1946)
+        // The work area then covers the whole usable area.
+        let g = ZenGeometry(guestWidth: s.width, guestHeight: s.height, topLeft: .zero, pointsPerPixel: 1)
+        #expect(g.assumedWorkArea == GuestRect(x: 0, y: 0, width: 1512, height: 948))
+    }
+
     @Test func guestRectsMapToCocoaFrames() {
         let f = g.macFrame(for: GuestRect(x: 10, y: 20, width: 300, height: 200))
         #expect(f == CGRect(x: 110, y: 680, width: 300, height: 200))  // y-up: 900 - 20 - 200
@@ -177,6 +202,22 @@ private func window(_ id: UInt64, _ x: Int32, _ y: Int32, _ w: UInt32, _ h: UInt
         for code in [C.client, C.close, C.minButton, C.maxButton, C.sysMenu, 0, 999] {
             #expect(ZenHitArea(hitTestCode: code) == .passThrough, "\(code) goes to the guest")
         }
+    }
+
+    @Test func appMinimumsAreLearnedFromLargerAnswers() {
+        var m = ZenMinimumSize()
+        let asked = GuestRect(x: 0, y: 0, width: 417, height: 552)
+        let store = GuestRect(x: 0, y: 0, width: 502, height: 552)
+        var grew = m.learn(requested: asked, reported: store)
+        #expect(grew && m.width == 502 && m.height == 0)
+        // The same answer again, or one that took the size asked: nothing new.
+        grew = m.learn(requested: asked, reported: store)
+        #expect(!grew)
+        let fits = GuestRect(x: 0, y: 0, width: 600, height: 400)
+        grew = m.learn(requested: fits, reported: fits)
+        #expect(!grew)
+        grew = m.learn(requested: GuestRect(x: 0, y: 0, width: 600, height: 100), reported: GuestRect(x: 0, y: 0, width: 600, height: 240))
+        #expect(grew && m.width == 502 && m.height == 240)
     }
 
     @Test func resizingKeepsTheOppositeEdgesAndAMinimum() {
@@ -537,6 +578,16 @@ private func window(_ id: UInt64, _ x: Int32, _ y: Int32, _ w: UInt32, _ h: UInt
         #expect(w.shouldSwitch(hasOpenWindows: false, now: 1.3))
     }
 
+    @Test func theDefaultCoversAProgramSwappingWindows() {
+        var w = ZenLastWindowWatch()
+        #expect(w.delay == 1.0)
+        _ = w.update(hasOpenWindows: true, now: 0)
+        #expect(w.update(hasOpenWindows: false, now: 1) == .checkAfter(1.0))
+        // Run closed at 1 s; Notepad appears 0.8 s later: no switch.
+        #expect(w.update(hasOpenWindows: true, now: 1.8) == .none)
+        #expect(!w.shouldSwitch(hasOpenWindows: true, now: 2))
+    }
+
     @Test func neverFiresWhenZenStartsEmpty() {
         var w = ZenLastWindowWatch()
         #expect(w.update(hasOpenWindows: false, now: 0) == .none)
@@ -573,5 +624,271 @@ private func window(_ id: UInt64, _ x: Int32, _ y: Int32, _ w: UInt32, _ h: UInt
         #expect(m.hasOpenAppWindows, "minimised: the app still runs")
         _ = m.apply(.windowRemoved(.with { $0.id = 1 }))
         #expect(!m.hasOpenAppWindows, "a tooltip alone is not an app window")
+    }
+}
+
+@Suite struct ZenFirstSnapshotTests {
+    @Test func enteringZenWithNoProgramShowsTheDesktop() {
+        var w = ZenLastWindowWatch(delay: 0.3)
+        #expect(w.firstSnapshot(hasOpenWindows: false, now: 0) == .checkAfter(0.3))
+        #expect(w.shouldSwitch(hasOpenWindows: false, now: 0.3))
+        var open = ZenLastWindowWatch(delay: 0.3)
+        #expect(open.firstSnapshot(hasOpenWindows: true, now: 0) == .none)
+        #expect(open.sawWindows)
+    }
+}
+
+@Suite struct ZenReturnWatchTests {
+    @Test func aProgramThatStaysOpenBringsZenBack() {
+        var w = ZenReturnWatch(delay: 0.5)
+        #expect(w.update(hasOpenWindows: false, now: 0) == .none)
+        #expect(w.update(hasOpenWindows: true, now: 1) == .checkAfter(0.5))
+        #expect(w.update(hasOpenWindows: true, now: 1.2) == .none)   // already pending
+        #expect(!w.shouldReturn(hasOpenWindows: true, now: 1.3))
+        #expect(w.shouldReturn(hasOpenWindows: true, now: 1.5))
+    }
+
+    @Test func aSplashThatClosesAtOnceDoesNot() {
+        var w = ZenReturnWatch(delay: 0.5)
+        _ = w.update(hasOpenWindows: true, now: 1)
+        #expect(w.update(hasOpenWindows: false, now: 1.1) == .none)
+        #expect(!w.shouldReturn(hasOpenWindows: false, now: 1.5))
+        // The real window after the splash starts a fresh wait.
+        #expect(w.update(hasOpenWindows: true, now: 1.4) == .checkAfter(0.5))
+        #expect(!w.shouldReturn(hasOpenWindows: true, now: 1.5))
+        #expect(w.shouldReturn(hasOpenWindows: true, now: 1.9))
+    }
+}
+
+@Suite struct ZenGuestStackTests {
+    let notepad = GuestRect(x: 0, y: 0, width: 800, height: 552)
+    let explorer = GuestRect(x: 7, y: 0, width: 786, height: 545)
+
+    @Test func theSnapshotOrderAndRaisesDecideWhoIsCovered() {
+        var s = ZenGuestStack()
+        s.reset(backToFront: [21, 24])          // Explorer (24) in front
+        let shown: [UInt64: GuestRect] = [21: notepad, 24: explorer]
+        #expect(s.front == 24)
+        #expect(s.isCovered(21, shown: shown) && !s.isCovered(24, shown: shown))
+        s.raise(21)                              // clicked Notepad on the Mac
+        #expect(s.front == 21 && s.isCovered(24, shown: shown) && !s.isCovered(21, shown: shown))
+    }
+
+    @Test func onlyOverlappingShownWindowsCover() {
+        var s = ZenGuestStack()
+        s.reset(backToFront: [1, 2])
+        let apart: [UInt64: GuestRect] = [1: GuestRect(x: 0, y: 0, width: 100, height: 100),
+                                          2: GuestRect(x: 200, y: 0, width: 100, height: 100)]
+        #expect(!s.isCovered(1, shown: apart))
+        // Minimised (not shown) windows cover nothing.
+        #expect(!s.isCovered(1, shown: [1: notepad]))
+        s.remove(2)
+        s.raise(3)
+        #expect(s.frontFirst == [3, 1])
+    }
+}
+
+/// WP5.3: clicks never reach a window Windows did not bring to the front.
+@Suite struct ZenFocusTests {
+    @Test func aPressActivatesUnlessTheWindowIsAlreadyInFront() {
+        var f = ZenFocus()
+        #expect(f.needsActivation(21))
+        let first = f.activation(21, .activated)
+        #expect(first == .send)
+        #expect(!f.needsActivation(21), "the answer says it is in front")
+        #expect(f.needsActivation(24))
+        // Windows moved the foreground itself (a dialog, Alt+Tab in the guest).
+        f.foregroundChanged(24)
+        #expect(f.needsActivation(21))
+        #expect(!f.needsActivation(24))
+        f.foregroundChanged(0)
+        #expect(f.needsActivation(24))
+        f.activation(24, .activated)
+        f.deactivated()
+        #expect(f.needsActivation(24), "a Mac app had focus: activate again")
+    }
+
+    @Test func aRefusedOrUnansweredActivationDropsThePressAndItsRelease() {
+        var f = ZenFocus()
+        f.activation(21, .activated)
+        for outcome in [ZenFocus.Outcome.refused, .timedOut] {
+            let d = f.activation(24, outcome)
+            #expect(d == .drop)
+            let pressed = f.press("left", d)
+            #expect(!pressed)
+            #expect(f.droppedButtons == ["left"])
+            let released = f.release("left")
+            #expect(!released, "the release of a dropped press is dropped too")
+            let next = f.release("left")
+            #expect(next, "the next release is not")
+            #expect(f.needsActivation(21), "who is in front is unknown after a refusal")
+        }
+        // A later press that gets through clears a stale drop.
+        _ = f.press("right", .drop)
+        let sent = f.press("right", .send)
+        let up = f.release("right")
+        #expect(sent && up)
+    }
+
+    @Test func agentsWithoutActivateFallBackToRaising() {
+        var f = ZenFocus()
+        let d = f.activation(21, .unsupported)
+        #expect(d == .raiseThenSend)
+        #expect(!f.activateSupported)
+        #expect(!f.needsActivation(24), "never asked again")
+        let pressed = f.press("left", .raiseThenSend)
+        #expect(pressed)
+    }
+
+    @Test func cursorKindsMapToNativeShapes() {
+        #expect(ZenCursor(.ibeam) == .iBeam)
+        #expect(ZenCursor(.sizeWe) == .resizeLeftRight)
+        #expect(ZenCursor(.sizeNs) == .resizeUpDown)
+        #expect(ZenCursor(.sizeNwse) == .resizeDiagonalNWSE)
+        #expect(ZenCursor(.sizeNesw) == .resizeDiagonalNESW)
+        #expect(ZenCursor(.hand) == .pointingHand)
+        #expect(ZenCursor(.wait) == .busy)
+        #expect(ZenCursor(.hidden) == .hidden)
+        #expect(ZenCursor(.UNRECOGNIZED(99)) == .arrow, "unknown kinds from the guest are an arrow")
+        #expect(ZenCursor(.unspecified) == .arrow)
+    }
+
+    @Test func modifiersFollowTheMac() {
+        let shiftL: UInt = 0x0002, ctrlL: UInt = 0x0001, caps: UInt = 1 << 16
+        // Shift held when the click came in: pressed in the guest.
+        #expect(GuestKeyMap.modifierSync(flags: shiftL, held: []) == [.key(qcode: "shift", down: true)])
+        // Ctrl released while another app had focus: released in the guest.
+        #expect(GuestKeyMap.modifierSync(flags: 0, held: ["ctrl", "a"]) == [.key(qcode: "ctrl", down: false)])
+        #expect(GuestKeyMap.modifierSync(flags: shiftL | ctrlL, held: ["shift", "ctrl"]).isEmpty)
+        // Caps Lock is a lock state, never synced as a held key.
+        #expect(GuestKeyMap.modifierSync(flags: caps, held: []).isEmpty)
+    }
+}
+
+@Suite struct ZenAtlasTests {
+    private func entry(_ id: UInt64, _ x: Int32, _ y: Int32, _ w: UInt32, _ h: UInt32, content: (UInt32, UInt32)? = nil) -> Seemless_V1_AtlasEntry {
+        .with {
+            $0.id = id
+            $0.atlasRect = .with { $0.x = x; $0.y = y; $0.width = w; $0.height = h }
+            $0.contentSize = .with { $0.width = content?.0 ?? w; $0.height = content?.1 ?? h }
+        }
+    }
+    private func frame(_ serial: UInt64, _ entries: [Seemless_V1_AtlasEntry], shown: Bool = true,
+                       size: (UInt32, UInt32) = (1920, 1080), dropped: [UInt64] = []) -> Seemless_V1_AtlasFrame {
+        .with {
+            $0.serial = serial
+            $0.shown = shown
+            $0.atlasSize = .with { $0.width = size.0; $0.height = size.1 }
+            $0.entries = entries
+            $0.dropped = dropped
+        }
+    }
+    private func info(_ id: UInt64, x: Int32, y: Int32, w: UInt32, h: UInt32) -> ZenWindowInfo {
+        var m = ZenWindowModel(bounds: GuestRect(x: 0, y: 0, width: 1920, height: 1080))
+        _ = m.apply(.windowSnapshot(.with { $0.windows = [window(id, x, y, w, h)] }))
+        return m.windows[id]!
+    }
+
+    @Test func noAtlasMeansDesktopCrops() {
+        let a = ZenAtlas()
+        #expect(a.source(for: info(1, x: 0, y: 0, w: 100, h: 100), guestWidth: 1920, guestHeight: 1080) == .desktop)
+    }
+
+    @Test func slotsBecomeTextureRectangles() throws {
+        var a = ZenAtlas()
+        try a.apply(frame(3, [entry(1, 2, 2, 832, 608, content: (800, 600))], dropped: [9]))
+        #expect(a.shown && a.dropped == [9])
+        // The whole window on the display: its content at the slot's origin.
+        let whole = a.source(for: info(1, x: 500, y: 300, w: 800, h: 600), guestWidth: 1920, guestHeight: 1080)
+        let gw = 1920.0, gh = 1080.0
+        let wholeWant = ZenPixelSource.atlas(u: 2 / gw, v: 2 / gh, width: 800 / gw, height: 600 / gh)
+        #expect(whole == wholeWant)
+        // Hanging off the left edge: only the visible part, from the right place.
+        let clipped = a.source(for: info(1, x: -100, y: 0, w: 800, h: 600), guestWidth: 1920, guestHeight: 1080)
+        let clippedWant = ZenPixelSource.atlas(u: 102 / gw, v: 2 / gh, width: 700 / gw, height: 600 / gh)
+        #expect(clipped == clippedWant)
+        // Not in the atlas (yet), or the display changing size: hold the last picture.
+        #expect(a.source(for: info(2, x: 0, y: 0, w: 10, h: 10), guestWidth: 1920, guestHeight: 1080) == .hold)
+        #expect(a.source(for: info(1, x: 0, y: 0, w: 800, h: 600), guestWidth: 1280, guestHeight: 720) == .hold)
+        a.remove(1)
+        #expect(a.source(for: info(1, x: 0, y: 0, w: 800, h: 600), guestWidth: 1920, guestHeight: 1080) == .hold)
+    }
+
+    @Test func overlayDownMeansDesktopAgain() throws {
+        var a = ZenAtlas()
+        try a.apply(frame(1, [entry(1, 2, 2, 100, 100)]))
+        try a.apply(frame(2, [], shown: false, size: (0, 0)))
+        #expect(!a.shown && a.slots.isEmpty)
+        #expect(a.source(for: info(1, x: 0, y: 0, w: 100, h: 100), guestWidth: 1920, guestHeight: 1080) == .desktop)
+    }
+
+    @Test func refusesBadFramesWhole() throws {
+        var a = ZenAtlas()
+        try a.apply(frame(5, [entry(1, 2, 2, 100, 100)]))
+        let bad: [(Seemless_V1_AtlasFrame, ZenAtlas.Refusal)] = [
+            (frame(4, []), .stale),
+            (frame(6, [], size: (0, 1080)), .badSize),
+            (frame(6, [], size: (20000, 1080)), .badSize),
+            (frame(6, [entry(2, 1900, 0, 100, 100)]), .badEntry(2)),
+            (frame(6, [entry(2, -1, 0, 10, 10)]), .badEntry(2)),
+            (frame(6, [entry(2, 0, 0, 10, 10, content: (11, 10))]), .badEntry(2)),
+            (frame(6, [entry(2, 0, 0, 10, 10, content: (0, 10))]), .badEntry(2)),
+            (frame(6, [entry(2, 0, 0, 10, 10), entry(2, 20, 0, 10, 10)]), .duplicate(2)),
+            (frame(6, (0..<513).map { entry(UInt64($0), 0, 0, 1, 1) }), .tooMany),
+        ]
+        for (f, why) in bad {
+            #expect(throws: why) { try a.apply(f) }
+        }
+        #expect(a.serial == 5 && a.slots.keys.sorted() == [1], "unchanged")
+        #expect(a.refused == bad.count)
+        a.reset()
+        try a.apply(frame(1, []))
+        #expect(a.serial == 1, "a new agent counts from 1 again")
+    }
+}
+
+@Suite struct ZenAtlasGrowthTests {
+    private func atlas(_ w: UInt32, _ h: UInt32, dropped: [UInt64]) throws -> ZenAtlas {
+        var a = ZenAtlas()
+        try a.apply(.with { $0.serial = 1; $0.shown = true; $0.atlasSize = .with { $0.width = w; $0.height = h }; $0.dropped = dropped })
+        return a
+    }
+
+    @Test func growsOnlyWhenTheCurrentSizeDropsWindows() throws {
+        var g = ZenAtlasGrowth()
+        let base = (width: 1464, height: 996)
+        #expect(!g.update(try atlas(1464, 996, dropped: []), base: base))
+        // A frame from before the last resize does not count twice.
+        #expect(!g.update(try atlas(1000, 700, dropped: [1]), base: base))
+        #expect(g.update(try atlas(1464, 996, dropped: [1]), base: base))
+        #expect(g.size(base: base) == (1464, 1992))
+        #expect(!g.update(try atlas(1464, 996, dropped: [1]), base: base), "still the old size: wait for the resize")
+        #expect(g.update(try atlas(1464, 1992, dropped: [1]), base: base))
+        #expect(g.update(try atlas(1464, 2988, dropped: [1]), base: base))
+        #expect(!g.update(try atlas(1464, 3984, dropped: [1]), base: base), "at most four rows")
+        #expect(ZenAtlasGrowth().size(base: (3000, 5000)) == (3000, 5000))
+        var tall = ZenAtlasGrowth()
+        #expect(tall.update(try atlas(3000, 5000, dropped: [1]), base: (3000, 5000)))
+        #expect(tall.size(base: (3000, 5000)) == (3000, 8192))
+    }
+}
+
+@Suite struct ZenAtlasProbeTests {
+    @Test func samplesTheMiddleRowOfTheContent() {
+        let s = ZenAtlas.Slot(rect: GuestRect(x: 100, y: 50, width: 640, height: 480), contentWidth: 600, contentHeight: 400)
+        let p = ZenAtlasProbe.points(s)
+        #expect(p.count == 5)
+        #expect(p.allSatisfy { $0.y == 250 })
+        #expect(p.map(\.x) == [200, 300, 400, 500, 600])
+    }
+
+    @Test func namesColoursAndReadings() {
+        #expect(ZenAtlasProbe.name(r: 192, g: 32, b: 32) == "red")
+        #expect(ZenAtlasProbe.name(r: 32, g: 32, b: 192) == "blue")
+        #expect(ZenAtlasProbe.name(r: 255, g: 255, b: 255) == "white")
+        #expect(ZenAtlasProbe.name(r: 0, g: 0, b: 0) == "black")
+        #expect(ZenAtlasProbe.name(r: 120, g: 120, b: 120) == "other")
+        #expect(ZenAtlasProbe.reading(["red", "red"]) == "red")
+        #expect(ZenAtlasProbe.reading(["red", "blue"]) == "mixed")
     }
 }

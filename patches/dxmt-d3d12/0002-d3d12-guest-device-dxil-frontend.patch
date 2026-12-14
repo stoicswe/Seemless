@@ -1,0 +1,761 @@
+d3d12: a device Windows accepts through Neptune, DXIL front-end selection
+
+Seemless WP7.10b, on top of 0001 (docs/spikes/WP7.6-d3d12-metal4.md §8).
+
+- OPTIONS1: honest wave caps (32-wide SIMD groups, WaveOps on; airconv
+  lowers the DXIL wave ops). Zero lane counts made Windows' runtime refuse
+  the device through Triton (D3D12CreateDevice 0x887a0020).
+  Native16BitShaderOpsSupported only with Apple's converter (SM 6.2+).
+- IMPLEMENT_ME no longer aborts in native builds. Every call comes from an
+  untrusted guest, and Triton's command-list reset (SOSetTargets(0, 0, NULL))
+  killed the render worker. Function-level sites return (void, E_NOTIMPL
+  or 0) and log once. Reset-to-default calls are silent no-ops:
+  SOSetTargets unbind, SetPredication(NULL), default SetSamplePositions,
+  SetViewInstanceMask(0/1).
+- Graphics PSOs without an input layout skip the input-signature lookup.
+  Triton rebuilds the shader container without an ISGN part when the
+  vertex shader reads only system values (SV_VertexID), and every such PSO
+  failed on the host (E_FAIL), so draws were dropped.
+- d3d12_shader_frontend: chooses the DXIL front end.
+  - airconv executes up to SM 6.1. SM 6.1's additions are SV_ViewID, which
+    is view 0 at view-instancing tier 0, and barycentrics, which are
+    reported off. 6.1 is also the lowest model the runtime accepts from a
+    DXIL driver.
+  - Apple's Metal Shader Converter is loaded at run time only. Candidates:
+    $DXMT_METAL_SHADER_CONVERTER (a path; 0/off disables), then next to the
+    DXMT image, then /usr/local/lib. Copies inside D3DMetal are refused.
+    Required symbols are resolved only; the compile path is not wired yet,
+    so DXIL stays on airconv.
+  - DXMT_D3D12_SHADER_MODEL=6_x over-claims, for testing only.
+- npt_d3d12_dxil_shader_model export, read by Neptune's capset probe
+  (patches/virglrenderer/0002).
+
+diff --git a/src/d3d12/d3d12_buffer.cpp b/src/d3d12/d3d12_buffer.cpp
+index 388392e..8d5bbd0 100644
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -241,7 +241,7 @@ public:
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+   CreateRenderTargetView(const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_HR
+     return S_OK;
+   };
+ 
+@@ -254,7 +254,7 @@ public:
+       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
+       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_VOID
+   };
+ };
+ 
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index d8be312..d233f40 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1128,7 +1128,7 @@ public:
+                              : WMTBlitOptionNone;
+       } else {
+         // so it is buffer to buffer copy?
+-        IMPLEMENT_ME
++        IMPLEMENT_ME_VOID
+       }
+     }
+   };
+@@ -1176,7 +1176,7 @@ public:
+       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
+       D3D12_TILE_COPY_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_VOID
+   };
+ 
+   void STDMETHODCALLTYPE ResolveSubresource(
+@@ -1313,7 +1313,7 @@ public:
+     // optimization hints later)
+   };
+ 
+-  void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME };
++  void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME_VOID };
+ 
+   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
+     // no need to do anything here because because we encode the full descriptor table address in root argument
+@@ -1497,7 +1497,12 @@ public:
+   };
+ 
+   void STDMETHODCALLTYPE SOSetTargets(UINT StartSlot, UINT Count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *Views) {
+-    IMPLEMENT_ME
++    /* No stream output; unbinding (what a state reset sends) is a no-op. */
++    if (!Count || !Views)
++      return;
++    for (UINT i = 0; i < Count; i++)
++      if (Views[i].BufferLocation)
++        IMPLEMENT_ME_VOID
+   };
+ 
+   void STDMETHODCALLTYPE
+@@ -1814,10 +1819,12 @@ public:
+   }
+ 
+   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
+-    IMPLEMENT_ME
++    if (!pBuffer)
++      return; /* predication off: the only state there is */
++    IMPLEMENT_ME_VOID
+   };
+ 
+-  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) { IMPLEMENT_ME };
++  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) { IMPLEMENT_ME_VOID };
+ 
+   void STDMETHODCALLTYPE BeginEvent(UINT Metadata, const void *data, UINT size) {
+     // TODO: no-op for now
+@@ -2000,7 +2007,7 @@ public:
+       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
+       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
+   ) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_VOID
+   }
+ 
+   void STDMETHODCALLTYPE
+@@ -2008,7 +2015,7 @@ public:
+       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
+       ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges
+   ) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_VOID
+   }
+ 
+   void STDMETHODCALLTYPE
+@@ -2018,7 +2025,9 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   SetSamplePositions(UINT NumSamplesPerPixel, UINT NumPixels, D3D12_SAMPLE_POSITION *pSamplePositions) {
+-    IMPLEMENT_ME
++    if (!NumSamplesPerPixel || !NumPixels || !pSamplePositions)
++      return; /* back to the standard pattern, which is all there is */
++    IMPLEMENT_ME_VOID
+   }
+ 
+   void STDMETHODCALLTYPE
+@@ -2026,12 +2035,14 @@ public:
+       ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
+       UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode
+   ) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_VOID
+   }
+ 
+   void STDMETHODCALLTYPE
+   SetViewInstanceMask(UINT Mask) {
+-    IMPLEMENT_ME
++    if (Mask <= 1)
++      return; /* view instancing tier 0: one view */
++    IMPLEMENT_ME_VOID
+   }
+ 
+   void STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 4108c84..d8ea7c3 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -197,7 +197,7 @@ public:
+       const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts,
+       D3D12_TILE_MAPPING_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_VOID
+   };
+ 
+   void STDMETHODCALLTYPE CopyTileMappings(
+@@ -205,7 +205,7 @@ public:
+       ID3D12Resource *src_resource, const D3D12_TILED_RESOURCE_COORDINATE *src_region_start_coordinate,
+       const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_VOID
+   };
+ 
+   void STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index a4ae4ab..c3765fc 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -16,6 +16,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include "d3d12_shader_frontend.hpp"
+ #include "d3d12_device.hpp"
+ #include "d3d12_device_child.hpp"
+ #include "Metal.hpp"
+@@ -279,7 +280,10 @@ public:
+       /* D3D12: the app asks for the highest model it knows and the driver
+        * lowers it to what it supports; failing instead makes apps (and
+        * Windows' runtime through Triton) see no SM 6 at all (WP7.10a). */
+-      out->HighestShaderModel = std::min(D3D_SHADER_MODEL_6_0, out->HighestShaderModel);
++      /* What the DXIL front end executes (airconv 6.1; Apple's converter
++       * 6.6), WP7.10b. */
++      out->HighestShaderModel =
++          std::min((D3D_SHADER_MODEL)HighestDXILShaderModel(), out->HighestShaderModel);
+       return S_OK;
+     }
+     case D3D12_FEATURE_D3D12_OPTIONS: {
+@@ -335,10 +339,15 @@ public:
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1))
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1 *>(pFeatureData);
+-      out->WaveOps = 0;
+-      out->WaveLaneCountMin = 0;
+-      out->WaveLaneCountMax = 0;
+-      out->TotalLaneCount = 0;
++      /* Apple GPUs run 32-wide SIMD groups, and airconv lowers the DXIL
++       * wave ops to simd_* intrinsics.  Zero lane counts read as an
++       * invalid topology: Windows' runtime refuses the adapter through
++       * Triton (D3D12CreateDevice 0x887a0020, WP7.10b).  Metal exposes no
++       * core count; TotalLaneCount is informational (MoltenVK says 1024). */
++      out->WaveOps = TRUE;
++      out->WaveLaneCountMin = 32;
++      out->WaveLaneCountMax = 32;
++      out->TotalLaneCount = 1024;
+       // If CheckFeatureSupport succeeds this value will always be true.
+       out->ExpandedComputeResourceStates = TRUE;
+       out->Int64ShaderOps = TRUE;
+@@ -358,7 +367,9 @@ public:
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4 *>(pFeatureData);
+       out->MSAA64KBAlignedTextureSupported = TRUE;
+-      out->Native16BitShaderOpsSupported = TRUE;
++      /* Native 16-bit ops need SM 6.2: only through Apple's converter, not
++       * airconv (WP7.10b). */
++      out->Native16BitShaderOpsSupported = SelectedDXILFrontend() == DXILFrontend::MetalShaderConverter;
+       // TODO(d3d12): revise when d3d12 shared resource is implemented
+       out->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_0;
+       return S_OK;
+@@ -762,7 +773,7 @@ public:
+           PlaneFormats[0] = pDesc->Format;
+           PlaneBytesPerTexel[0] = FormatDesc.BytesPerTexel;
+           if (PlaneBytesPerTexel[0] == 0)
+-            IMPLEMENT_ME
++            IMPLEMENT_ME_VOID
+         }
+       }
+ 
+@@ -851,7 +862,7 @@ public:
+       D3D12_TILE_SHAPE *StandardTileShape, UINT *SubresourceTilingCount, UINT FirstSubresourceTiling,
+       D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_VOID
+   };
+ 
+   LUID *STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index b5ef8da..8e9afc0 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -31,12 +31,32 @@
+ #include "dxmt_texture.hpp"
+ #include "log/log.hpp"
+ 
++#define DXMT_NOT_IMPLEMENTED_LOG()                                                                                     \
++  do {                                                                                                                 \
++    static bool logged_;                                                                                               \
++    if (!logged_) {                                                                                                    \
++      logged_ = true;                                                                                                  \
++      Logger::err(str::format(__FILE__, ":", __FUNCTION__, "(", __LINE__, ") is not implemented."));                   \
++    }                                                                                                                  \
++  } while (0)
++
++#ifdef DXMT_NATIVE
++/* Native (Neptune) builds: every D3D12 call comes from an untrusted guest,
++ * so a missing feature must not abort the render worker (WP7.10b).  The
++ * function-level sites below return explicitly (IMPLEMENT_ME_VOID / _HR /
++ * _ZERO); a bare IMPLEMENT_ME left inside a body logs and carries on. */
++#define IMPLEMENT_ME DXMT_NOT_IMPLEMENTED_LOG();
++#else
+ #define IMPLEMENT_ME                                                                                                   \
+   do {                                                                                                                 \
+     Logger::err(str::format(__FILE__, ":", __FUNCTION__, "(", __LINE__, ") is not implemented."));                     \
+     abort();                                                                                                           \
+     __builtin_unreachable();                                                                                           \
+   } while (0);
++#endif
++#define IMPLEMENT_ME_VOID { DXMT_NOT_IMPLEMENTED_LOG(); return; }
++#define IMPLEMENT_ME_HR { DXMT_NOT_IMPLEMENTED_LOG(); return E_NOTIMPL; }
++#define IMPLEMENT_ME_ZERO { DXMT_NOT_IMPLEMENTED_LOG(); return 0; }
+ 
+ namespace dxmt {
+ 
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index 5d6bb17..8b2b0db 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -122,7 +122,7 @@ public:
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+   GetCachedBlob(ID3DBlob **blob) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_HR
+     return E_NOTIMPL;
+   }
+ };
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 57bba75..c1c7812 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -16,6 +16,8 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include "d3d12_shader_frontend.hpp"
++#include <mutex>
+ #include "config/config.hpp"
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+@@ -165,6 +167,14 @@ ExtractMTLInputLayoutElements(
+   uint16_t append_offset[32] = {0};
+   uint32_t register_mask = 0;
+ 
++  /* No input layout: nothing to match against the input signature. A
++   * container rebuilt by a guest driver (Triton) carries no ISGN part when
++   * the shader only reads system values such as SV_VertexID. */
++  if (!NumElements) {
++    *pNumElementsOut = 0;
++    return S_OK;
++  }
++
+   CSignatureParser parser;
+   HRESULT hr = DXBCGetInputSignature(pShaderBytecodeWithInputSignature, &parser);
+   if (FAILED(hr)) {
+@@ -242,6 +252,14 @@ MTLD3D12PipelineState::InitializeShader(
+   if (FAILED(hr = Parser.ReadDXBC(Bytecode.pShaderBytecode, Bytecode.BytecodeLength)))
+     return hr;
+ 
++  /* DXIL goes through the selected front end; airconv is the only one with
++   * a compile path today (WP7.10b), so a DXIL container is logged once and
++   * handed to airconv like DXBC. */
++  if (ContainerHasDXIL(Bytecode.pShaderBytecode, Bytecode.BytecodeLength)) {
++    static std::once_flag logged;
++    std::call_once(logged, [] { DXMT_INFO("first DXIL shader: front end ", DXILFrontendName(SelectedDXILFrontend())); });
++  }
++
+   SM50Error error;
+   if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
+     ERR("Failed to initialize shader: ", SM50GetErrorMessageString(error));
+@@ -659,7 +677,7 @@ public:
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+   GetCachedBlob(ID3DBlob **blob) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_HR
+     return E_NOTIMPL;
+   }
+ 
+diff --git a/src/d3d12/d3d12_shader_frontend.cpp b/src/d3d12/d3d12_shader_frontend.cpp
+new file mode 100644
+index 0000000..ccd9a53
+--- /dev/null
++++ b/src/d3d12/d3d12_shader_frontend.cpp
+@@ -0,0 +1,233 @@
++/* Seemless WP7.10b: DXIL front-end selection; see d3d12_shader_frontend.hpp. */
++
++#include "d3d12_shader_frontend.hpp"
++
++#include <cstdlib>
++#include <cstring>
++#include <dlfcn.h>
++#include <limits.h>
++#include <mutex>
++#include <stdlib.h>
++#include <unistd.h>
++
++#include "log/log.hpp"
++
++namespace dxmt {
++
++namespace {
++
++/* Apple's C API (metal_irconverter.h).  Only resolved here: nothing calls
++ * them until the compile path is wired, which needs the real header to
++ * check every signature (WP7.10b part 2, after the owner installs Apple's
++ * package).  A library that lacks any of them is not used. */
++const char *const kRequiredSymbols[] = {
++    "IRCompilerCreate",
++    "IRCompilerDestroy",
++    "IRCompilerSetEntryPointName",
++    "IRCompilerSetGlobalRootSignature",
++    "IRCompilerAllocCompileAndLink",
++    "IRObjectCreateFromDXIL",
++    "IRObjectDestroy",
++    "IRObjectGetMetalLibBinary",
++    "IRMetalLibBinaryCreate",
++    "IRMetalLibBinaryDestroy",
++    "IRMetalLibGetBytecodeSize",
++    "IRMetalLibGetBytecode",
++    "IRRootSignatureCreateFromDescriptor",
++    "IRRootSignatureDestroy",
++    "IRErrorGetCode",
++    "IRErrorDestroy",
++};
++
++/* Flip once the converter's compile path, its root-signature layout and
++ * the argument-table binding are in and tested (WP7.10b part 2).  Until
++ * then a found converter is reported, never used. */
++constexpr bool kMetalShaderConverterCompilePath = false;
++
++constexpr const char *kLibraryName = "libmetalirconverter.dylib";
++constexpr const char *kSystemPath = "/usr/local/lib/libmetalirconverter.dylib";
++
++std::string
++ImageDirectory() {
++  Dl_info info{};
++  if (!dladdr(reinterpret_cast<const void *>(&ProbeMetalShaderConverter), &info) || !info.dli_fname)
++    return {};
++  std::string path = info.dli_fname;
++  auto slash = path.rfind('/');
++  return slash == std::string::npos ? std::string() : path.substr(0, slash);
++}
++
++bool
++Disabled(const char *value) {
++  return value && (!strcmp(value, "0") || !strcasecmp(value, "off") || !strcasecmp(value, "none"));
++}
++
++} // namespace
++
++bool
++MetalShaderConverterPathRefused(const std::string &path) {
++  return path.find("D3DMetal") != std::string::npos || path.find("d3dmetal") != std::string::npos;
++}
++
++std::vector<std::string>
++MetalShaderConverterCandidates(const char *env_value, const std::string &image_dir) {
++  if (Disabled(env_value))
++    return {};
++  if (env_value && *env_value)
++    return {env_value}; /* an explicit path is the only place looked */
++  std::vector<std::string> out;
++  if (!image_dir.empty())
++    out.push_back(image_dir + "/" + kLibraryName); /* bundled next to DXMT */
++  out.push_back(kSystemPath);                       /* Apple's installer */
++  return out;
++}
++
++const MetalShaderConverterProbe &
++ProbeMetalShaderConverter() {
++  static MetalShaderConverterProbe probe;
++  static std::once_flag once;
++  std::call_once(once, [] {
++    const char *env = getenv("DXMT_METAL_SHADER_CONVERTER");
++    auto candidates = MetalShaderConverterCandidates(env, ImageDirectory());
++    if (candidates.empty()) {
++      probe.reason = "disabled by DXMT_METAL_SHADER_CONVERTER";
++      return;
++    }
++    probe.reason = "not installed";
++    for (auto &candidate : candidates) {
++      probe.path = candidate;
++      char resolved[PATH_MAX];
++      std::string real = realpath(candidate.c_str(), resolved) ? std::string(resolved) : candidate;
++      if (MetalShaderConverterPathRefused(candidate) || MetalShaderConverterPathRefused(real)) {
++        probe.reason = "refused: a D3DMetal copy, not Apple's standalone package";
++        continue;
++      }
++      void *handle = dlopen(candidate.c_str(), RTLD_LAZY | RTLD_LOCAL);
++      if (!handle) {
++        if (access(candidate.c_str(), F_OK) == 0) {
++          const char *err = dlerror();
++          probe.reason = std::string("dlopen failed: ") + (err ? err : "?");
++        }
++        continue;
++      }
++      probe.missing.clear();
++      for (auto *name : kRequiredSymbols)
++        if (!dlsym(handle, name))
++          probe.missing.push_back(name);
++      if (!probe.missing.empty()) {
++        probe.reason = "missing " + std::to_string(probe.missing.size()) + " required symbols (first: " +
++                       probe.missing.front() + ")";
++        dlclose(handle);
++        continue;
++      }
++      probe.handle = handle;
++      probe.loaded = true;
++      probe.reason.clear();
++      return;
++    }
++  });
++  return probe;
++}
++
++DXILFrontend
++SelectedDXILFrontend() {
++  static DXILFrontend selected = [] {
++    auto &probe = ProbeMetalShaderConverter();
++    if (!probe.loaded) {
++      DXMT_INFO("DXIL front end: airconv (Metal Shader Converter: ", probe.reason,
++           probe.path.empty() ? "" : ", last looked at " + probe.path, ")");
++      return DXILFrontend::Airconv;
++    }
++    if (!kMetalShaderConverterCompilePath) {
++      WARN("DXIL front end: airconv; Metal Shader Converter found at ", probe.path,
++           " but its compile path is not wired yet (WP7.10b part 2)");
++      return DXILFrontend::Airconv;
++    }
++    DXMT_INFO("DXIL front end: Metal Shader Converter (", probe.path, ")");
++    return DXILFrontend::MetalShaderConverter;
++  }();
++  return selected;
++}
++
++const char *
++DXILFrontendName(DXILFrontend frontend) {
++  return frontend == DXILFrontend::MetalShaderConverter ? "metal-shader-converter" : "airconv";
++}
++
++uint32_t
++ParseShaderModel(const char *text) {
++  if (!text || !*text)
++    return 0;
++  unsigned major = 0, minor = 0;
++  if (!strncmp(text, "0x", 2) || !strncmp(text, "0X", 2)) {
++    char *end = nullptr;
++    unsigned long v = strtoul(text + 2, &end, 16);
++    if (!end || *end || v > 0xff)
++      return 0;
++    major = (unsigned)(v >> 4);
++    minor = (unsigned)(v & 0xf);
++  } else {
++    char sep = 0, extra = 0;
++    if (sscanf(text, "%u%c%u%c", &major, &sep, &minor, &extra) != 3 || (sep != '_' && sep != '.'))
++      return 0;
++  }
++  if (minor > 9)
++    return 0;
++  uint32_t sm = (major << 4) | minor;
++  if (sm < 0x51 || sm > 0x69)
++    return 0;
++  return sm;
++}
++
++uint32_t
++HighestDXILShaderModel() {
++  static uint32_t sm = [] {
++    /* See the header: airconv 6.1, Apple's converter 6.6. */
++    uint32_t honest = SelectedDXILFrontend() == DXILFrontend::MetalShaderConverter ? 0x66 : 0x61;
++    if (const char *env = getenv("DXMT_D3D12_SHADER_MODEL")) {
++      if (uint32_t forced = ParseShaderModel(env)) {
++        WARN("DXMT_D3D12_SHADER_MODEL: reporting SM ", forced >> 4, ".", forced & 0xf, " (the ",
++             DXILFrontendName(SelectedDXILFrontend()), " front end executes ", honest >> 4, ".", honest & 0xf,
++             "); testing only");
++        return forced;
++      }
++      WARN("DXMT_D3D12_SHADER_MODEL: ignoring malformed value ", env);
++    }
++    return honest;
++  }();
++  return sm;
++}
++
++bool
++ContainerHasDXIL(const void *bytecode, size_t size) {
++  /* DXBC container: "DXBC", 16-byte hash, version, total size, part count,
++   * then part offsets; each part starts with a FourCC.  DXIL lives in a
++   * "DXIL" part (or "ILDB" for the debug copy). */
++  auto *p = static_cast<const uint8_t *>(bytecode);
++  if (!p || size < 32 || memcmp(p, "DXBC", 4))
++    return false;
++  uint32_t count;
++  memcpy(&count, p + 28, 4);
++  if (count > 64 || 32 + (size_t)count * 4 > size)
++    return false;
++  for (uint32_t i = 0; i < count; i++) {
++    uint32_t offset;
++    memcpy(&offset, p + 32 + i * 4, 4);
++    if ((size_t)offset + 8 > size)
++      return false;
++    if (!memcmp(p + offset, "DXIL", 4))
++      return true;
++  }
++  return false;
++}
++
++} // namespace dxmt
++
++#ifdef DXMT_NATIVE
++/* Neptune's capset probe asks this in the QEMU process, before any render
++ * server exists (patches/virglrenderer/0002-…): cheap, no Metal device. */
++extern "C" __attribute__((visibility("default"))) uint32_t
++npt_d3d12_dxil_shader_model(void) {
++  return dxmt::HighestDXILShaderModel();
++}
++#endif
+diff --git a/src/d3d12/d3d12_shader_frontend.hpp b/src/d3d12/d3d12_shader_frontend.hpp
+new file mode 100644
+index 0000000..9d058f2
+--- /dev/null
++++ b/src/d3d12/d3d12_shader_frontend.hpp
+@@ -0,0 +1,70 @@
++#pragma once
++
++/* Seemless WP7.10b: which front end turns DXIL into Metal, and what the
++ * device may honestly claim for it.
++ *
++ * - airconv (built in): DXBC, and DXIL up to SM 6.1.  SM 6.1 adds only
++ *   SV_ViewID (airconv: view 0, right at view-instancing tier 0) and
++ *   barycentrics (behind BarycentricsSupported, reported FALSE), so with
++ *   those caps off a 6.1 claim is honest.  6.1 is also the lowest model
++ *   Windows' runtime accepts from a DXIL driver (WP7.10b bisect: 6.0 fails
++ *   with 0x887a0020, 6.1 passes).  No SM 6.2+ (16-bit types) or 6.6
++ *   (dynamic resources, annotateHandle).
++ * - Apple's Metal Shader Converter (libmetalirconverter.dylib): SM 6.0-6.6.
++ *   Never bundled or downloaded by DXMT: it is loaded at run time only if the
++ *   owner installed Apple's package (or the app ships it after the owner
++ *   accepted Apple's licence).  When it is absent, or anything about it is
++ *   off, everything stays on airconv.
++ */
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#define DXMT_INFO(...) Logger::info(str::format(__VA_ARGS__))
++
++namespace dxmt {
++
++enum class DXILFrontend { Airconv, MetalShaderConverter };
++
++struct MetalShaderConverterProbe {
++  /* dlopen succeeded and every required symbol resolved. */
++  bool loaded = false;
++  /* Where it was loaded from, or the last place looked. */
++  std::string path;
++  /* Why it is not used, when !loaded. */
++  std::string reason;
++  /* Required symbols the library lacks. */
++  std::vector<std::string> missing;
++  void *handle = nullptr;
++};
++
++/* Looks once (thread-safe) and keeps the answer for the process. */
++const MetalShaderConverterProbe &ProbeMetalShaderConverter();
++
++/* The front end DXIL goes through in this process. */
++DXILFrontend SelectedDXILFrontend();
++const char *DXILFrontendName(DXILFrontend frontend);
++
++/* Highest shader model (D3D_SHADER_MODEL encoding, 0x61 = 6.1) the selected
++ * front end executes from DXIL.  DXMT_D3D12_SHADER_MODEL=6_x overrides it
++ * for testing only (it over-claims; logged). */
++uint32_t HighestDXILShaderModel();
++
++/* Whether a shader container carries a DXIL part (as opposed to DXBC). */
++bool ContainerHasDXIL(const void *bytecode, size_t size);
++
++/* Parses "6_6" / "6.6" / "0x66" into 0x66; 0 if malformed or out of 5.1-6.9. */
++uint32_t ParseShaderModel(const char *text);
++
++/* The candidate paths, in order, for a given environment value and the
++ * directory DXMT's own image lives in.  Exposed for the unit test. */
++std::vector<std::string> MetalShaderConverterCandidates(const char *env_value, const std::string &image_dir);
++
++/* Paths that must never be loaded: the copies inside D3DMetal.framework
++ * (CrossOver, Game Porting Toolkit) are part of D3DMetal, not Apple's
++ * standalone package (CLAUDE.md). */
++bool MetalShaderConverterPathRefused(const std::string &path);
++
++} // namespace dxmt
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index d4f1192..1ee0432 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -742,42 +742,42 @@ public:
+   HRESULT
+   STDMETHODCALLTYPE
+   GetRestrictToOutput(IDXGIOutput **ppRestrictToOutput) final {
+-    IMPLEMENT_ME;
++    IMPLEMENT_ME_HR;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   SetBackgroundColor(const DXGI_RGBA *pColor) final {
+-    IMPLEMENT_ME;
++    IMPLEMENT_ME_HR;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   GetBackgroundColor(DXGI_RGBA *pColor) final {
+-    IMPLEMENT_ME;
++    IMPLEMENT_ME_HR;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   SetRotation(DXGI_MODE_ROTATION Rotation) final {
+-    IMPLEMENT_ME;
++    IMPLEMENT_ME_HR;
+   };
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+   GetRotation(DXGI_MODE_ROTATION *pRotation) final {
+-    IMPLEMENT_ME;
++    IMPLEMENT_ME_HR;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   SetSourceSize(UINT width, UINT height) override {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_ZERO
+     return S_OK;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   GetSourceSize(UINT *width, UINT *height) override {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_ZERO
+     return S_OK;
+   };
+ 
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 5d29ca1..bad2cd1 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -840,7 +840,7 @@ public:
+       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
+       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    IMPLEMENT_ME_VOID
+   };
+ };
+ 
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index 174fe80..7a397a4 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -16,6 +16,7 @@ d3d12_src = [
+   'd3d12_resource_helper.cpp',
+   'd3d12_root_signature.cpp',
+   'd3d12_sampler.cpp',
++  'd3d12_shader_frontend.cpp',
+   'd3d12_swapchain.cpp',
+   'd3d12_texture.cpp',
+   '../d3d10/d3d10_blob.cpp',
+diff --git a/src/dxmt-native/dxmt_native_d3d12.exports b/src/dxmt-native/dxmt_native_d3d12.exports
+index 0d7b799..aac3f69 100644
+--- a/src/dxmt-native/dxmt_native_d3d12.exports
++++ b/src/dxmt-native/dxmt_native_d3d12.exports
+@@ -6,3 +6,5 @@ _D3D12CreateVersionedRootSignatureDeserializer
+ _D3D12SerializeRootSignature
+ _D3D12SerializeVersionedRootSignature
+ _D3D12GetInterface
++# Seemless WP7.10b: Neptune's capset probe (DXIL shader model)
++_npt_d3d12_dxil_shader_model

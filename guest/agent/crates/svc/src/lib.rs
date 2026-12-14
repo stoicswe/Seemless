@@ -5,6 +5,8 @@
 //! [`router`] and [`serve`] are platform-independent and tested on the Mac;
 //! [`win`] is the Windows side (ports, pipe, SCM, supervision, GuestInfo).
 
+pub mod launch;
+pub mod power;
 pub mod router;
 pub mod serve;
 

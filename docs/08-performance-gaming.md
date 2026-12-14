@@ -5,8 +5,14 @@ from the benchmark suite before and after.
 
 ## Benchmark suite (`seemlessctl bench`)
 
-Build this in M3 and extend it; results are appended to
-`build/bench/<date>-<git-sha>.json` and compared against the last run.
+Build this in M3 and extend it. Each run writes one report
+(`seemless.bench/1` JSON: environment, raw samples, p50/p95/p99 per metric);
+`seemlessctl bench compare before.json after.json` diffs two and exits 1
+when a metric got worse. Baselines worth keeping go to `docs/bench/`.
+
+**Built so far:** `seemlessctl bench d3d12` (WP7.10c, 2026-12-14): a fixed
+D3D12 scene in the guest or on the host. Runbook, metrics and baseline:
+`docs/testing/d3d12-bench.md`. The rows below are still to do.
 
 | Area | Test | Metric |
 |------|------|--------|

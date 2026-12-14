@@ -6,7 +6,9 @@ rem seemless-agent-svc.exe and seemless-agent.exe. Idempotent.
 rem
 rem Files go to %ProgramFiles%\Seemless (copied unless already there). The
 rem service "SeemlessAgent" runs as LocalSystem, starts automatically and is
-rem restarted by the SCM if it dies. It starts the session agent itself.
+rem restarted by the SCM if it dies. It starts the session agent itself,
+rem elevated when the user is an administrator (docs/06; turn that off with
+rem reg add HKLM\SOFTWARE\Seemless\Agent /v ElevateSession /t REG_DWORD /d 0).
 rem Log: %ProgramData%\Seemless\logs\agent-svc.log
 rem
 rem In-place update (WP4.3): the running binaries are renamed to *.old
@@ -34,10 +36,14 @@ if /i not "%SRC%"=="%DST%\" (
   for %%f in (seemless-agent-svc.exe seemless-agent.exe) do (
     if exist "%SRC%%%f" call :replace %%f || exit /b 1
   )
-  for %%f in (version.txt install.cmd uninstall.cmd) do (
+  for %%f in (version.txt install.cmd uninstall.cmd rules.toml) do (
     if exist "%SRC%%%f" copy /y "%SRC%%%f" "%DST%\%%f" >nul || (echo install.cmd: copy %%f failed & exit /b 1)
   )
 )
+
+rem The guest never sleeps (owner, 2026-12-14): the service applies its
+rem power plan at every start; this prints it into the install log too.
+if exist "%DST%\seemless-agent-svc.exe" "%DST%\seemless-agent-svc.exe" power apply
 
 sc query %SVC% >nul 2>&1 || (
   sc create %SVC% binPath= "\"%DST%\seemless-agent-svc.exe\"" start= auto obj= LocalSystem DisplayName= "Seemless Agent" || exit /b 1

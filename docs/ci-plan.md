@@ -75,10 +75,12 @@ model secret. It is optional and off by default.
   the self-signed identity and enable notarization
   (`SEEMLESS_NOTARY_PROFILE`).
 - **Sparkle EdDSA private key** (WP8.3).
-- **Microsoft CRT/SDK in CI:** building the Windows agent on a runner
-  downloads them through cargo-xwin, which accepts Microsoft's licence
-  (Q12). Until the owner decides, CI uses a prebuilt agent that the owner
-  stages, or it skips the agent and labels the build.
+- **Windows agent in CI:** published agents build with LLVM-MinGW
+  (docs/10 Q12, decided 2026-12-14), so no Microsoft CRT/SDK or licence
+  step is involved. CI today runs `cargo check` for
+  `aarch64-pc-windows-gnullvm` (no linker needed); a release job that links
+  the agent runs `scripts/bootstrap.sh --fetch-llvm-mingw` (pinned,
+  SHA-256 checked) and `guest/tools/build-agent.sh`.
 - **Runner:** GitHub's Apple silicon `xcode-27` image (macOS 27, Xcode
   27.0–27.2; `DEVELOPER_DIR` picks 27.2), the Xcode line the project is
   developed with. `macos-26` works as a label but only has Xcode 26.x

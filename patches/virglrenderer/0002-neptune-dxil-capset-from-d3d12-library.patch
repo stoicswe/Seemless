@@ -1,0 +1,91 @@
+neptune: claim DXIL for a D3D12 library that says it executes it
+
+Seemless WP7.10b (docs/spikes/WP7.6-d3d12-metal4.md, G1 and §8).
+
+npt_capset_backend_caps sets VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_DXIL only
+for the D3DMetal slice. With NPT_BACKEND=dxmt the guest stays on DXBC,
+whatever the D3D12 library can do.
+
+The capset probe already dlopens the D3D12 library. It now also reads an
+optional export:
+
+    uint32_t npt_d3d12_dxil_shader_model(void);
+
+the highest shader model the library executes from DXIL (0 = DXBC only).
+With NPT_BACKEND=dxmt, DXIL is claimed when that is at least
+NPT_DXIL_MIN_SHADER_MODEL (6.1). That is the lowest model Windows' runtime
+accepts from a DXIL (DDI R8) driver: with the host at 6.0 Triton lists
+SM 5.1 + 6.0 and the runtime destroys the device (0x887a0020); 6.1 passes.
+
+A library without the export (vkd3d-proton) changes nothing.
+NPT_CAPSET_CAPS still overrides the whole word.
+
+diff --git a/src/neptune/npt_renderer.c b/src/neptune/npt_renderer.c
+index b7ff91f..3a7b721 100644
+--- a/src/neptune/npt_renderer.c
++++ b/src/neptune/npt_renderer.c
+@@ -29,6 +29,26 @@ struct npt_renderer_state {
+ 
+ static struct npt_renderer_state npt_state;
+ 
++/* Lowest host shader model Windows' runtime accepts from a DXIL (DDI R8)
++ * driver.  With the host at 6.0 Triton lists SM 5.1 + 6.0 and the runtime
++ * destroys the device (0x887a0020); 6.6 works (Seemless WP7.6 note §2,
++ * runs 4/5).  The bisect between them is in docs/spikes/WP7.6-d3d12-metal4.md
++ * §8. */
++#ifndef NPT_DXIL_MIN_SHADER_MODEL
++#define NPT_DXIL_MIN_SHADER_MODEL 0x61
++#endif
++
++/* The D3D12 library's own answer to "which DXIL do you execute?", read
++ * by npt_capset_probe_d3d12: the optional export
++ *
++ *    uint32_t npt_d3d12_dxil_shader_model(void);
++ *
++ * returns the highest shader model (D3D_SHADER_MODEL encoding, 0x60 =
++ * 6.0) the backend runs from DXIL, or 0 for DXBC only.  It must be cheap
++ * and free of side effects: it runs in the QEMU process, before any
++ * render server exists.  0 when the export is absent. */
++static uint32_t npt_capset_d3d12_dxil_sm;
++
+ /* Whether the D3D12 backend library exists and exports D3D12CreateDevice.
+  *
+  * Probed with a private dlopen rather than from npt_library state,
+@@ -59,6 +79,14 @@ npt_capset_probe_d3d12(void)
+    bool has_entry = dlsym(handle, "D3D12CreateDevice") != NULL;
+    if (!has_entry)
+       npt_log("capset: %s loaded but D3D12CreateDevice not found", path);
++   uint32_t (*dxil_sm)(void) =
++      ((union { void *p; uint32_t (*f)(void); }){
++         .p = dlsym(handle, "npt_d3d12_dxil_shader_model") }).f;
++   if (has_entry && dxil_sm) {
++      npt_capset_d3d12_dxil_sm = dxil_sm();
++      npt_log("capset: %s executes DXIL up to SM 0x%02x", path,
++              npt_capset_d3d12_dxil_sm);
++   }
+    dlclose(handle);
+    return has_entry;
+ #else
+@@ -85,11 +113,17 @@ npt_capset_backend_caps(void)
+       /* Not EXTENDED_RESOURCE_SHARING: DXMT reports the cap but fails
+        * every SHARED_NTHANDLE texture create, so advertising it would
+        * only move an app's failure from the cap check to create time. */
+-      return VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_TBDR |
+-             VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MSAA_RTV_FORCED_SC1 |
+-             VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MAP_DEFAULT_BUFFERS |
+-             VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_SHADER_CACHE |
+-             VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_D3D11_EXTERNAL_BUFFERS;
++      uint32_t caps = VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_TBDR |
++                      VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MSAA_RTV_FORCED_SC1 |
++                      VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MAP_DEFAULT_BUFFERS |
++                      VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_SHADER_CACHE |
++                      VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_D3D11_EXTERNAL_BUFFERS;
++      /* DXIL only for a D3D12 library that says it executes enough of it
++       * for the runtime to accept the device; anything less stays on
++       * DXBC, which every backend takes. */
++      if (npt_capset_d3d12_dxil_sm >= NPT_DXIL_MIN_SHADER_MODEL)
++         caps |= VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_DXIL;
++      return caps;
+    }
+ #if defined(__APPLE__)
+    /* D3DMetal, the darwin default slice.  It has none of the DXMT bits;

@@ -183,7 +183,7 @@ struct StackMissingView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
-            Text("Or set SEEMLESS_PREFIX to another build.")
+            Text("Or choose another build in Settings ▸ Developer ▸ Host stack folder.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

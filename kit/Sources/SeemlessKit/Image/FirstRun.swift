@@ -104,7 +104,7 @@ public enum FirstRun {
         r.append(Requirement(
             id: .graphicsDriver, title: "3D graphics driver for Windows",
             detail: f.drivers.map { "Installed into Windows during setup (\($0.driverNames.joined(separator: ", ")))." }
-                ?? "Not found. Windows will install with basic graphics only (no 3D, fixed resolution).",
+                ?? "Seemless downloads UTM’s signed driver (\(formatBytes(GuestDriverRelease.pinned.size))) from GitHub before installing. Without it Windows has basic graphics only (no 3D, fixed resolution).",
             met: f.drivers != nil, blocking: false))
         r.append(Requirement(
             id: .windowsISO, title: "Your own Windows 11 ARM64 ISO",

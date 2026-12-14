@@ -88,6 +88,18 @@ public struct ZenGeometry: Sendable, Equatable {
     /// reports the real work area.
     public static let assumedTaskbarHeight = 48
 
+    /// The guest display size Zen asks for: the Mac screen's usable area
+    /// (below the menu bar, beside the Dock) in guest pixels, plus the
+    /// taskbar's height. Guest pixel (0, 0) sits at that area's top-left, so
+    /// the guest's work area then covers exactly the Mac's usable area (a
+    /// Zen window can grow to fill the screen), and the taskbar, never shown
+    /// in Zen, falls just below it (docs/05 "Geometry model").
+    public static func guestDisplaySize(forUsableArea area: CGSize, pointsPerPixel: CGFloat) -> (width: Int, height: Int) {
+        let ppp = max(pointsPerPixel, 0.25)
+        let content = CGSize(width: area.width, height: area.height + CGFloat(assumedTaskbarHeight) * ppp)
+        return DisplayResize.guestSize(forContent: content, pixelsPerPoint: 1 / ppp)
+    }
+
     /// The guest's usable area: the display minus the taskbar at the bottom
     /// (the agent will report the real one; docs/06 `SetHostInfo.work_area`).
     public var assumedWorkArea: GuestRect {

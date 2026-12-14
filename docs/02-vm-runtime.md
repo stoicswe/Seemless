@@ -145,7 +145,9 @@ stack: `Contents/Helpers/` (qemu-system-aarch64, qemu-img, swtpm,
 virgl_render_server, seemlessctl), `Contents/Frameworks/` (every dylib,
 found by `@rpath`), `Contents/Resources/qemu/` (firmware and ROMs) and
 `Contents/Resources/image/` (answer files, scripts, recipes).
-`HostStack.locate()` prefers `$SEEMLESS_PREFIX`, then the enclosing app
+`HostStack.locate()` prefers an explicit prefix (`seemlessctl --prefix`, the
+app's Host stack folder setting or `--prefix` launch argument; no environment
+variable, docs/01 D17), then the enclosing app
 bundle, then `build/prefix`. In the bundle layout the command line gains
 `-L Contents/Resources/qemu` after `-no-user-config`, and the environment
 drops `DYLD_FALLBACK_LIBRARY_PATH` and adds `RENDER_SERVER_EXEC_PATH`.

@@ -1,0 +1,225 @@
+d3d12: no environment switches in the DXIL front end
+
+Seemless WP7.10d follow-up, on top of 0003. Owner, 2026-12-14: no
+environment-level switches anywhere; every setting is user-accessible
+configuration in the app.
+
+- DXMT_METAL_SHADER_CONVERTER is gone: Apple's converter is looked for
+  next to libdxmt-native.dylib (the app bundle), then in /usr/local/lib.
+  Copies inside D3DMetal are still refused. The unit test passes its
+  candidates to ProbeMetalShaderConverterAt() instead.
+- DXMT_D3D12_SHADER_MODEL (the over-claiming test override) is gone, with
+  ParseShaderModel().
+
+DXMT_D3D12_METAL4 (patch 0003) stays: it is how the app passes the VM's
+"Direct3D 12 submission" setting to the renderer. Seemless never forwards
+it from the user's environment (QEMUCommand scrubs renderer variables it
+did not set).
+diff --git a/src/d3d12/d3d12_shader_frontend.cpp b/src/d3d12/d3d12_shader_frontend.cpp
+index ccd9a53..5101496 100644
+--- a/src/d3d12/d3d12_shader_frontend.cpp
++++ b/src/d3d12/d3d12_shader_frontend.cpp
+@@ -57,11 +57,6 @@ ImageDirectory() {
+   return slash == std::string::npos ? std::string() : path.substr(0, slash);
+ }
+ 
+-bool
+-Disabled(const char *value) {
+-  return value && (!strcmp(value, "0") || !strcasecmp(value, "off") || !strcasecmp(value, "none"));
+-}
+-
+ } // namespace
+ 
+ bool
+@@ -70,11 +65,7 @@ MetalShaderConverterPathRefused(const std::string &path) {
+ }
+ 
+ std::vector<std::string>
+-MetalShaderConverterCandidates(const char *env_value, const std::string &image_dir) {
+-  if (Disabled(env_value))
+-    return {};
+-  if (env_value && *env_value)
+-    return {env_value}; /* an explicit path is the only place looked */
++MetalShaderConverterCandidates(const std::string &image_dir) {
+   std::vector<std::string> out;
+   if (!image_dir.empty())
+     out.push_back(image_dir + "/" + kLibraryName); /* bundled next to DXMT */
+@@ -82,50 +73,47 @@ MetalShaderConverterCandidates(const char *env_value, const std::string &image_d
+   return out;
+ }
+ 
+-const MetalShaderConverterProbe &
+-ProbeMetalShaderConverter() {
+-  static MetalShaderConverterProbe probe;
+-  static std::once_flag once;
+-  std::call_once(once, [] {
+-    const char *env = getenv("DXMT_METAL_SHADER_CONVERTER");
+-    auto candidates = MetalShaderConverterCandidates(env, ImageDirectory());
+-    if (candidates.empty()) {
+-      probe.reason = "disabled by DXMT_METAL_SHADER_CONVERTER";
+-      return;
++MetalShaderConverterProbe
++ProbeMetalShaderConverterAt(const std::vector<std::string> &candidates) {
++  MetalShaderConverterProbe probe;
++  probe.reason = "not installed";
++  for (auto &candidate : candidates) {
++    probe.path = candidate;
++    char resolved[PATH_MAX];
++    std::string real = realpath(candidate.c_str(), resolved) ? std::string(resolved) : candidate;
++    if (MetalShaderConverterPathRefused(candidate) || MetalShaderConverterPathRefused(real)) {
++      probe.reason = "refused: a D3DMetal copy, not Apple's standalone package";
++      continue;
+     }
+-    probe.reason = "not installed";
+-    for (auto &candidate : candidates) {
+-      probe.path = candidate;
+-      char resolved[PATH_MAX];
+-      std::string real = realpath(candidate.c_str(), resolved) ? std::string(resolved) : candidate;
+-      if (MetalShaderConverterPathRefused(candidate) || MetalShaderConverterPathRefused(real)) {
+-        probe.reason = "refused: a D3DMetal copy, not Apple's standalone package";
+-        continue;
++    void *handle = dlopen(candidate.c_str(), RTLD_LAZY | RTLD_LOCAL);
++    if (!handle) {
++      if (access(candidate.c_str(), F_OK) == 0) {
++        const char *err = dlerror();
++        probe.reason = std::string("dlopen failed: ") + (err ? err : "?");
+       }
+-      void *handle = dlopen(candidate.c_str(), RTLD_LAZY | RTLD_LOCAL);
+-      if (!handle) {
+-        if (access(candidate.c_str(), F_OK) == 0) {
+-          const char *err = dlerror();
+-          probe.reason = std::string("dlopen failed: ") + (err ? err : "?");
+-        }
+-        continue;
+-      }
+-      probe.missing.clear();
+-      for (auto *name : kRequiredSymbols)
+-        if (!dlsym(handle, name))
+-          probe.missing.push_back(name);
+-      if (!probe.missing.empty()) {
+-        probe.reason = "missing " + std::to_string(probe.missing.size()) + " required symbols (first: " +
+-                       probe.missing.front() + ")";
+-        dlclose(handle);
+-        continue;
+-      }
+-      probe.handle = handle;
+-      probe.loaded = true;
+-      probe.reason.clear();
+-      return;
++      continue;
++    }
++    probe.missing.clear();
++    for (auto *name : kRequiredSymbols)
++      if (!dlsym(handle, name))
++        probe.missing.push_back(name);
++    if (!probe.missing.empty()) {
++      probe.reason = "missing " + std::to_string(probe.missing.size()) + " required symbols (first: " +
++                     probe.missing.front() + ")";
++      dlclose(handle);
++      continue;
+     }
+-  });
++    probe.handle = handle;
++    probe.loaded = true;
++    probe.reason.clear();
++    return probe;
++  }
++  return probe;
++}
++
++const MetalShaderConverterProbe &
++ProbeMetalShaderConverter() {
++  static MetalShaderConverterProbe probe = ProbeMetalShaderConverterAt(MetalShaderConverterCandidates(ImageDirectory()));
+   return probe;
+ }
+ 
+@@ -154,45 +142,11 @@ DXILFrontendName(DXILFrontend frontend) {
+   return frontend == DXILFrontend::MetalShaderConverter ? "metal-shader-converter" : "airconv";
+ }
+ 
+-uint32_t
+-ParseShaderModel(const char *text) {
+-  if (!text || !*text)
+-    return 0;
+-  unsigned major = 0, minor = 0;
+-  if (!strncmp(text, "0x", 2) || !strncmp(text, "0X", 2)) {
+-    char *end = nullptr;
+-    unsigned long v = strtoul(text + 2, &end, 16);
+-    if (!end || *end || v > 0xff)
+-      return 0;
+-    major = (unsigned)(v >> 4);
+-    minor = (unsigned)(v & 0xf);
+-  } else {
+-    char sep = 0, extra = 0;
+-    if (sscanf(text, "%u%c%u%c", &major, &sep, &minor, &extra) != 3 || (sep != '_' && sep != '.'))
+-      return 0;
+-  }
+-  if (minor > 9)
+-    return 0;
+-  uint32_t sm = (major << 4) | minor;
+-  if (sm < 0x51 || sm > 0x69)
+-    return 0;
+-  return sm;
+-}
+-
+ uint32_t
+ HighestDXILShaderModel() {
+   static uint32_t sm = [] {
+     /* See the header: airconv 6.1, Apple's converter 6.6. */
+     uint32_t honest = SelectedDXILFrontend() == DXILFrontend::MetalShaderConverter ? 0x66 : 0x61;
+-    if (const char *env = getenv("DXMT_D3D12_SHADER_MODEL")) {
+-      if (uint32_t forced = ParseShaderModel(env)) {
+-        WARN("DXMT_D3D12_SHADER_MODEL: reporting SM ", forced >> 4, ".", forced & 0xf, " (the ",
+-             DXILFrontendName(SelectedDXILFrontend()), " front end executes ", honest >> 4, ".", honest & 0xf,
+-             "); testing only");
+-        return forced;
+-      }
+-      WARN("DXMT_D3D12_SHADER_MODEL: ignoring malformed value ", env);
+-    }
+     return honest;
+   }();
+   return sm;
+diff --git a/src/d3d12/d3d12_shader_frontend.hpp b/src/d3d12/d3d12_shader_frontend.hpp
+index 9d058f2..d16d78e 100644
+--- a/src/d3d12/d3d12_shader_frontend.hpp
++++ b/src/d3d12/d3d12_shader_frontend.hpp
+@@ -40,27 +40,30 @@ struct MetalShaderConverterProbe {
+   void *handle = nullptr;
+ };
+ 
+-/* Looks once (thread-safe) and keeps the answer for the process. */
++/* Looks once (thread-safe) and keeps the answer for the process. No
++ * environment variable changes where it looks (Seemless: settings live in
++ * the app, never in the environment). */
+ const MetalShaderConverterProbe &ProbeMetalShaderConverter();
+ 
++/* One probe over the given candidates, in order, not cached. Exposed for
++ * the unit test. */
++MetalShaderConverterProbe ProbeMetalShaderConverterAt(const std::vector<std::string> &candidates);
++
+ /* The front end DXIL goes through in this process. */
+ DXILFrontend SelectedDXILFrontend();
+ const char *DXILFrontendName(DXILFrontend frontend);
+ 
+ /* Highest shader model (D3D_SHADER_MODEL encoding, 0x61 = 6.1) the selected
+- * front end executes from DXIL.  DXMT_D3D12_SHADER_MODEL=6_x overrides it
+- * for testing only (it over-claims; logged). */
++ * front end executes from DXIL. */
+ uint32_t HighestDXILShaderModel();
+ 
+ /* Whether a shader container carries a DXIL part (as opposed to DXBC). */
+ bool ContainerHasDXIL(const void *bytecode, size_t size);
+ 
+-/* Parses "6_6" / "6.6" / "0x66" into 0x66; 0 if malformed or out of 5.1-6.9. */
+-uint32_t ParseShaderModel(const char *text);
+-
+-/* The candidate paths, in order, for a given environment value and the
+- * directory DXMT's own image lives in.  Exposed for the unit test. */
+-std::vector<std::string> MetalShaderConverterCandidates(const char *env_value, const std::string &image_dir);
++/* The candidate paths, in order, given the directory DXMT's own image lives
++ * in: next to DXMT (the app bundle), then Apple's installer location.
++ * Exposed for the unit test. */
++std::vector<std::string> MetalShaderConverterCandidates(const std::string &image_dir);
+ 
+ /* Paths that must never be loaded: the copies inside D3DMetal.framework
+  * (CrossOver, Game Porting Toolkit) are part of D3DMetal, not Apple's

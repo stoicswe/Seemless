@@ -3,11 +3,13 @@
 //! `seemless-agent-svc.exe`            run as the `SeemlessAgent` service (SCM)
 //! `seemless-agent-svc.exe console`    the same loop in a console (debugging)
 //! `seemless-agent-svc.exe info`       print GuestInfo and exit
+//! `seemless-agent-svc.exe power`      print the power settings (`power apply` applies them first)
 //!
 //! Install and remove with `guest/tools/agent/install.cmd` / `uninstall.cmd`
 //! (`sc.exe`; auto-start, restart on failure).
 
 pub mod info;
+pub mod power;
 pub mod supervisor;
 pub mod system;
 pub mod tools;
@@ -15,7 +17,7 @@ pub mod tools;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR};
@@ -60,9 +62,44 @@ fn serve_until_stopped(supervise: bool) {
     let (tx, rx) = serve::channel();
     let _ = STOP.set(Mutex::new(tx.clone()));
     crate::log(&format!("{build} starting; control port {CONTROL_PORT}"));
+    // The guest never sleeps (owner, 2026-12-14): re-applied at every start
+    // because Windows updates can reset the scheme.
+    crate::log(&power::apply());
 
     let router = Router::new(build.clone(), tools::WinSystem { agent_version: build });
-    if let Err(e) = serve::spawn_host_link(tx.clone(), || transport::win::open_serial(CONTROL_PORT), Duration::from_secs(1)) {
+    // The open port's closer, so a stop cancels its pending read and closes
+    // it before the process exits. After an in-place update (WP4.3) the new
+    // service once got "Access is denied" on the port for hours, the port
+    // apparently still held by the old process.
+    let host_close: Arc<Mutex<Option<Box<dyn Fn() + Send>>>> = Arc::new(Mutex::new(None));
+    let slot = host_close.clone();
+    let open = move || {
+        let d = transport::win::open_serial(CONTROL_PORT)?;
+        let shared: Arc<Mutex<Box<dyn Fn() + Send>>> = Arc::new(Mutex::new(d.close));
+        // Weak: the slot must not keep the port handle open once the link
+        // drops it, or the reopen gets "Access is denied" (the port admits
+        // one opener).
+        let mine = Arc::downgrade(&shared);
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(Box::new(move || {
+                if let Some(c) = mine.upgrade() {
+                    if let Ok(c) = c.lock() {
+                        c()
+                    }
+                }
+            }));
+        }
+        Ok(transport::link::Duplex {
+            reader: d.reader,
+            writer: d.writer,
+            close: Box::new(move || {
+                if let Ok(c) = shared.lock() {
+                    c()
+                }
+            }),
+        })
+    };
+    if let Err(e) = serve::spawn_host_link(tx.clone(), open, Duration::from_secs(1)) {
         crate::log(&format!("host link thread: {e}"));
         return;
     }
@@ -105,6 +142,9 @@ fn serve_until_stopped(supervise: bool) {
     };
 
     serve::run(router, rx);
+    if let Some(close) = host_close.lock().ok().and_then(|mut g| g.take()) {
+        close();
+    }
     if let Some(s) = supervisor {
         s.stop();
         std::thread::sleep(Duration::from_millis(300));
@@ -167,7 +207,7 @@ pub fn main() {
             if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
                 let err = unsafe { GetLastError() };
                 eprintln!("seemless-agent-svc: not started by the service manager (error {err}).");
-                eprintln!("Usage: seemless-agent-svc [console [--supervise] | info]  (install with install.cmd)");
+                eprintln!("Usage: seemless-agent-svc [console [--supervise] | info | power [apply]]  (install with install.cmd)");
                 std::process::exit(2);
             }
         }
@@ -179,8 +219,14 @@ pub fn main() {
                 println!("driver:  {} {}", d.name, d.version);
             }
         }
+        Some("power") => {
+            if args.get(1).map(String::as_str) == Some("apply") {
+                println!("{}", power::apply());
+            }
+            print!("{}", power::dump());
+        }
         Some(other) => {
-            eprintln!("unknown command {other:?}. Usage: seemless-agent-svc [console [--supervise] | info]");
+            eprintln!("unknown command {other:?}. Usage: seemless-agent-svc [console [--supervise] | info | power [apply]]");
             std::process::exit(2);
         }
     }

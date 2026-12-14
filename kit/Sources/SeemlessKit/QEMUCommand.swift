@@ -60,16 +60,17 @@ public struct HostStack: Sendable, Equatable {
     public var d3d12Library: URL { libDirectory.appending(path: "libvkd3d-proton-d3d12.dylib") }
 
     /// Finds the stack, in this order:
-    /// 1. `$SEEMLESS_PREFIX` (a prefix-layout directory);
+    /// 1. `explicit` (a prefix-layout directory: `seemlessctl --prefix`);
     /// 2. the app bundle containing the running executable (the app in
     ///    `Contents/MacOS`, or `seemlessctl` in `Contents/Helpers`);
     /// 3. `build/prefix` in the repository containing the running executable
     ///    or the current directory (development).
-    public static func locate(environment: [String: String] = ProcessInfo.processInfo.environment,
+    /// Never reads the environment (docs/01 D17).
+    public static func locate(explicit: URL? = nil,
                               executable: URL? = nil,
                               currentDirectory: URL? = nil) -> HostStack? {
-        if let explicit = environment["SEEMLESS_PREFIX"], !explicit.isEmpty {
-            return HostStack(prefix: URL(filePath: explicit, directoryHint: .isDirectory))
+        if let explicit {
+            return HostStack(prefix: explicit)
         }
         let exeDir = (executable ?? URL(filePath: CommandLine.arguments.first ?? ""))
             .resolvingSymlinksInPath().deletingLastPathComponent()
@@ -150,19 +151,25 @@ public struct LaunchOptions: Sendable, Equatable {
     public var serialLog: URL?
     /// Keys pressed for the first seconds after the vCPUs start (see `BootKeys`).
     public var bootKeys: BootKeys?
+    /// Variables for the QEMU process that win over the launcher's own
+    /// (`QEMUCommand.environment`), e.g. another `NPT_D3D12_LIBRARY_PATH` or
+    /// `VKD3D_SHADER_CACHE_PATH` for `seemlessctl bench d3d12` (WP7.10c).
+    public var environmentOverrides: [String: String]
 
     public init(
         display: Display = .cocoaWindow,
         removableDrives: [RemovableDrive] = [],
         startPaused: Bool = true,
         serialLog: URL? = nil,
-        bootKeys: BootKeys? = nil
+        bootKeys: BootKeys? = nil,
+        environmentOverrides: [String: String] = [:]
     ) {
         self.display = display
         self.removableDrives = removableDrives
         self.startPaused = startPaused
         self.serialLog = serialLog
         self.bootKeys = bootKeys
+        self.environmentOverrides = environmentOverrides
     }
 }
 
@@ -365,8 +372,31 @@ public struct QEMUCommand: Sendable {
         if config.graphicsBackend == .dxmt {
             env["NPT_D3D12_LIBRARY_PATH"] = p(stack.d3d12Library)
             env["VKD3D_SHADER_CACHE_PATH"] = p(files.shaderCache)
+            // The VM's "Direct3D 12 submission" setting (WP7.10d), read by
+            // DXMT's D3D12 when it is the D3D12 library. Always set, so the
+            // renderer never falls back to a default of its own.
+            env["DXMT_D3D12_METAL4"] = config.d3d12Submission == .metal4 ? "1" : "0"
         }
+        env.merge(options.environmentOverrides) { $1 }
         return env
+    }
+
+    /// Prefixes of variables that steer the graphics stack inside QEMU's
+    /// renderer (DXMT, Neptune, vkd3d-proton, MoltenVK, Metal, ANGLE, the
+    /// render server, dyld). Owner, 2026-12-14: no environment switches;
+    /// every setting is configuration in the app. So QEMU sees only the
+    /// values `environment` sets: same-prefix variables from the user's own
+    /// environment are dropped.
+    public static let rendererVariablePrefixes = [
+        "DXMT_", "NPT_", "VKD3D_", "MVK_", "MTL_", "METAL_", "VIRGL_", "RENDER_SERVER_", "ANGLE_", "DYLD_",
+        "GALLIUM_", "MESA_", "LIBGL_",
+    ]
+
+    /// The full environment for a QEMU (or bench host) process: the
+    /// inherited one without renderer variables, plus `additions`.
+    public static func processEnvironment(inherited: [String: String], additions: [String: String]) -> [String: String] {
+        inherited.filter { key, _ in !rendererVariablePrefixes.contains { key.hasPrefix($0) } }
+            .merging(additions) { $1 }
     }
 
     /// swtpm arguments for this VM (TPM 2.0, state persisted per VM).

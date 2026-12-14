@@ -2,7 +2,16 @@ import AppKit
 import SeemlessKit
 import SwiftUI
 
+/// One binary, two roles: the Seemless app, or a per-app Zen host when
+/// started from a generated host bundle (WP6.8, `AppHostMain`).
 @main
+enum SeemlessMain {
+    @MainActor static func main() {
+        if AppHostMain.isHostBundle { AppHostMain.run() }
+        SeemlessApp.main()
+    }
+}
+
 struct SeemlessApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()
@@ -22,6 +31,11 @@ struct SeemlessApp: App {
         .defaultSize(width: 1040, height: 700)
         .windowToolbarStyle(.unified)
         .commands { VMCommands(model: model) }
+        // Seemless ▸ Settings (⌘,): app-wide settings, Developer included (D17).
+        Settings {
+            AppSettingsView()
+                .environment(model)
+        }
     }
 }
 
@@ -138,6 +152,17 @@ struct VMCommands: Commands {
             // Zen needs the guest agent's window list; quarantine may leave it out.
             .disabled(!(item?.status.isActive ?? false) || item?.config.allows(.agent) == false
                       || item?.config.hasWacOS == true)
+            // Per-app hosts (WP6.8): read when Zen starts, so a change applies
+            // the next time Zen is entered.
+            let zenPrefs = model.displayPreferences(name)
+            Toggle("Show Programs as Separate Mac Apps", isOn: Binding(get: { zenPrefs.zenAppHosts }, set: { v in
+                var p = zenPrefs; p.zenAppHosts = v; model.setDisplayPreferences(name, p)
+            }))
+            // Tier 1 per-window capture (WP5.4); off: tier 2 crops of the
+            // guest screen. Also read when Zen starts.
+            Toggle("Use Per-Window Capture in Zen", isOn: Binding(get: { zenPrefs.zenAtlas }, set: { v in
+                var p = zenPrefs; p.zenAtlas = v; model.setDisplayPreferences(name, p)
+            }))
             Button("Show Display") { model.showDisplay(name) }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
                 .disabled(!(item?.status.isActive ?? false))

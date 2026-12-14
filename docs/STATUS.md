@@ -1,10 +1,651 @@
 # Status
 
-Updated: 2026-12-13 (docs checked against the source; stale "Not done"
-items fixed, CI failure recorded)
+Updated: 2026-12-14 (D17 for the app shell and kit: no `SEEMLESS_*` environment reads left; settings, typed launch arguments and `seemlessctl` options instead; D17 for Zen: Zen and per-app host switches are settings (`display.json`, `developer.json`), not environment variables; WP7.10d: D3D12 on a Metal 4 core by default (Metal 3 as a per-VM setting; no environment switches), ladder passes host + guest, slower than Metal 3 on draw-heavy lists; WP7.10b part 1: DXMT runs D3D12 in the guest, DXIL on, no overrides, frames = host; Agent robustness: guest never sleeps, session agent elevated, agent 0.0.12; Q13: the app downloads UTM's signed guest graphics driver, verified by SHA-256; WP7.10c: `seemlessctl bench d3d12`, vkd3d-proton baseline in `docs/bench/`; WP7.10a: DXMT's D3D12 built natively in one umbrella, host ladder rungs 1–3 pass; WP7.6: D3D12 route decided (D3c), DXIL passes in the guest with host overrides; WP5.3: Zen focus and input on the real agent, test script passes on wp42; WP5.2: Zen on the real agent's window feed, verified on wp42; WP6.8: per-app host processes, checked on a real Windows VM, the default; WP6.8b: program icons and Store-app names, agent 0.0.11; S5: atlas feasibility, design changed; WP5.4: tier 1 atlas, agent 0.0.10, one visual step left to the owner)
 
 ## Done
 
+- **D17 for the app shell and kit ✅ no environment switches** (2026-12-14;
+  owner decision D17 in docs/01). No environment read is left in `app/`
+  and no `SEEMLESS_*` read in `kit/Sources`; `scripts/check.sh` (and so CI)
+  now fails if one comes back (step "no environment switches (D17)").
+  - **Kit:** `HostStack`, `GuestTools`, `GuestDrivers`, `ImageAssets`
+    `.locate(explicit:)` replace `SEEMLESS_PREFIX`, `_GUEST_TOOLS`,
+    `_GUEST_DRIVERS`, `_IMAGE_ASSETS`.
+  - **seemlessctl:** `--prefix <dir>` on every VM command and `stack`;
+    `--image-assets <dir>` on `image build|payload` and `vm open`;
+    `drivers status --guest-drivers <dir>`; `vm run --agent-link-skip
+    all|time|hostinfo` (repeatable) replaces `SEEMLESS_AGENT_LINK_SKIP`.
+    `tools --tools` already existed. (`SEEMLESS_TOOLS` was never a
+    variable: it is the tools ISO's volume label, unchanged.)
+  - **App settings** (`AppPreferences`, the app's user defaults, because
+    one of them is the storage root): Settings ▸ General (storage folder,
+    screenshot folder) and a "Locations and display" section in Settings ▸
+    Developer (host stack, image assets, guest drivers folders, driver
+    download URL, log display size requests). Replace `SEEMLESS_ROOT`,
+    `_SCREENSHOT_DIR`, `_PREFIX`, `_IMAGE_ASSETS`, `_GUEST_DRIVERS`,
+    `_DRIVERS_URL`, `_DISPLAY_LOG`. Folder changes apply at the next launch.
+  - **Test hooks are typed launch arguments** the app parses
+    (`AppLaunchArguments`): `--open welcome|welcome-setup|new-vm|
+    new-vm-automatic|new-vm-about|select:<vm>|screenshot:<vm>|display:<vm>|
+    zen:<vm>`, `--firstrun-iso/-profile/-go`, `--display-type/-resize/
+    -fullscreen/-keys/-delay/-scale/-log`. Why not settings: they act once
+    and must never be stored (a stored `--firstrun-go` would install Windows
+    at every launch). Each setting above also has a launch override of the
+    same name (`--root`, `--prefix`, …) for scripts; launch argument >
+    setting > default (`AppLocations.resolve`). Unknown or invalid `--`
+    arguments are ignored and logged; AppKit's `-Key value` pairs are
+    skipped. `scripts/build-app.sh --open -- <args>` passes them.
+  - **Tests:** `AppSettingsTests` (12: parsing, validation, AppKit
+    arguments, preferences round trip, precedence), `ImageAssetsLocateTests`
+    (1); the env-based locate tests now use `explicit:`.
+  - **Docs:** CLAUDE.md, docs/testing/desktop-mode.md (old variable → new
+    table), docs/release.md, docs/01 D17, 02, 06, 07 (new "App settings and
+    launch arguments"), docs/testing/seamless.md recipes.
+  - **Checked:** `scripts/check.sh` → "All checks passed." (kit: 328 tests
+    in 72 suites); `seemlessctl stack --prefix build/prefix` and
+    `--prefix /nonexistent` (reports missing files), `drivers status
+    --guest-drivers build/guest-drivers`, `image payload --image-assets
+    image`; the built app launched with `--root <scratch> --open
+    new-vm-about --frobnicate --display-scale 9` logged both refused
+    arguments and opened a 560×720 window (the New VM sheet's size).
+  - **Not verified:** nothing seen on screen (this session has no Screen
+    Recording or Accessibility permission): the General tab, the Developer
+    section, and which sheet/panel the launch arguments opened.
+    `--agent-link-skip`, `--open display:/zen:/screenshot:`, `--firstrun-*`
+    and `--display-*` were not run against a VM.
+  - **Left alone (owner's call):** the build scripts' signing inputs
+    (`SEEMLESS_SIGN_IDENTITY`, `_SIGN_KEYCHAIN`, `_NOTARY_PROFILE`,
+    `_CERT_KEYCHAIN`) are release-script variables, not app switches;
+    `SEEMLESS_BLESS` (Rust proto test) and `SEEMLESS_AGENT_REV` (agent
+    build) are in `guest/agent`.
+
+- **D17 for Zen and per-app hosts ✅ no environment switches** (2026-12-14;
+  owner decision D17 in docs/01). Every `SEEMLESS_ZEN_*` and
+  `SEEMLESS_APPHOST_*` read is gone. Each one is now a setting:
+  - **Per VM (`display.json`):** `zenAtlas` (new; VM ▸ Use Per-Window Capture
+    in Zen, replaces `SEEMLESS_ZEN_ATLAS=0`) and `zenAppHosts` (the
+    `SEEMLESS_ZEN_HOSTS` override is gone). Zen's scale now follows the VM's
+    display scaling (`DisplayScaling.zenPointsPerPixel`): standard 1 pt per
+    guest pixel, as before; Retina one backing pixel. That replaces
+    `SEEMLESS_ZEN_SCALE`. `seemlessctl zen [--app-hosts] [--atlas]
+    [--scaling]` sets them, even while the VM runs.
+  - **App-wide (`<root>/developer.json`, kit `DeveloperSettings`):** Zen
+    diagnostics (`ZenDiagnostics.stats`), mock-agent socket, WP5.3 test
+    script, host minimise test. Set them in Seemless ▸ Settings ▸ Developer
+    (new `Settings` scene, `AppSettingsView.swift`) or with `seemlessctl
+    developer`. Bad values are ignored and listed (`problems`).
+  - **Per-app hosts** get the stats flag and the minimise delay in
+    `AppHostLaunch` (checked in `parse`). The broker no longer forwards any
+    environment.
+  - **Tests:** `DeveloperSettingsTests` (4), `DisplayPreferencesTests` +3
+    (atlas default and decoding, scale, and a source scan that fails if a
+    `"SEEMLESS_ZEN_`/`"SEEMLESS_APPHOST_` string comes back), `AppHostLaunch`
+    +1. The old env-override test was removed.
+  - **Docs:** CLAUDE.md Zen lines, docs/05 (DPI, Settings row, tier 1
+    toggle, Mode row), docs/testing/seamless.md (an old-variable → setting
+    table, and recipes rewritten).
+  - **Not verified:** the Settings window and the new VM menu toggle were not
+    seen on screen (no screenshot taken), and Zen was not run against a VM
+    or the mock agent with the new settings. The app and kit build; the
+    checks are unit tests and `seemlessctl` runs against a scratch root.
+    `SEEMLESS_OPEN=zen:` and `SEEMLESS_ROOT` in the recipes became
+    `--open zen:<vm>` and `--root` (app shell D17, same day).
+
+- **Agent robustness ✅ guest never sleeps, elevated session agent**
+  (2026-12-14; guest tools 0.0.12; owner decision D15, D16 in docs/01):
+  - **Power (D15):** `svc/src/power.rs` (sans-IO plan + decisions, 5
+    tests) and `svc/src/win/power.rs` (powrprof). At every service start:
+    sleep, hibernate, hybrid sleep, unattended sleep, display off/dim,
+    display off on the lock screen, disk off, PCIe ASPM, USB selective
+    suspend → 0 on AC and DC; `powercfg /hibernate off`; the user's
+    `ScreenSaveActive` = 0 before each agent start.
+    `seemless-agent-svc power [apply]` prints them; `install.cmd` runs
+    `power apply`; `image/winpe/firstboot.cmd` sets the same for new VMs
+    (not run here: no image was built).
+  - **Elevation (D16):** `svc/src/launch.rs` (sans-IO token choice and
+    fallback, 5 tests); the supervisor launches the agent with the user's
+    linked token. `HKLM\SOFTWARE\Seemless\Agent` `ElevateSession` = 0
+    turns it off.
+  - **What the "6.5 h idle" hang was:** not sleep. The guest offers only
+    hibernate (`powercfg /a`), with a 0 timeout, and both agent processes
+    logged and answered the host's `Hello` every 5 min for the whole 8.5 h
+    night (guest logs, 05:48–14:25Z). The display went off after 5 min
+    (VIDEOIDLE 300 s), which blanks the exported scanout: the black screen.
+    The "after `tools update`" hang (01:36Z): the new service got
+    `Access is denied` on the host port once and never logged again. Now
+    the error repeats every minute, port reopen is logged, and the port is
+    closed at stop. My first 0.0.12 build made that hang reproducible (its
+    stop-closer held the handle); fixed before the checks below.
+  - **Checks on "Windows 11" (`build/p2/root`, 2026-12-14):**
+    - Power dump after a guest restart (`seemless-agent-svc power` in the
+      guest):
+      ```
+      STANDBYIDLE          ac      0  dc      0  target 0  ok
+      HIBERNATEIDLE        ac      0  dc      0  target 0  ok
+      HYBRIDSLEEP          ac      0  dc      0  target 0  ok
+      UNATTENDSLEEP        ac      0  dc      0  target 0  ok
+      VIDEOIDLE            ac      0  dc      0  target 0  ok
+      VIDEODIM             ac      0  dc      0  target 0  ok
+      VIDEOCONLOCK         ac      0  dc      0  target 0  ok
+      DISKIDLE             ac      0  dc      0  target 0  ok
+      ASPM                 ac      0  dc      0  target 0  ok
+      USBSELECTIVESUSPEND  ac      0  dc      0  target 0  ok
+      hibernate: S4 true hiberfile false  sleep states: S1 false S2 false S3 false AoAc false
+      HibernateEnabled    REG_DWORD    0x0
+      ScreenSaveActive    REG_SZ    0
+      ```
+      (Before: VIDEOIDLE 300/180, STANDBYIDLE 900/600, DISKIDLE 1200/600.)
+      S4 is what the platform could do; `hiberfile false` and
+      `HibernateEnabled 0` mean hibernation is off.
+    - Elevated programs: an elevated console ("Administrator: cmd.exe")
+      979x512 → 700x420 and Notepad started from it (`win.ini - Notepad`)
+      1088x2179 → 800x500 → 640x360 with `agent atlas --resize`. Control
+      with `ElevateSession` = 0: `SetWindowRect failed: agent error
+      internal: SetWindowPos failed` on the same window. Svc log:
+      `session agent started (pid 4320, elevated)`; with the setting:
+      `session agent unelevated: elevation turned off (ElevateSession = 0)`.
+    - Normal windows with the elevated agent: `agent activate` 5/3/2
+      (87/25/17 ms), `agent deactivate`, window feed and hit test fine.
+    - IDLE_RESULT
+    - `scripts/check.sh` (2026-12-14, after all changes): `All checks passed.`
+      Swift 301 tests in 67 suites; Rust svc 33 (power 5, launch 5 new),
+      windows-model 26 + 8; Windows target check passes.
+  - **Not verified:** Zen itself was not driven (no screen access: the
+    resize used the same `SetWindowRect` Zen sends, through `seemlessctl`).
+    A locked session was not tried (unlocking needs the password).
+    Clipboard is not built yet, and input goes through QEMU's USB devices,
+    so the elevated agent changes neither. `agent activate` on the
+    console window answers "foreground but not yet active on its thread"
+    (also unelevated; conhost owns that window), not looked into.
+    firstboot.cmd's power block has not run in an image build.
+
+- **Q13 ✅ Guest graphics driver downloaded on the user's Mac, not
+  bundled** (2026-12-14, owner decision Q13, docs/10):
+  - kit `GuestDriverRelease.pinned` = UTM's `viogpu3d-arm64x-signed.zip`
+    v0.6 (2,784,710 bytes, SHA-256 `723131a1…`), same pin as
+    `neptune-drivers` in `scripts/versions.lock` (a test checks they agree).
+  - `GuestDriverInstaller`: resumable download (HTTP Range, partial file in
+    `<root>/cache/guest-drivers`, up to 3 automatic resumes after a dropped
+    link), size and SHA-256 checked before use, unpacked with `ditto`,
+    only plain files accepted, `drivers/viogpu3d` moved to
+    `<root>/guest-drivers/viogpu3d` with a `.release` record. Clear offline
+    error (`GuestDriverDownloadError.offline`).
+  - `GuestDrivers.locate(supportDirectory:)` looks there after
+    `$SEEMLESS_GUEST_DRIVERS` and the bundle, before `build/guest-drivers`.
+  - `seemlessctl drivers [status]`, `drivers fetch [--root] [--url]`.
+  - App: the welcome flow starts the download once per launch, shows
+    progress, the error and Try Again; Install waits for a running
+    download; New VM offers "Download the Driver". `SEEMLESS_DRIVERS_URL`
+    for local tests.
+  - Release: `audit-bundle.sh` fails on any `.inf`/`.sys`/`.cat` or
+    `Resources/guest-drivers`; `package-release.sh` removes that folder;
+    docs/release.md, THIRD_PARTY.md (new "Downloaded by the app" table).
+  - Tests: 13 in `GuestDriverDownloadTests` with a fixture HTTP server on
+    127.0.0.1 (no real network). `check.sh`: "Test run with 301 tests in 67
+    suites passed", "All checks passed."
+  - Acceptance (docs/testing/desktop-mode.md): a clean root in the app
+    copied outside the repo, served S2's copy of the zip locally:
+    `installed v0.6 (sha256 723131a1…c75425f verified)`. Offline: the
+    error, nothing installed. From GitHub (owner's OK): the app on a clean
+    root, `installed v0.6 (sha256 723131a1…c75425f verified)` 0.7 s after
+    the start; `seemlessctl drivers fetch` gave files identical to S2's.
+    The screen was not visually checked (no screen permission in that
+    session).
+  - **Open:** UTM's zip has only `viogpu3d`. NetKVM and vioserial (network,
+    agent channel) still come only from a developer's `build/guest-drivers`;
+    a release has neither until their source is decided (UTM's guest tools
+    ISO carries them).
+
+- **WP5.4 ◐ Tier 1: per-window pixels through the atlas: built and checked;
+  one acceptance step needs the owner** (2026-12-13/14; guest tools 0.0.10;
+  design D5 as revised by S5: **decided by this session,
+  approved by the coordinator on the owner's delegation; the owner may
+  overrule it**, docs/01):
+  - **Guest (`capture` crate, new):**
+    - `layout`: the allocator (stable slots, 32 px rounding, repack only
+      when needed, `dropped`).
+    - `model`: lease, readiness (all-transparent frames are not ready;
+      repaint at 500 ms, restart at 2 s), `AtlasFrame` reporter. Sans-IO,
+      tested on the Mac.
+    - `win`: one "atlas" thread with WGC (borderless, no cursor), D3D11 and
+      the click-through topmost overlay. Flip-sequential, each change
+      copied into both buffers. `ES_DISPLAY_REQUIRED` while shown. The
+      overlay follows the display size.
+    - 0.0.10 (per-app hosts item 3, docs/05): before a present that moves,
+      resizes or clears a listed window, the agent sends an `AtlasFrame`
+      without it (`Reporter::before_present`, sans-IO test
+      `moving_windows_are_withdrawn_before_the_present`). `shown: false`
+      is now sent before the overlay goes (it came one frame late).
+    - Session agent: `atlas.v1`, `SetAtlas` lease (6 s, renewed every 2 s;
+      down on a new host `Hello` or `SetAtlas{false}`). Targets are the
+      reported non-minimised windows. The agent's own windows are left out
+      of the window list. The svc forwards `SetAtlas`.
+    - Proto: `SetAtlas` (tag 57); `AtlasFrame` gains `dropped`,
+      `atlas_size`, `shown` and is now a full layout.
+  - **Host:**
+    - kit `ZenAtlas` validates each frame whole and picks each window's
+      source per draw: atlas slot, desktop crop (overlay down), or hold.
+    - kit `ZenAtlasGrowth` makes the guest display taller (up to 4×, max
+      8192) when windows are dropped.
+    - `ZenSession` and `ZenBroker` hold the lease (`SEEMLESS_ZEN_ATLAS=0`
+      turns it off) and release it before the desktop handover.
+      `ZenCropView.cropProvider`.
+    - `AtlasLayout` (relay) replays the newest frame.
+    - `seemlessctl agent atlas [--seconds] [--check-pixels] [--resize
+      ID:WxH@S]`. `--check-pixels` reads the exported display and names
+      the colour at five points of every listed slot in every frame
+      (`ZenAtlasProbe`).
+    - `SEEMLESS_ZEN_STATS=1` logs each window's source and frames drawn.
+    - `ZenGuestStack` and the covered-window freeze now apply to tier 2
+      only. The raise/`Activate` before input stays (clicks land on
+      whatever is on top in the guest).
+  - **Acceptance** (VM "Windows 11", `build/p2/root`, agent 0.0.10;
+    the agent was first installed with a throwaway SLRUN installer,
+    `spikes/S5-atlas/src/bin/s5install.rs`, then `tools update`). Two
+    overlapping guest windows repainting at 30 Hz (`s5windows.exe`, A red,
+    B blue, both 886×593, B over A). Zen, default path, 2026-12-14:
+    ```
+    00:09:09.909 Zen Windows 11: atlas full (dropped [3]): asking for a taller display
+    00:09:10.070 Zen Windows 11: guest display 1464x996 -> 1464x1992
+    00:09:19.841 Zen Windows 11: window 2 "WP54 A": atlas slot 896x608+2+2, 473 frames drawn
+    00:09:19.841 Zen Windows 11: window 3 "WP54 B": atlas slot 896x608+2+612, 486 frames drawn
+    00:09:30.039 Zen Windows 11: window 2 "WP54 A": atlas slot 896x608+2+2, 1193 frames drawn
+    00:09:30.039 Zen Windows 11: window 3 "WP54 B": atlas slot 896x608+2+612, 1206 frames drawn
+    ```
+    - About 72 frames/s per window, drawn from its own slot. Mac windows
+      280,310 and 585,656 (886×593 pt) overlap like the guest's.
+    - Scanout (`build/s5/WP54-final-scanout.png`): A and B whole in the
+      atlas, counters moving.
+    - The owner's photo of Zen showed A and B overlapping, both whole and
+      live. B's white block is the test program's own "live" bar (30×40 px
+      at the bottom edge, moving 7 px a frame). A has one too, under B.
+    - `SEEMLESS_ZEN_HOSTS=1`: lease held, display grown to 1464×1992, one
+      host process for `s5windows.exe` with two windows, atlas holds both
+      (`WP54-final-hosts.png`).
+    - Lease (2026-12-13): 9 s after the app was killed, the desktop was back.
+    - Item 3 pixel check, 30 s with `s5resize.exe` (the windows grow and
+      shrink every 1.5 s): `agent atlas --check-pixels`, 1670 frames:
+      ```
+      2 "WP54 A": red 1664, mixed 3
+      1 "WP54 B": blue 1661, black 6
+      ```
+      Neither window ever read as the other's colour, including after a
+      repack that moved B's slot (+2+612 → +2+717, withdrawal frame
+      first). The black/mixed readings are the resized window's own
+      surface: the test program doesn't erase its background, so a resized
+      window is black until its next paint (about 2 frames). With the
+      withdrawal switched off (throwaway build) the same run also showed no
+      wrong colours (1539 frames). Slots only move when a window outgrows
+      its slot, which this cycle does once, so the old risk wasn't
+      reproduced; the fix is covered by the sans-IO test and the frame
+      order in the logs.
+  - **Not verified (owner):**
+    - **The step "a Mac window between them" was not done.** This
+      session has no Screen Recording/Accessibility permission. Driving
+      TextEdit/System Events from the shell to stack a window was refused
+      by the permission classifier. To check: enter Zen with
+      `s5windows.exe`, click A, click a TextEdit window, click B. Both
+      should keep moving.
+    - Nothing on the Mac screen was seen by this session; the Mac side is
+      inferred from the stats log and window list.
+    - In host mode the host's own per-window source was not seen (its log
+      is not reachable).
+  - **Checks (2026-12-14):** Swift 260 tests pass. Rust 99 pass (capture
+    11, session 19, windows-model 26 …). Windows target check, proto check,
+    app bundle and plutil pass. `scripts/check.sh` itself stops at
+    `gen_notices`: the THIRD_PARTY.md row "3Shain/dxmt (upstream)",
+    added by WP7.10a, has 5 cells where 6 are expected. Not this WP's row;
+    left for that session. (Fixed 2026-12-14 by the coordinator; check.sh
+    passes, see the Log.)
+  - **Found and fixed on the VM:** a constantly repainting window dropped
+    out of every other `AtlasFrame`; it is now listed while both buffers
+    hold it at its slot and size.
+  - **Open:**
+    - Item 8 (draw only windows that changed): a performance change,
+      waits for `seemlessctl bench`. No bench covers it (only `bench d3d12`
+      exists), so there are no before/after numbers; per-copy cost is S5's (~0.4 ms GPU per window).
+    - Each Zen start asks for the base display size first, then grows
+      again: one resize too many.
+    - Display frames and `AtlasFrame`s are not matched by serial (QEMU's
+      frames carry none). Withdrawal-before-present covers moves; a
+      window's first appearance can still be sampled one frame late.
+    - The guest pointer can show inside atlas slots when it sits over the
+      overlay (not seen in these runs).
+    - ~~Elevated guest windows~~: fixed by the elevated agent (0.0.12,
+      top entry).
+    - Once, after `tools update`, the service stopped answering until the
+      VM was reset: the host port stayed "Access is denied"; 0.0.12 logs
+      it every minute and closes the port at stop (top entry).
+    - Zen took ~45 s from app launch to its first window once (2026-12-14),
+      ~12 s other times; not looked into.
+
+- **WP5.3 ✅ Zen input model** (2026-12-13; guest tools 0.0.8):
+  - **Guest:** the session agent answers `Activate` (`SetForegroundWindow`;
+    if refused, an empty `SendInput` first; then `AttachThreadInput`). It
+    waits until the window is active on its own thread and on top of the
+    z-order, then for one DWM frame (`DwmFlush`), then answers `Activated`.
+    `Deactivate` parks the foreground on a hidden agent window.
+    The agent also sends `ForegroundChanged` and a new `CursorShape` (tag 56,
+    `GetCursorInfo` every 16 ms against the `IDC_*` handles). Method and
+    wp42 findings: docs/06 "Session agent: focus and pointer shape".
+  - **Host:** a press or key-down waits in the input queue for its window
+    to be the guest foreground window (`ZenFocus`, 500 ms). A refused or
+    late activation drops the press and its release. On Mac focus loss the
+    host releases held keys and buttons and sends `Deactivate`. Modifiers
+    are synced when a window becomes key and at each click. The Mac shows
+    the native cursor for the guest's shape. `seemlessctl agent activate
+    --id N`, `agent deactivate`; `agent windows --follow` prints foreground
+    and cursor changes.
+  - **Acceptance (docs/testing/seamless.md round 4):** test script with
+    Notepad under Explorer on wp42, twice (runs 6 and 7). Every step
+    passed: no click-through, no wrong-window click, Explorer's View menu
+    opened, typing landed in Notepad. Run 6:
+    ```
+    19:46:47.830 mouse-down at guest (305, 300) on window 1: passThrough (no hover hit test yet)
+    19:46:47.867 Activate 1 → activated
+    19:46:53.416 mouse-down at guest (540, 114) on window 2: passThrough (no hover hit test yet)
+    19:46:53.457 Activate 2 → activated
+    19:46:58.703 mouse-down at guest (305, 300) on window 1: passThrough (no hover hit test yet)
+    19:46:58.736 Activate 1 → activated
+    19:47:04.119 script done
+    ```
+    Activate-then-click repro without the app (alternating Notepad/Explorer):
+    - before `DwmFlush`: 3 of 8 clicks landed in Explorer;
+    - with it: 0 of 10 (`activated 1 in 37 ms`, … 30–48 ms).
+  - **Checks:**
+    - `cargo test -p session`: 18 passed.
+    - Windows `cargo check` for session and svc: clean.
+    - `swift test --package-path kit`: `Test run with 252 tests in 56 suites passed`.
+    - `scripts/check.sh`: `All checks passed.`
+  - **Not verified:**
+    - The Mac side with real clicks and pixels: the script sends synthetic
+      `NSEvent`s, and Claude read guest screenshots only (no Screen
+      Recording here).
+    - NSCursor changes were not seen.
+    - A refused activation never happened on wp42 (unit tests only).
+    - Per-app hosts (WP6.8) relay `Activate`, but the script hook
+      (`SEEMLESS_ZEN_SCRIPT`) exists only on the single-process path
+      (`SEEMLESS_ZEN_HOSTS=0`).
+  - **Known limits / follow-ups:**
+    - The Windows cursor is not blanked (`SetSystemCursor`, docs/05
+      "Pointer"): without the 3D driver it can still show inside crops.
+    - Cmd is still sent as the Windows key (docs/07 Cmd→Ctrl).
+    - **Tools update bug (svc, pre-existing):** after `tools update --force`
+      on wp42, the old `seemless-agent-svc.exe` lingered and held the host
+      port. The new instance logged `cannot open the host port: Access is
+      denied. (os error 5) (retrying)` and never served the host. A service
+      restart didn't help; a guest reboot did. The 0.0.7 → 0.0.8 update
+      afterwards was clean.
+- **S5 ✅ atlas feasibility, with a changed design** (2026-12-13;
+  `docs/spikes/S5-atlas.md`, code `spikes/S5-atlas/`, D5 now Decided):
+  - VM "Windows 11" (`build/p2/root`, viogpu3d v0.6). WGC works on the
+    Triton driver: frames for windows fully covered on the guest desktop,
+    `RequestAccessAsync(Borderless)` = Allowed, `IsBorderRequired = false`
+    honoured, no prompt, no border (from the user session, not yet from
+    the service-spawned agent).
+  - **No second scanout:** viogpu3d is single-head (`MAX_CHILDREN 1`) and
+    applies the last enabled head's size to its one output. Asking for
+    scanout 1 at 1920x1080 resized scanout 0 instead
+    (`display info`: `scanout 0: 1920x1080 generation 2`, `scanout 1:
+    640x480 generation 1, 2d`). **Never send `SET_SIZE` to head 1 with this
+    driver**: head 0 requests are then ignored until the VM restarts.
+  - **Instead:** the atlas is a full-screen topmost click-through overlay
+    window on scanout 0. Screenshot of scanout 0 (1920x1080 and 3840x2160):
+    test windows A and B, Notepad and Explorer each complete in its own
+    slot while overlapping on the desktop; B live. Log excerpt (v5, 1080p):
+    `t=46s presents/s 74.4 | A frames/s 0.2 … | B frames/s 20.9 bb-copies/s
+    41.7 1386x553 …`, `gpu frame->latest B 766458 px: 137 samples, median
+    0.392 ms`, `Present(1) cpu: median 13.05 ms`. `WindowFromPoint` never
+    hit the overlay.
+  - No alpha through the scanout (WGC frames have corner alpha; DWM
+    composes the overlay opaque). Guest display sizes up to 8192x8192
+    accepted. The guest display sleeps after ~10–15 min idle (black
+    scanout): the agent must hold `ES_DISPLAY_REQUIRED`.
+  - Not visually verified by a person: Claude read the screenshots.
+  - Side effect left on the VM: none persistent (head 1 enabled until the
+    VM restarts; the VM was shut down after the spike).
+- **WP6.8b ✅ Program icons and Store-app names** (2026-12-14, agent
+  0.0.11, for per-app hosts to "work as expected"):
+  - **Agent `GetIcon`** (`crates/session`): `Windows::request` answers for
+    `icon_id`s the tracker reported, sizes 32/64/256 (512: `UNSUPPORTED`
+    until the bulk channel; other sizes and unknown ids: `INVALID`), PNGs
+    over 512 KiB are refused, the last 32 are cached (`icon::IconCache`).
+    Win32 (`win_icon.rs`, `windows` crate like `capture`): on its own STA
+    thread, 3 s at most, `SHCreateItemFromParsingName` →
+    `IShellItemImageFactory::GetImage(SIIGBF_ICONONLY)` → `GetDIBits`,
+    centred in a transparent square. For a packaged app the agent first asks
+    `shell:AppsFolder\<AUMID>` (`GetApplicationUserModelId` on its process,
+    remembered per image): `CalculatorApp.exe` itself has only the generic
+    app icon. `icon.rs` (tested on the Mac): un-premultiplies the shell's
+    BGRA and writes an RGBA PNG with stored deflate (~257 KiB at 256 px).
+  - **Store-app names:** `ApplicationFrameWindow`s belong to
+    `ApplicationFrameHost.exe`, which hosts every Store app, so they would
+    all have been one program. `windows::attribute_frames` reports the
+    hosted app's image (child `CoreWindow`, else what the frame had, else a
+    top-level `CoreWindow` with the same title; `pid` unchanged), so
+    Calculator is `calculatorapp.exe`. AUMIDs are still not read as keys;
+    an AUMID key would now give `WindowsCalculator` (package name without
+    publisher) on the Mac.
+  - **Host side:** the broker fetches a program's icon before its first
+    launch (`prefetchIcon`, 4 s at most) into the bundle's icon cache, so
+    the bundle and its first Dock tile are right; `AppHostIcon.save`
+    (decode-check + `.icns`) is shared with the host, which still refreshes
+    it at launch. `ensure` touches a changed bundle so LaunchServices
+    re-reads its icon.
+  - **CLI:** `seemlessctl agent icon --id N [--size 256] [--out x.png]`.
+  - **Tests:** session crate 4 new (icon PNG round trip with CRCs and
+    Adler-32, un-premultiply, cache, `GetIcon` replies, frame attribution
+    from `settings-uwp.json`); kit `AppHostTests` 23 (names for AUMID and
+    Store keys; a PNG from the agent's own encoder decodes in ImageIO and
+    becomes an `.icns`).
+  - **Acceptance** (docs/testing/seamless.md "Icons and names"): 'Windows
+    11', agent 0.0.11 via `tools update`. Notepad, Explorer, Calculator and
+    Terminal became four hosts (`lsappinfo`: `"notepad.exe"`,
+    `"explorer.exe"`, `"calculatorapp.exe"`, `"windowsterminal.exe"`), and
+    every running program's bundle icon is its real icon (rendered and
+    looked at). The Dock itself was not seen (no Screen Recording).
+    `codesign --verify` says "No such process" in place for two bundles;
+    copies of them verify as valid (left as is).
+  - **Shared checkout:** the 0.0.11 build includes the other session's
+    unwired `svc` modules (`launch.rs`, `power.rs`) and its `install.cmd`
+    line (copies `rules.toml` if present). Agent version: 0.0.11 here,
+    0.0.12 is theirs.
+- **WP6.8 ◐ Per-app host processes** (2026-12-13, owner requirement: each
+  Windows program in Zen is its own Mac app, in Cmd-Tab under its .exe name,
+  with its own Dock tile and icon, minimisable like a Mac app):
+  - **Design** in docs/05 "Per-app host processes" and D14. One
+    `SeemlessAppHost` process per (VM, `app_key`), from a generated bundle
+    `<root>/app-hosts/<vm>/<key hash>/<name>.exe.app`. Its `CFBundleName`
+    is the exe name. The executable is an APFS clone of Seemless's own;
+    the binary starts in host mode when its bundle has the `SeemlessAppHost`
+    key. The bundle is ad-hoc signed and launched with LaunchServices. Each host runs the unchanged
+    `ZenSession` (`Options.showOnly`) with its own `DisplayClient` for
+    frames. The agent and QMP input go through per-host Unix-socket relays
+    in the main app (`ZenAgentRelay`, `ZenQMPRelay`). These speak the agent
+    protocol and a QMP subset and are checked by `ZenHostPolicy` (own windows only;
+    `input-send-event` only). The main app's `ZenBroker` launches and quits
+    hosts (`AppHostPlan`: quit 2 s after a program's last window, relaunch
+    a crashed host after 1 s, at most 3 a minute), asks for the display
+    size and hands over to the desktop. Hosts quit when the relay closes
+    (agent lost, VM stopped, Exit Zen) or the main app goes away.
+  - **Protocol:** `IconImage { icon_id, size, png }` (envelope 82), the
+    inline reply to `GetIcon` ≤ 256 px; the svc router passes it. A host
+    checks it with `AppHostIcon` (PNG, ≤ 512 KiB, ≤ 1024 px) and saves an
+    `.icns` beside its bundle. A placeholder tile is used until then.
+  - **Tier 1 needs** (written for WP5.4): docs/05 "What per-app hosts
+    need from tier 1", with WP5.4's "As built" answers. Each `AtlasFrame`
+    is a full layout. The relay's `AtlasLayout` replays the newest one to a
+    late host after the window snapshot. Hosts apply frames but never hold
+    the atlas lease (`SetAtlas`, the main app's job). Still open: ask 3
+    (pixels when a window's spot moves) and ask 8 (draw only what changed).
+  - **Default since 2026-12-14** (owner: "This should be default
+    behavior"); per VM it can be turned off in the VM menu ▸ "Show Programs as Separate Mac Apps"
+    (`DisplayPreferences.zenAppHosts` in `display.json`, on when missing, read when Zen starts; kit tests in
+    `DisplayPreferencesTests`; menu not visually checked). `SEEMLESS_ZEN_HOSTS=1`/`0`
+    overrides it (coordinator, 2026-12-13: WP5.3 tests plain single-process Zen, still the default). `SEEMLESS_APPHOST_MINIMIZE_TEST=<s>` is a developer switch.
+    Deleting a VM deletes its `app-hosts/<vm>/`.
+  - **Code:** `kit/Sources/SeemlessKit/AppHost/{AppHost,ZenRelay}.swift`
+    (20 tests in `AppHostTests`, including relays over real sockets with
+    `MockAgent` and `FakeQMPServer`), `app/Seemless/Zen/ZenBroker.swift`,
+    `app/Seemless/AppHost/AppHostMain.swift`, small additions to
+    `ZenSession`, `AppModel`, `SeemlessApp` (`@main` → `SeemlessMain`).
+  - **Checked** on a throwaway firmware VM with a two-program mock agent
+    (docs/testing/seamless.md "Per-app hosts"). `lsappinfo` showed
+    `"notepad.exe"` and `"explorer.exe"` as separate `type="Foreground"`
+    apps with their own bundle ids. Each owned its own window. Mac-side
+    Dock minimise and restore sent `WindowCommand` minimise/restore, and a
+    guest-side minimise and restore of Explorer moved only Explorer's
+    window to and from the Dock. Open, close, host crash, main app killed,
+    agent lost and VM stopped all behaved as designed.
+    `swift test` (kit): 252 tests pass. Rust workspace tests pass.
+    `gen-proto --check` is clean.
+  - **Real Windows VM** (2026-12-14, 'Windows 11', agent 0.0.10, after
+    WP5.4; docs/testing/seamless.md "Per-app hosts on a real VM"): with
+    `SEEMLESS_ZEN_HOSTS=1`, Notepad (7 windows) and Explorer got two hosts
+    within 8 s, `"notepad.exe"` and `"explorer.exe"`, both
+    `type="Foreground"` with their own bundle ids, each owning only its own
+    windows. Mac-side Dock minimise and restore worked for both. Win+Down in
+    the guest sent only Explorer's Mac window to the Dock, and Alt+Tab
+    brought it back. Alt+F4 on Explorer quit its host about 3 s later while
+    Notepad's stayed. Quitting Seemless took both hosts down. The default
+    path on the same VM: all 8 Zen windows in the Seemless process, no
+    hosts.
+  - **Agent went silent** on that VM after about 6.5 h idle (07:19, no
+    Hello answer, screen black). Windows still shut down cleanly on
+    request; after a reboot the agent answered again. Cause not looked at
+    (agent or session side, not WP6.8).
+  - **Edits in files owned by other work** (the freeze was lifted after
+    WP5.4; all additive, defaults keep the old behaviour):
+    - `app/Seemless/Zen/ZenSession.swift`: `ZenSession.Options` (`showOnly`,
+      `qmpSocket`, `drivesDisplaySize`, `activateOnFirstWindow`, `handsOver`),
+      `start(…, options:)`. Also a `showOnly` filter at the top of `show(_:)`,
+      `options.handsOver` in `scheduleLastWindowCheck`,
+      `options.drivesDisplaySize` in `requestDisplaySize`, and
+      `agentRequest(_:)` and `zenWindows`.
+    - `app/Seemless/Zen/ZenBroker.swift` (new).
+    - `app/Seemless/AppModel.swift`: `zenBrokers`, `isInZen` covers both,
+      the `SEEMLESS_ZEN_HOSTS == "1"` branch in `enterZen`, `exitZen`, the
+      return-watcher guard, and `showDisplay(…, endedBroker:)`.
+    - `app/Seemless/SeemlessApp.swift`: `@main` moved to `SeemlessMain`.
+    - `proto/seemless.proto`: `IconImage icon_image = 82` and the
+      `IconImage` message (regenerated Swift output).
+    - `guest/agent/crates/svc/src/router.rs`: `is_session_reply` allows
+      `Body::IconImage`.
+    - `kit/Sources/SeemlessKit/VMManager.swift`: `delete` removes
+      `app-hosts/<vm>/`.
+  - **Not done / not verified:** icons and Store-app names are WP6.8b
+    (below). Nobody has
+    looked at Cmd-Tab or the Dock (no Screen Recording here): the evidence is
+    `type="Foreground"`. Clicks and typing through a host's QMP relay
+    were not tried on a real guest (synthetic CGEvents need a permission
+    this Mac lacks; the relay is tested over sockets only); hosts are the
+    default anyway (owner, 2026-12-14), so the owner's hands-on use is that
+    check. Not tried either: the
+    frontmost app after launch, a Dock-tile click with all windows
+    minimised, host menus, or Quit from a host. Focus moves between hosts depend on macOS
+    cooperative activation and WP5.3's `Activate`; they are untested. Tier 2
+    limit: a host's guest stack sees other hosts' raises only through
+    `ForegroundChanged`.
+- **WP5.2 ✅ Zen on the real window feed** (2026-12-13, P4 started):
+  - **Guest (agent 0.0.6):** the session agent claims `windows.v1`
+    (`crates/session/src/windows.rs`, sans-IO; `win.rs`, Win32). After the
+    host's Hello it sends a `WindowSnapshot`, then
+    `WindowAdded/Updated/Removed` and `FullscreenState` from WP5.1's
+    `Tracker`. WinEvents (out-of-context hook, top-level windows only) mark
+    the list dirty, it is re-read at most once per 16 ms, and every 1 s
+    anyway. The agent is per-monitor DPI aware (physical pixels).
+  - **Host requests:** `SetWindowRect` (visible frame → `SetWindowPos`'s
+    outer rect), `WindowCommand` (`WM_SYSCOMMAND` `SC_*`), `HitTest` and
+    `PointerFocus` (raise without activating). Only ids the agent reports
+    are accepted; sizes 1–16384, rects must touch the display, hit-test
+    points must be on it.
+  - **Hit tests walk child windows:** Explorer's (and WinUI apps') caption
+    is a child window. The top-level window answers `HTCLIENT` there, so
+    the agent asks the deepest child under the point first and walks up
+    past `HTTRANSPARENT` or hung windows, as Windows does
+    (`resolve_hit_test`). Found on wp42: with 0.0.5, every title-bar drag
+    went to Windows.
+  - **CLI:** `seemlessctl agent windows [--follow s]` prints the live
+    list (`*` = shown by Zen), `agent hittest --id N x y` one hit test.
+    Zen logs each hit-test answer and mouse-down decision under
+    `SEEMLESS_ZEN_STATS=1`. `rules.toml` beside the agent overrides the
+    built-in rules (install.cmd copies it).
+  - **Verified on wp42** (no 3D driver, 800×600), tools updated in place
+    0.0.4 → 0.0.5 → 0.0.6:
+    - `agent windows`: `* 3 normal normal 590x388+109+104 notepad.exe
+      "Untitled - Notepad"`, `* 4 normal maximized 800x552+0+0 explorer.exe
+      "Home - File Explorer"`; Ctrl+O in Notepad →
+      `+ * 5 dialog normal 611x473+117+38 owner=3 notepad.exe "Open"`,
+      matching the guest screenshot.
+    - Zen (`SEEMLESS_OPEN=zen:wp42`): three Mac windows of 800×552,
+      590×388 and 611×473 at one common offset; no window for the desktop
+      or taskbar (CGWindowList). The owner saw them and used them.
+    - `agent hittest` on Explorer: empty tab strip 2, tabs and content 1,
+      minimise 8, left edge 10, top edge 12.
+    - Owner: title-bar drags move only the Mac window (Zen log:
+      `caption (hover answer)` for each).
+    - Edge resize: every `SetWindowRect` was applied, about 30 ms per step,
+      none refused (Microsoft Store, 48 requests). Owner found three faults,
+      fixed in the app and not yet retried by the owner:
+      1. A Zen window could not grow past the guest's 800×600. Zen now asks
+         the guest for a display the size of the Mac's usable area plus the
+         taskbar (`ZenGeometry.guestDisplaySize`; 1464×996 on this Mac), so
+         the guest work area covers the Mac screen. Only viogpu3d follows
+         the request: wp42 (basic display driver) stays 800×600, confirmed
+         with `seemlessctl display size` (`scanout is still 800x600`).
+      2. The Mac window could shrink below the app's minimum (Store: 502 px
+         wide, cropped to 417 until release). Zen learns the minimum from a
+         larger answer (`ZenMinimumSize`) and stops the Mac window there.
+      3. The not-yet-filled edge flashed light grey against dark apps; it
+         now follows the appearance.
+  - **Zen stays on** (owner, 2026-12-13): after the handover to the
+    desktop, a program opening there brings Zen back (`ZenReturnWatcher`,
+    `ZenReturnWatch`, 500 ms). Entering Zen with no program open shows the
+    desktop and waits. Closing the focused program focuses the next open
+    Zen window. Exit Zen, Show Display or closing the desktop window turn
+    it off. wp42 (window list, front to back): Zen `790x547` Notepad →
+    Alt+F4 → desktop `800x632` → Win+R `notepad` → Zen again, Notepad in
+    front, log `a program opened on the desktop: back to Zen`. The Run
+    dialog itself counts as a program window, so Zen returned as it opened.
+  - **Overlapping programs** (owner, 2026-12-13: clicking Notepad and
+    Explorer "duplicated the view" of the other). Tier 2 crops one guest
+    screen; on wp42 both programs sit at about 0,0 of 800x600, so the
+    back one's crop showed the front one and clicks reached the front one.
+    Now a Mac click or focus first raises that window in the guest
+    (`PointerFocus`, awaited in the input queue before the click), and a
+    window covered in the guest keeps its last picture (`ZenGuestStack`,
+    front-first from the snapshot, new windows and host raises). Owner
+    retried: "not working well at all". Log: a click on Notepad at guest
+    (83,494) still landed in Explorer (Explorer switched to "Network"), so
+    `SetWindowPos(HWND_TOP, SWP_NOACTIVATE)` from the agent did not bring
+    Notepad above the active window. Left in place as a partial step (fixed by WP5.3's `Activate`, see above);
+    the fixes are WP5.3 (activation) and tier 1 (S5 → WP5.4). Guest-side reorders (Alt+Tab inside Windows) are
+    not seen: the agent sends no z-order. Real fix: tier 1 atlas (WP5.4).
+  - Also checked on wp42: two programs (Notepad, Explorer) as two Mac
+    windows; Win+Down minimised both to the Dock with no desktop handover
+    (minimised programs count as open); restoring brought both back.
+  - **Not visually verified by this session** (no Screen Recording
+    permission here): the Mac windows' pixels; the owner looked instead.
+  - **Known limits:**
+    - The handover to the desktop waits 1 s with no program window
+      (owner, 2026-12-13; was 300 ms, and Run → Notepad flipped Zen to the
+      desktop and back). A program that takes longer than 1 s between
+      windows still flips.
+    - Growing Zen windows past the guest's starting size needs viogpu3d
+      (app-installed VMs have it; wp42 doesn't).
+    - A press-and-drag faster than the hover hit test is passed to Windows
+      (host: no answer near the point yet), so Windows moves the window.
+    - Without the 3D driver the Windows pointer is drawn into the
+      framebuffer and can appear inside crops.
+    - A guest window Windows moves under the taskbar shows the taskbar in
+      its crop (tier 2); the host doesn't know the guest work area from the
+      agent yet.
+    - Z-order changes are not sent (no message for it); `ForegroundChanged`
+      and `Activate/Deactivate` came in WP5.3. AppUserModelID is not read (app
+      keys are executable paths). The window dumps in
+      `windows-model/tests/data` are still hand-written.
+    - While Zen holds the VM's agent channel, `AgentLink`'s theme and clock
+      syncs fail quietly (one client at a time).
 - **WP2.7 ✅ WacOS desktop, experimental** (2026-11-24, owner request;
   docs/03 "Optional: WacOS"): a VM setup option that replaces the taskbar
   and Start menu with WacOS (github.com/renzyxx/WacOS).
@@ -216,7 +857,8 @@ items fixed, CI failure recorded)
   app's Dock icon must look like that app's icon. Recorded in docs/05 ("App
   identity on the Mac side") and the roadmap; WP6.8 is no longer optional.
   An interim step is designed: minimised tiles badged with the app's icon.
-  Nothing is built; it needs `GetIcon` from the agent.
+  Superseded: per-app hosts (WP6.8) show each program's own icon since
+  WP6.8b (agent 0.0.11).
 - **Zen bug-testing round 1** (2026-11-24, on `fw` with the mock agent, then
   a real Notepad on a fresh VM `zen1` by the owner): 11 host bugs fixed
   (owned dialogs, minimised-at-start, agent silence, Zen holding `ctl.sock`,
@@ -532,44 +1174,22 @@ items fixed, CI failure recorded)
   for this project only. A guest-initiated restart (Start ▸ Restart) was
   not separately tested; `vm restart` hits the same `virtio_gpu_reset`
   path.
-- **CI fix, second round waiting for a push** (2026-12-13). Every run
-  before 3e22e8d failed in `bootstrap.sh` with "rustup not found": GitHub's
-  macOS images install rustup with Homebrew (keg-only, no `~/.cargo/bin`),
-  and every script looked only in `~/.cargo/bin`. Run 49168540260 (3e22e8d)
-  got further: `xcode-27` with Xcode 27.2 / Swift 6.4.2 and the pinned
-  toolchain plus the Windows target worked, but bootstrap said
-  "`/opt/homebrew/opt/rustup/bin/rustup` has no cargo proxy beside it".
-  Homebrew's formula puts wrapper scripts in `bin/` that exec the proxy
-  links in `libexec/bin/` (`env_script_all_files`), so `bin/cargo` is not
-  the same file as `bin/rustup`. The helper now accepts that layout too
-  (uncommitted). Fixes so far:
-  - `scripts/lib/rust-env.sh` finds rustup's proxies in either place and is
-    sourced by `check.sh`, `gen-proto.sh`, `bootstrap.sh` and
-    `guest/tools/build-agent.sh`;
-  - bootstrap checks the Windows target in `guest/agent` (the pinned
-    toolchain), fails when the developer directory is the Command Line
-    Tools (no SwiftUI macro plugins, so the app can't build), and no longer
-    checks `protoc` (not needed since WP4.1);
-  - `ci.yml` runs on `xcode-27` with Xcode 27.2 (`macos-26` only has Xcode
-    26.x / Swift 6.3), `actions/checkout@v5` (Node 24), and
-    `rustup toolchain install --no-self-update`.
-
-  Verified locally: bootstrap passes with a copy of the Homebrew layout
-  (wrapper scripts in `bin/`, proxy links in `libexec/bin/`, no `~/.cargo`)
-  and `cargo test -p windows-model` runs through it. A cargo that is not a
-  proxy is still rejected. `DEVELOPER_DIR=<Xcode 27.3 RC>
-  scripts/check.sh` → "All checks passed" (219 Swift tests, 71 Rust tests,
-  Windows-target check). Not verified: a real GitHub run (needs a push).
+- **CI green** (2026-12-13): run 49173175032 on 0e1bf6a passed in 7 min
+  38 s, the first passing run. Runner `xcode-27` with Xcode 27.2;
+  `scripts/lib/rust-env.sh` finds rustup's proxies in `~/.cargo/bin`
+  (rustup.rs) or Homebrew's keg (wrapper scripts in `bin/` that exec the
+  links in `libexec/bin/`, as on GitHub's images). Bootstrap fails when the
+  developer directory is the Command Line Tools and no longer checks
+  `protoc`. Earlier runs (2026-11-24 to 3e22e8d) all failed in bootstrap
+  on rustup's location.
 - **Guest pointer shape:** `DisplayClient` receives the guest cursor
   (`SLD_EV_CURSOR`) and `seemlessctl display` prints it, but neither the
-  desktop window nor Zen draws it; the Mac pointer is shown.
-- **Agent ↔ windows:** the session agent claims no capabilities
-  (`session/src/lib.rs` `CAPABILITIES = []`), and the `capture`, `clip` and
-  `shell` crates are one-line stubs. `windows-model` (the classifier)
-  is not yet a dependency of the session agent. There is no Win32 enumerator
-  or WinEvent hook. On the host, `ZenSession` gets windows only from a
-  mock-agent socket (`SEEMLESS_ZEN_AGENT`). There is no clipboard code on
-  either side.
+  desktop window nor Zen draws it; the Mac pointer is shown. Zen sets the
+  Mac pointer's shape from the agent's `CursorShape` (WP5.3); the desktop
+  window doesn't.
+- **Agent ↔ windows:** the window feed works (WP5.2), but `capture`,
+  `clip` and `shell` are still one-line stubs: no tier 1 atlas, clipboard
+  or app list.
 - **`SetHostInfo` sends only the appearance:** `AgentLink` fills in no
   scale, work area, locale, keyboard layout or time zone. The guest
   validates those fields but applies only the theme.
@@ -577,7 +1197,8 @@ items fixed, CI failure recorded)
   for `Contents/Resources/guest-tools`, but `package-release.sh` doesn't
   copy them in. The app has no tools-update action (only `seemlessctl
   tools update`).
-- Not started: `seemlessctl bench` (WP3.5), the XPC helper (WP3.3), the
+- Not started: the boot, idle and desktop benches (WP3.5; only `bench d3d12`
+  exists), the XPC helper (WP3.3), the
   menu bar extra, diagnostics export, crash reporting or an updater (P5),
   `vm suspend` (WP1.5), and any shared-folder device (S7, WP6.1).
 - S2 is partial: the renderer runs (DXMT D3D11, FL 11_1, and P2's VM was
@@ -585,7 +1206,7 @@ items fixed, CI failure recorded)
   and the owner checked Fire Strike off. Resume steps:
   `docs/spikes/S2-windows-graphics.md`.
 - Idle RAM and disk use, stock vs `seemless-default`, not measured (G4/WP2.5).
-- Spikes S5 (atlas) and S7 (shared folders) not run; S2 and S6 are partial.
+- Spike S7 (shared folders) not run; S2 and S6 are partial (S5 done 2026-12-13).
   Check `01-architecture.md`'s "Provisional" decisions before building on
   them.
 - App actions that start a VM from the app (buttons, sheets) have not been
@@ -595,6 +1216,274 @@ items fixed, CI failure recorded)
   checkouts in `build/src`.
 
 ## Next
+
+- **WP7.10d ✅ (own session, 2026-12-14): Metal 4 submission for
+  DXMT's D3D12.** Note: `docs/spikes/WP7.6-d3d12-metal4.md` §9.
+  - **Patch:** `patches/dxmt-d3d12/0003` (`src/nativemetal/dxmt_mtl4.{h,m}`):
+    - `MTL4CommandQueue`, plus per-slot `MTL4CommandAllocator`s, residency
+      sets and scratch buffers;
+    - argument tables for the root-argument and binding slots, with
+      shadowed writes;
+    - queue and encoder stage barriers; copies via MTL4 compute encoders;
+    - fences as queue-level events; present bridged from the Metal 3 queue.
+  - **Default: Metal 4** (owner, 2026-12-14). The per-VM setting
+    "Direct3D 12 submission" switches to the Metal 3 path, which measures the same as WP7.10b. A
+    Metal 4-default build gave the Metal 4 numbers again (host batch
+    3.88/2.95 ms DXBC/DXIL, frame 0.191 ms); ladder passes in both modes.
+  - **Host:**
+    - `d3d12hosttest` with Metal 4 and `MTL_DEBUG_LAYER=1`:
+      `D3D12 queue: Metal 4 …`, `rung2: … 0 bad channels`, `rung3:
+      triangle (DXBC VS+PS) … fnv1a af00704d`, the same with DXIL,
+      `PASSED (0 failures)`;
+    - the default build passes the same;
+    - the D3D11 suite gives 181/181, `D3D11_IDENTICAL_TO_SHIPPING`;
+    - `test-shader-frontend.sh` gives `PASSED`.
+  - **Guest ladder** (wp75, Metal 4): rungs 1–3 DXBC and DXIL `0xaf00704d
+    = host reference`, `PASSED (0 failures)`.
+  - **Bench:** every run gives frames `0xdaec8345`. Metal 4 against the
+    default path:
+    - 10,000-draw batch: host +5.6% DXIL, +38.6% DXBC; guest +7% and +43%;
+    - frame interval: host +2.9%, guest +7–11%;
+    - copies: the same.
+    The extra cost is the driver's per-draw work with Metal 3-compiled
+    pipelines. The owner chose Metal 4 as the default anyway; WP7.10e
+    (`MTL4Compiler` pipelines) should close the gap. Reports: `docs/bench/2026-12-14-{host,guest}-dxmt-wp710d-metal4.json`.
+  - **Kernel panic, 11:03:** an experiment that removed single allocations
+    from a long-lived residency set panicked macOS
+    (`IOGPUGroupMemory::remove_memory_object`, panicked task
+    `d3d12benchhost`). The other sessions' VMs went down with the reboot.
+    - That experiment was reverted; the shipped code uses the pattern that
+      ran cleanly before it.
+    - Testing resumed with the owner's go-ahead and ran without incident.
+    - CLAUDE.md warns against reintroducing it.
+  - **No environment switches** (owner, 2026-12-14; docs/01 D17, patch 0004):
+    - the Metal 4/3 choice is `VMConfig.d3d12Submission`: a picker in VM
+      Settings ▸ Graphics & Network (compiled, not seen on screen),
+      `vm set --d3d12-submission`, and `vm show`;
+    - QEMU and the bench host drop renderer variables inherited from the
+      user's environment;
+    - DXMT's converter-path and shader-model overrides are gone;
+    - `bench --env` became typed options;
+    - guest: a shell `DXMT_D3D12_METAL4=0` + `NPT_CAPSET_CAPS=0x37` was
+      ignored (`Metal 4`, caps `0xf7`), and `--d3d12-submission metal3`
+      gave `Metal 3`, ladder `PASSED` both times;
+    - 3 new kit tests.
+  - `scripts/check.sh` (with `DEVELOPER_DIR` set to Xcode): see the log row.
+  - **Not done:**
+    - the app and kit's other `SEEMLESS_*` switches (Zen, app hosts, first
+      run, desktop window, test hooks): proposed as their own sessions;
+    - Metal 4 as fast as Metal 3 (WP7.10e);
+    - present on Metal 4 (rung 4, WP7.10f);
+    - not seen on screen.
+  - **Next:** WP7.10b part 2. Apple's converter 4.0.4 is installed, and the
+    owner said to bundle it.
+- **WP7.10b part 1 ✅ (own session, 2026-12-14): DXMT in the guest, DXIL
+  capset, converter loader.** Note: `docs/spikes/WP7.6-d3d12-metal4.md` §8.
+  Bench: `docs/testing/d3d12-bench.md` section "WP7.10b".
+  - **Patches:** `patches/dxmt-d3d12/0002` and `patches/virglrenderer/0002`.
+    `scripts/wp76/build-dxmt-d3d12.sh --virgl` builds both from clean trees
+    into `build/wp76/{prefix,virgl-prefix}`.
+  - **DXMT fixes for a guest device:**
+    - honest wave caps (zero lane counts made the runtime refuse the device,
+      `0x887a0020`);
+    - no `abort()` on guest calls (Triton's reset killed the render worker);
+    - PSOs without an input layout (all failed on the host, and the guest
+      dropped its draws without knowing).
+  - **Capset:** Neptune claims DXIL from the library's
+    `npt_d3d12_dxil_shader_model` export. The runtime's minimum, bisected,
+    is SM 6.1, which airconv meets honestly.
+  - **Converter loader:** Apple's Metal Shader Converter is loaded at run
+    time (env path, next to the dylib, `/usr/local/lib`; D3DMetal copies
+    refused). It falls back to airconv cleanly. The compile path is not
+    wired.
+  - **Guest ladder** (wp75, no `NPT_CAPSET_CAPS`, no SM override):
+    `host caps=0x000000f7`, `SHADER_MODELS: 3 models (highest 0x61, dxil=1)`,
+    `highest shader model 6.1`, `rung3: triangle (DXBC VS+PS) … fnv1a
+    0xaf00704d`, the same with DXIL, `PASSED (0 failures)`.
+  - **Guest bench** (3 runs): `device hr 0x00000000, FL 12_1, SM 6.1`,
+    `frame hashes: frame.dxbc 0xdaec8345, frame.dxil 0xdaec8345` (= host).
+    Against the vkd3d-proton guest baseline: device creation 41 vs 106 ms,
+    the 4000-draw batch 16–39% faster, recording and frame interval the
+    same within noise. **Before:** no device.
+  - **Host bench** (0001 vs 0001 + 0002, 6 interleaved runs each): every
+    metric is inside the run spread.
+  - **Host tests:**
+    - `d3d12hosttest` on the clean build: SM 6.1, DXBC and DXIL `af00704d`,
+      `PASSED`;
+    - `scripts/wp76/test-shader-frontend.sh`: `PASSED` (9 checks, fake
+      converter libraries);
+    - UTM's D3D11 suite on the build before the PSO fix: 181/181, identical
+      to shipping.
+  - `scripts/check.sh` (with `DEVELOPER_DIR` set to Xcode): "All checks
+    passed." (306 Swift tests, 121 Rust).
+  - **Owner list:** what to install for part 2 is in the shared notes
+    (`wp7.10b-owner-converter-list.md`). Apple's page, the macOS package,
+    the owner reads and accepts the licence and decides on bundling.
+    Nothing was downloaded or accepted.
+  - **Part 2 (after that):** the converter's compile path, SM 6.6, 16-bit
+    ops, a DXIL test above 6.1.
+  - **Not done:**
+    - not wired into the app or `build/prefix` (test env vars only);
+    - not seen on screen; the guest results are read back from files.
+- **WP7.10c ✅ (own session, 2026-12-14): `seemlessctl bench d3d12` and
+  the vkd3d-proton baseline.** Runbook, metrics, caveats and full tables:
+  `docs/testing/d3d12-bench.md`. Reports: `docs/bench/`.
+  - One C workload (`guest/tools/d3d12bench/bench_scenes.h`) runs in the
+    guest (freestanding ARM64 exe) and on the host (`d3d12benchhost`, which
+    dlopens a backend like Neptune does). It covers device create, PSO
+    first/variant/repeat, a 256-draw frame (2 in flight, 1000 samples), a
+    10k-draw batch, submit round trip and 32 MiB uploads, each with DXBC
+    and signed DXIL from one HLSL. A frame hash checks the image.
+  - Guest runs need no agent. kit writes a FAT32 disk (`FAT32Image`), boots
+    the stopped VM with the exported display, waits for a settled non-black
+    scanout, and types into Win+R/cmd over QMP. The script powers Windows
+    off, and kit reads the results from the disk. QEMU and render-server
+    CPU time are sampled meanwhile. The guest output is validated before
+    use (`D3D12BenchRaw`).
+  - Reports are `seemless.bench/1` JSON with p50/p95/p99, environment
+    (backend SHA-256, Mac, power source, checkout), errors and the raw
+    samples. `bench compare a b` exits 1 when a metric is worse than
+    `--threshold` (default 5%) and warns on mismatched setups.
+    `bench show`. 25 kit tests (`BenchTests.swift`).
+  - kit change outside `Bench/`: `LaunchOptions.environmentOverrides`
+    (`QEMUCommand.swift`), so `--env` wins over the launcher's variables.
+  - **Baseline** (median p50 of 3 runs; Mac15,3 on battery, wp42 idling
+    alongside). Same frame hash `0xdaec8345` everywhere, no errors:
+
+    | metric | guest vkd3d | host vkd3d | host DXMT (WP7.10a) |
+    |---|---|---|---|
+    | submit_latency | 0.148 ms | 0.037 ms | 0.032 ms |
+    | frame_time dxbc / dxil | 0.248 / 0.229 ms | 0.176 / 0.176 ms | 0.187 / 0.187 ms |
+    | batch_time_rate dxbc / dxil | 1.49 / 2.02 M draws/s | 2.80 / 2.87 M | 3.59 / 3.53 M |
+    | frame_record dxbc | 0.026 ms | 0.020 ms | 0.009 ms |
+    | pso_create_first dxbc / dxil | (deferred, see runbook) | 0.77 / 0.76 ms | 13.5 / 2.8 ms |
+    | pso_create_repeat dxbc | — | 0.22 ms | 0.37 ms |
+    | device_create | 106 ms | 58 ms | 8 ms |
+    | upload_gpu_copy | 14.3 GB/s | 31.0 GB/s | 33.1 GB/s |
+
+  - **Noise:** host ≤2% (GPU copy 14%, single samples far more). Guest:
+    submit and record ≤7%, frame_time ≤12%, batch_time 10–28%. Compare
+    guest runs ×3. Guest PSO times are not real: Triton defers the host
+    compile.
+  - Command and output (the committed guest baseline):
+
+    ```
+    $ seemlessctl bench d3d12 --root build/wp75/root --name wp75 \
+        --env NPT_CAPSET_CAPS=0xf7 --env VKD3D_SHADER_MODEL=6_6 \
+        --label "baseline: vkd3d-proton a8b7cd4 + MoltenVK 1.4.2 (WP7.5), guest, run 1" \
+        --out build/bench/results/baseline-guest-vkd3d-1.json
+    [00:36:17] starting the VM
+    [00:36:17] waiting for the guest desktop
+    [00:36:48] guest screen settled after 31 s (desktop.png)
+    [00:36:48] starting the bench in the guest
+    [00:36:59] bench running; waiting for the guest to power off
+    bench d3d12 · guest · baseline: vkd3d-proton a8b7cd4 + MoltenVK 1.4.2 (WP7.5), guest, run 1 · VM wp75 (4 vCPU, 8192 MiB)
+    backend build/prefix/lib/libvkd3d-proton-d3d12.dylib
+    host Mac15,3, macOS Version 27.3 (Build 26C60), Battery Power, checkout 0e1bf6a-dirty
+    adapter Red Hat VirtIO GPU 3D controller; device hr 0x00000000, FL 12_1, SM 6.6, binding tier 3, tiled tier 2
+    metric                     unit         n         p50         p95         p99         min         max
+    device_create              ms           1       125.9       125.9       125.9       125.9       125.9
+    pso_create_first.dxbc      ms           1      0.2335      0.2335      0.2335      0.2335      0.2335
+    pso_create_variant.dxbc    ms          15      0.0080       4.764       4.764      0.0062       4.764
+    pso_create_repeat.dxbc     ms          16      0.0056      0.0072      0.0072      0.0043      0.0072
+    frame_record.dxbc          ms        1000      0.0264      0.0309      0.0432      0.0227      0.0732
+    frame_time.dxbc            ms        1000      0.2476      0.4470      0.7495      0.0704       2.333
+    batch_record.dxbc          ms          50      0.9273       1.042       1.308      0.8633       1.308
+    batch_record_rate.dxbc     draws/s     50    10783124    11431838    11583016     7643554    11583016
+    batch_time.dxbc            ms          50       6.800       7.420       8.965       4.916       8.965
+    batch_time_rate.dxbc       draws/s     50     1469274     1902814     2034260     1115491     2034260
+    pso_create_first.dxil      ms           1      0.1410      0.1410      0.1410      0.1410      0.1410
+    pso_create_variant.dxil    ms          15      0.0060      0.0081      0.0081      0.0041      0.0081
+    pso_create_repeat.dxil     ms          16      0.0042      0.0053      0.0053      0.0040      0.0053
+    frame_record.dxil          ms        1000      0.0263      0.0306      0.0401      0.0228      0.0778
+    frame_time.dxil            ms        1000      0.2420      0.4292      0.6830      0.0732       2.027
+    batch_record.dxil          ms          50      0.9393       1.089       1.213      0.8650       1.213
+    batch_record_rate.dxil     draws/s     50    10625581    11201344    11560132     8240912    11560132
+    batch_time.dxil            ms          50       4.916       6.795       7.015       4.477       7.015
+    batch_time_rate.dxil       draws/s     50     2015063     2173500     2233847     1425601     2233847
+    submit_latency             ms         300      0.1463      0.1871      0.2131      0.0909      0.2256
+    upload_cpu_write           ms          10      0.5105      0.5754      0.5754      0.4999      0.5754
+    upload_cpu_write_rate      MB/s        10     63425.0     67125.6     67125.6     58317.5     67125.6
+    upload_gpu_copy            ms          10       2.338       2.535       2.535       2.177       2.535
+    upload_gpu_copy_rate       MB/s        10     14311.2     15415.2     15415.2     13235.6     15415.2
+    frame hashes: frame.dxbc 0xdaec8345, frame.dxil 0xdaec8345
+    host: window 8.6 s, QEMU CPU 16.0 s, render server CPU 3.1 s, 11 err: lines in the QEMU log
+    log: npt: loaded D3D11 library: libdxmt-native.dylib
+    log: npt: loaded DXGI library: libdxmt-native.dylib
+    log: npt: loaded D3D12 library: build/prefix/lib/libvkd3d-proton-d3d12.dylib
+    wrote build/bench/results/baseline-guest-vkd3d-1.json
+    ```
+  - Not done: DXMT in the guest (needs the Neptune wiring, WP7.10b; done 2026-12-14, WP7.10b part 1 entry above); no
+    present in the scenes (rung 4); boot/idle/desktop benches (WP3.5).
+    Only the guest screen captures (`desktop.png`) were looked at; the Mac
+    screen was not seen.
+  - `scripts/check.sh` (2026-12-14, all other sessions idle) **fails before
+    my changes come in**: its proto step reports
+    `kit/Sources/SeemlessKit/Agent/Generated/seemless.pb.swift is out of
+    date` (`proto/seemless.proto` was edited at 00:13, after the last
+    generation; that file belongs to the agent sessions and was left alone).
+    Its other steps were run without that one: bootstrap ok; kit build +
+    **285 tests passed** (one earlier run had
+    `NetworkLinkTests.setSendsSetLinkOverQMP` fail with "QMP connection
+    closed"; it then passed 5/5 alone and in the full rerun, so it looks
+    flaky); app bundle built; then the release step fails with
+    `gen_notices: bad row (want 6 cells): | 3Shain/dxmt (upstream) …`,
+    WP7.10a's row in THIRD_PARTY's shipped table. Cargo check + test
+    (host and Windows target) passed. Both failures need the owners of
+    those rows (regenerate protos; move or extend the DXMT row). Both
+    fixed 2026-12-14 by the coordinator (see the Log).
+- **WP7.10a ✅ (own session, 2026-12-13): DXMT's D3D12 natively on the
+  host.** The owner chose D3c, a native D3D12 → Metal 4 backend: DXMT's
+  D3D12 moved to Metal 4, DXIL through Apple's Metal Shader Converter
+  (docs/01, docs/09 WP7.10).
+  - Upstream `3Shain/dxmt` `ca4f7fb` is merged into UTM's pin and ported
+    natively (`patches/dxmt-d3d12/`, headers generated from Microsoft
+    DirectX-Headers v1.621.0). Both new pins were approved by the owner;
+    they are in versions.lock and THIRD_PARTY.
+  - `scripts/wp76/build-dxmt-d3d12.sh` builds it into `build/wp76/prefix`.
+  - `d3d12hosttest build/wp76/prefix/lib/libdxmt-native.dylib` →
+    `rung1: … max feature level 11_1, highest shader model 6.0 …`,
+    `rung2: … 0 bad channels`, `rung3: triangle (DXBC VS+PS) … fnv1a
+    af00704d` (= the vkd3d-proton reference), the same with DXIL (DXMT's
+    airconv), `PASSED (0 failures)`.
+  - D3D11 is unchanged: UTM's `tests/native` suite gives 181/181, output
+    identical to `build/prefix`'s DXMT.
+  - Gap list in the WP7.6 note §7: FL 11_1 / SM 6.0, tiled tier 0, Metal
+    3 core, not yet wired into Neptune, the guest or the app, no bench.
+  - Owner, 2026-12-13: "right to Metal 4", and nothing that needs
+    Rosetta 2 (so no D3DMetal or GPTK, even for comparisons). The
+    WP7.10a build is all arm64. KosmicKrisp is not pursued unless asked.
+  - Next: WP7.10c (bench) is done (entry above), so WP7.10b. For WP7.10b the owner
+    installs Apple's Metal Shader Converter and reads its licence first.
+  - `scripts/check.sh` was not run: it rebuilds the shared `kit/.build`.
+    Metal Toolchain 27C47 was downloaded (owner OK).
+- **WP7.6-D3D12 ✅ phase 1 done; the owner chose D3c (own session,
+  2026-12-13): D3D12 games, D3D12 → Metal 4?** Decision note
+  `docs/spikes/WP7.6-d3d12-metal4.md`.
+  - **DXIL now passes in the guest with no guest-driver change** (VM
+    `wp75`, run 5): `NPT_CAPSET_CAPS=0xf7 VKD3D_SHADER_MODEL=6_6` →
+    `rung1: … max feature level 12_1, highest shader model 6.6 …`,
+    `rung3: triangle (DXIL VS+PS) … fnv1a 0xaf00704d = host reference`,
+    `PASSED (0 failures)`. With only the capset bit (run 4), Triton
+    accepts the caps but the runtime refuses the device (`0x887a0020`)
+    because the SM list is only 5.1 + 6.0. SM 6.6 is over-claimed: the
+    host really executes 6.0. The guest test now captures Triton's
+    `OutputDebugString` lines (`ods:`).
+  - **Findings:** Neptune's slot is the whole D3D12 API, and it expects one
+    umbrella for D3D11/DXGI/D3D12 (embedder API from the D3D11 library);
+    MoltenVK is deprecated upstream (2026-11-25); KosmicKrisp is Metal
+    4-based and Vulkan 1.4 conformant; DXMT has an unshipped D3D12 (Metal 3);
+    Apple's Metal Shader Converter is redistributable only "for shader
+    conversion" (licence not read first-hand).
+  - **Recommended:** stage 1 now (bench, honest DXIL, KosmicKrisp, rung 4,
+    first titles), and stage 2 (a native Metal 4 backend in the DXMT
+    umbrella) decided on stage 1's numbers. Four owner questions are at the
+    end of the note.
+  - No performance numbers: `seemlessctl bench` was unbuilt then (built in
+    WP7.10c, 2026-12-14); its spec is in the note, as stage 1's first step. The session stayed out of Zen,
+    AppHost, the agent crates and proto, and used only VM `wp75` (stopped).
+    The ID WP7.6 clashes with docs/09's "vCPU QoS"; renumber when the work is
+    added to the roadmap.
 
 Owner's order (2026-11-24): WP4.2, WP5.1 and WP7.5 run now, in parallel
 sessions, alongside S9's experiments. The Zen steps after the agent follow.
@@ -648,11 +1537,19 @@ Open questions come last.
    settings changed from here; the same code path ran with an injected
    value), the app's link (built, not clicked), DPI/locale/time zone
    (not applied yet), `secure_desktop` (always false).
-2. WP5.1 ✅ (guest `windows-model`, logic and synthetic dumps) and the host
-   `ZenWindowModel` exist and run against the mock agent. Next is WP5.2
-   (P4): the Win32 enumerator and event hook in the session agent, sending
-   `windows.v1` through the service, and `ZenSession` attached to the real
-   agent.
+2. WP5.1 ✅, WP5.2 ✅ and WP5.3 ✅ (2026-12-13): Zen runs on the real
+   agent's window feed, and clicks and keys reach the clicked window
+   (guest activation, round 4). WP5.4 ◐ (2026-12-14): covered windows
+   show their own content through the atlas (tier 1); the owner's check
+   with a Mac window between two Zen windows is still open. Next: WP4.5
+   (clipboard). WP6.8 ◐ (2026-12-14): per-app hosts integrated with tier 1
+   and re-checked on the VM; the default since 2026-12-14 (owner); still open: the
+   owner's hands-on input check. WP6.8b ✅ (2026-12-14): real program
+   icons and Store-app names (agent 0.0.11). Tier 1's "draw
+   only what changed" waits for `seemlessctl bench`.
+   Later (owner, 2026-12-14: "after other work"): check that Zen's
+   screen-sized display request works on a viogpu3d VM ('Windows 11'); it
+   was only tried on `wp42`, which stays at 800×600.
 3. WP7.5, D3D12 (◐ 2026-11-24; note `docs/spikes/WP7.5-d3d12-host-backend.md`):
    - **Done:** vkd3d-proton (`osy` `neptune`) and MoltenVK v1.4.2 built
      from source by `build-deps.sh moltenvk vkd3d`, with H1–H4 patched in
@@ -661,11 +1558,13 @@ Open questions come last.
    - **Ladder:** host rungs 1–3 pass (FL 11_0, SM 6.0). In a fresh guest
      (`build/wp75/root`), rungs 1–3 pass with DXBC; rung 3's frame equals
      the host reference byte for byte.
-   - **Open:** DXIL in the guest. Triton advertises SM 5.1 for a DXMT
-     capset, and with `CAP_DXIL` forced it claims 12_1 and device creation
-     fails: needs a Triton change (WP4.6) or more host features. Then
-     shared textures/heap import for vkd3d-proton (rung 4), FL 12_0 / SM 6.x
-     work, and pointing Venus at the same MoltenVK.
+   - **DXIL (2026-12-13, WP7.6):** passes in the guest with host overrides
+     `NPT_CAPSET_CAPS=0xf7 VKD3D_SHADER_MODEL=6_6`, with no Triton change
+     (the runtime wanted more than SM 6.0). Making it honest (a real SM 6.x
+     on the host, a capset patch) is part of WP7.6's stage 1.
+   - **Open:** shared textures/heap import (rung 4), FL 12_0 / SM 6.x
+     work, and pointing Venus at the same Vulkan driver. The route itself is
+     up for the owner's choice (`docs/spikes/WP7.6-d3d12-metal4.md`).
 4. S9 phase 0: E5 and E6 done (2026-11-28, see Done). Left: rerun REKA on a
    VM with viogpu3d. E2–E4 stay dropped: each installs Windows Steam in the
    guest, which the owner ruled out (S9 decision 1).
@@ -704,16 +1603,19 @@ Open questions come last.
   (GitHub's runners). Fix permanently by reordering PATH or
   `brew uninstall rust`.
 - cargo-xwin's first Windows build downloads Microsoft's CRT/SDK and requires
-  accepting Microsoft's licence: that is the owner's decision.
+  accepting Microsoft's licence: that is the owner's decision. Since
+  2026-12-14 published agents use LLVM-MinGW instead (Q12); cargo-xwin is
+  only `build-agent.sh --msvc`.
 - UTM's build notes pin ANGLE to WebKit commit `6a7f464…` and need LLVM 15,
   pkg-config and the Metal toolchain (all checked by `bootstrap.sh`).
 
 ## Needs the owner's input
 
-- (Optional) Apple's Game Porting Toolkit, only if we want D3DMetal numbers
-  to compare against the MoltenVK path.
-- Open questions Q8, Q11, Q12 and Q13 in `10-risks-licensing.md` (Q10 is
-  answered). They are asked last, before Preview 1 ships.
+- Q8, Q11, Q12 and Q13 answered 2026-12-14 (`10-risks-licensing.md`):
+  Pro; "Seemless"; published agent built with LLVM-MinGW (`gnullvm`);
+  the app downloads UTM's signed Neptune drivers (built and checked
+  against GitHub 2026-12-14). Where releases
+  get NetKVM and vioserial is not decided.
 - The self-signed release identity (`scripts/release/make-signing-cert.sh`,
   P1).
 
@@ -747,7 +1649,9 @@ Open questions come last.
 | 2026-11-24 | S9 | Shape B chosen, E2–E4 dropped; E1 done (argv, lifetime = playing, Stop = SIGTERM); E5/E6 build stopped and deleted at owner's request, to run on WP4.2's VM |
 | 2026-11-28 | S9 | E5: hot-added virtio-serial port, round trip p50 ~86–95 µs up to 4 KiB, ~2.2 ms at 64 KiB. E6: Steam redists installed via installscript runner (all exit 0; VC++ CRT lands as ARM64); REKA ran 4.5 min with no Steam client, but on WARP (`wp42` has no viogpu3d) |
 | 2026-12-13 | Docs check | STATUS, roadmap and README checked against the source: stale "Not done" items rewritten, WP4.2/WP5.1/P2 marked done in the roadmap, CI failure on GitHub recorded (bootstrap can't find rustup on the runner) |
-| 2026-12-13 | CI fix | rustup found in Homebrew's keg too (`scripts/lib/rust-env.sh`), runner `xcode-27` / Xcode 27.2, bootstrap fails on Command Line Tools; `check.sh` passes locally with Xcode 27.3. GitHub run 49168540260 then failed on Homebrew's wrapper layout (`bin/` scripts → `libexec/bin/` proxies); helper fixed for it, waiting for the next push |
+| 2026-12-13 | CI fix | rustup found in Homebrew's keg too (`scripts/lib/rust-env.sh`), runner `xcode-27` / Xcode 27.2, bootstrap fails on Command Line Tools; `check.sh` passes locally with Xcode 27.3. GitHub run 49168540260 then failed on Homebrew's wrapper layout (`bin/` scripts → `libexec/bin/` proxies); helper fixed for it; run 49173175032 (0e1bf6a) green |
+| 2026-12-13 | WP5.2 | Session agent sends windows.v1 (snapshot + diffs from WinEvents) and applies SetWindowRect/WindowCommand/HitTest/PointerFocus; hit tests walk child windows (Explorer caption). wp42: Notepad, Explorer, Open dialog as separate Zen windows; owner confirmed Mac-only drags. Resize fixes (guest display sized to the Mac screen, learned app minimums, gap colour) not yet retried by the owner. Zen stays on: desktop handover returns to Zen when a program opens; next window focused on close. `agent windows`, `agent hittest` |
+| 2026-12-13 | WP5.3 | Activate (SetForegroundWindow → empty SendInput → AttachThreadInput, then wait for thread activation, top of z-order and one DWM frame), Deactivate (hidden sink window), ForegroundChanged, CursorShape (tag 56). Host waits for Activated before each press, drops refused presses, releases held keys/buttons on focus loss, syncs modifiers, native cursors. wp42 test script (Notepad under Explorer) passes twice; DwmFlush found needed (3/8 wrong-window clicks without). Tools 0.0.8. `agent activate`, `agent deactivate` |
 | 2026-11-23 | S6 | Suspend = guest hibernate (QEMU snapshot/migrate blocked by virgl, nvme, usb-audio); hibernate not yet validated; admfix boot-damaged by repeated hard resets |
 | 2026-11-23 | WP7b.0 | Trigger not fired: upstream Triton ships a D3D12 UMD; D3D12 work is host-only (WP7.5, vkd3d-proton dylib) |
 | 2026-11-23 | S2 (partial) | Renderer runs (DXMT D3D11, FL 11_1, DWM accelerated); D12 confirmed in guest; QEMU aborts on virtio-gpu reset (eglDestroyImageKHR unresolved) |
@@ -761,3 +1665,23 @@ Open questions come last.
 | 2026-11-24 | WP4.4 | System messages (session state, time, shutdown, theme) + host AgentLink: offline first setup ends at the signed-in desktop (15 s on wp42), agent-first graceful stop; fixed a host-port write that blocked after a host disconnect |
 | 2026-11-24 | WP2.7 | Experimental WacOS desktop as a VM setup option: guest downloads the pinned official release after first setup and installs it; menu bar and Dock replace the taskbar on VM wacos-test; Zen off for WacOS VMs |
 | 2026-11-24 | Network + quarantine | Machine-menu network switch (QMP `set_link`), offline first setup for image-built VMs, and quarantine (per-connection switches; off = no device). Verified on Windows 11 and a quarantined firmware boot; 203 Swift tests |
+| 2026-12-13 | WP6.8 | Per-app host processes designed (docs/05, D14) and built (kit relays/plan/bundles + tests, `ZenBroker`, host mode); checked with a two-program mock agent on a firmware VM. Agent `GetIcon` left as WP6.8b |
+| 2026-12-14 | WP5.4 (cont.) | Agent 0.0.10: moving/resized/cleared windows withdrawn before the present, `shown:false` before the overlay goes; `agent atlas --check-pixels` (1670 frames, no window read as another's colour); acceptance re-run on both Zen paths; "Mac window between" left to the owner (no screen permission) |
+| 2026-12-13 | WP5.4 | Tier 1 atlas: `capture` crate (allocator, readiness, WGC/D3D11 overlay thread), `atlas.v1` (`SetAtlas` lease, full-layout `AtlasFrame`), host `ZenAtlas` sources + display growth; two overlapping live windows drawn from their slots in Zen on VM "Windows 11"; agent 0.0.9; Mac screen not seen |
+| 2026-12-13 | S5 | WGC works on viogpu3d (borderless, no prompt); no second scanout (single-head driver; head 1's size takes over head 0); atlas proven as a click-through overlay on scanout 0 at 1080p and 4K, ~0.4 ms GPU per window copy, 73–75 presents/s; no alpha through the scanout; D5 decided, docs/05 revised |
+| 2026-12-13 | WP7.6 (phase 1) | Decision note D3a vs D3D12 → Metal 4 vs hybrids; guest DXIL passes (FL 12_1 / SM 6.6, rung 3 = host reference) with `NPT_CAPSET_CAPS=0xf7 VKD3D_SHADER_MODEL=6_6`, no guest-driver change; owner to choose the route |
+| 2026-12-13 | WP7.10a | Owner chose D3c (DXMT D3D12 → Metal 4, Apple's converter). Upstream DXMT D3D12 merged into UTM's pin and built natively in one umbrella (`build/wp76/prefix`); host ladder rungs 1–3 pass (DXBC and DXIL, = vkd3d-proton reference); D3D11 suite unchanged (181/181); gap list in WP7.6 note §7 |
+| 2026-12-14 | Tooling | `build-app.sh` signs development builds with a stable identity (`SEEMLESS_SIGN_IDENTITY`, else Seemless Self-Signed, else Apple Development, else ad-hoc) so the Keychain's Always Allow for the Windows password survives rebuilds; ad-hoc signatures pin the binary's hash and asked for the login password after every build |
+| 2026-12-14 | Coordination | check.sh green again (285 Swift, 99 Rust): regenerated stale `seemless.pb.swift`; THIRD_PARTY: DXMT upstream row given its licence-files/in-app cells, DirectX-Headers moved to "In use" (build time only); docs/09 WP5.3 ✅ and WP6.8 row updated |
+| 2026-12-14 | WP6.8 | Per-app hosts get a per-VM toggle (VM ▸ Show Programs as Separate Mac Apps, `zenAppHosts` in `display.json`, off by default); `SEEMLESS_ZEN_HOSTS=1`/`0` overrides; 2 kit tests; menu not visually checked |
+| 2026-12-14 | WP6.8 | Owner: per-app hosts are the default (`zenAppHosts` on when missing; the toggle turns them off per VM). Game Porting Toolkit item removed from owner input (no Rosetta, D3c) |
+| 2026-12-14 | Licensing | Owner answered Q8 (Pro), Q11 ("Seemless"), Q12 (published agent via LLVM-MinGW `gnullvm`, no Microsoft CRT), Q13 (app downloads UTM's signed drivers, pinned + hashed). Deferred: Zen screen-sized display check on a viogpu3d VM |
+| 2026-12-14 | WP7.10c | `seemlessctl bench d3d12` (guest via a FAT32 disk + QMP typing, host via dlopen), `bench compare/show`, 25 kit tests; baseline vkd3d-proton + MoltenVK in guest wp75 and on the host, plus the DXMT umbrella on the host (`docs/bench/`); guest submit 0.15 ms vs host 0.037 ms; DXMT records 3–4× cheaper, PSO creation slower |
+| 2026-12-14 | WP6.8 | After WP5.4, on the real 'Windows 11' VM (agent 0.0.10): Notepad and Explorer as two hosts (`notepad.exe`, `explorer.exe`, separate Foreground apps), minimise/restore from the Dock and from the guest (Win+Down, Alt+Tab), close → host quits, Seemless quit → hosts quit; default single-process path unchanged. Still opt-in: clicks/typing through a host not tried on a real guest |
+| 2026-12-14 | WP6.8b | Agent 0.0.11: `GetIcon` (shell image factory, package logo for Store apps via AUMID, stored-deflate PNG, cache of 32), Store apps keyed by their own exe instead of ApplicationFrameHost.exe; broker prefetches icons before a host's first launch; `seemlessctl agent icon`. 'Windows 11': Notepad, Explorer, Calculator, Terminal as four hosts with their real bundle icons |
+| 2026-12-14 | Q13 | App downloads UTM's signed viogpu3d v0.6 (pinned URL + SHA-256 in kit and versions.lock), resumable, verified, installed into `<root>/guest-drivers`; `seemlessctl drivers`; welcome-flow download step with offline error; audit fails on bundled drivers; 13 tests with a local fixture server; check.sh green. GitHub download checked with the owner's OK (app first run + CLI) |
+| 2026-12-14 | Agent robustness | Agent 0.0.12: guest never sleeps (power plan at every service start + firstboot, D15), session agent elevated with the linked token (D16), host-port reopen fixed/logged. Idle hang was display-off, not sleep. Elevated Notepad resizes; control without elevation fails |
+| 2026-12-14 | WP7.10b (part 1) | DXMT umbrella runs D3D12 in guest wp75 through patched Neptune, DXIL claimed from the library's export (min SM 6.1 bisected, airconv honest at 6.1), no overrides; fixes: wave caps, no aborts on guest calls, PSOs without input layout; converter loader with airconv fallback + tests; guest bench frames = host, device 41 vs 106 ms (vkd3d), batch 16–39% faster; host unchanged; check.sh green. Part 2 waits for the owner's converter install |
+| 2026-12-14 | WP7.10b | Owner installed Apple's Metal Shader Converter 4.0.4 (`/usr/local/lib/libmetalirconverter.dylib`) and decided to **bundle** it in Seemless.app next to `libdxmt-native.dylib` (owner: "Bundle it"); packaging and THIRD_PARTY row are WP7.10b part 2 |
+| 2026-12-14 | WP7.10d | Metal 4 submission for DXMT's D3D12 (patch 0003): ladder passes host + guest, validation clean; slower than Metal 3 on 10k-draw lists (+6%/+39% DXIL/DXBC host); owner: Metal 4 is the default, Metal 3 is the per-VM setting "Direct3D 12 submission" (app, `vm set --d3d12-submission`; no environment switches); one kernel panic from a reverted residency-set experiment (note §9); check.sh green; owner D17, no environment switches: Metal 4/3 is the per-VM setting "Direct3D 12 submission" (app picker, `vm set`), QEMU/bench host drop inherited renderer variables, DXMT overrides removed (patch 0004), bench `--env` → typed options; check.sh green (309 Swift, 121 Rust) |
+| 2026-12-14 | D17 (Zen) | Zen/app-host environment switches → settings: per-VM `zenAtlas` + Zen scale from display scaling (`display.json`, VM menu, `seemlessctl zen`), app-wide `developer.json` (Settings ▸ Developer, `seemlessctl developer`: stats, mock-agent socket, test script, host minimise test); hosts get them in `AppHostLaunch`; 8 kit tests; UI not visually checked |

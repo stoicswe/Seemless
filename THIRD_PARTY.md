@@ -32,6 +32,7 @@ library is built from a pinned source by `scripts/build-deps.sh`, and
 | SPIRV-Tools (dxil-spirv's) | `199cb20` | Apache-2.0 | https://github.com/KhronosGroup/SPIRV-Tools | build/src/vkd3d-proton-npt/subprojects/dxil-spirv/third_party/SPIRV-Tools/LICENSE | In d3d12core |
 | osy/directx-native | `7258be1` | Apache-2.0 | https://github.com/osy/directx-native | build/src/directx-native/LICENSE | In d3d12core and DXMT |
 | KhronosGroup/MoltenVK | v1.4.2 `db66022` + `patches/moltenvk/` | Apache-2.0 | https://github.com/KhronosGroup/MoltenVK | build/src/moltenvk/LICENSE | `Frameworks/libMoltenVK.dylib` |
+| 3Shain/dxmt (upstream) | `ca4f7fb` (merged into the utmapp/dxmt pin by `patches/dxmt-d3d12/`) | LGPL-2.1-or-later ("Copyright (c) 2023-2026 Feifan He for CodeWeavers", read 2026-12-13) | https://github.com/3Shain/dxmt | `LICENSE`, `COPYING.LIB` (same files as utmapp/dxmt) | Not yet (WP7.10b). D3D12 → Metal backend (WP7.10, D3c): DXMT's D3D12 in the same `libdxmt-native.dylib` as D3D11. Built by `scripts/wp76/build-dxmt-d3d12.sh` into `build/wp76/prefix`; not in the app yet. Owner approved the pin 2026-12-13 |
 | SPIRV-Cross (MoltenVK's) | `6c09849` | Apache-2.0 | https://github.com/KhronosGroup/SPIRV-Cross | build/src/mvk-spirv-cross/LICENSE | In MoltenVK |
 | SPIRV-Tools (MoltenVK's) | `0d6fd73` | Apache-2.0 | https://github.com/KhronosGroup/SPIRV-Tools | build/src/mvk-spirv-tools/LICENSE | In MoltenVK |
 | SPIRV-Headers (MoltenVK's) | `29981f6` | MIT-style Khronos licence | https://github.com/KhronosGroup/SPIRV-Headers | build/src/mvk-spirv-headers/LICENSE | In MoltenVK |
@@ -55,6 +56,7 @@ library is built from a pinned source by `scripts/build-deps.sh`, and
 
 | Component | Version / SHA | Licence | Source | Used by |
 |-----------|---------------|---------|--------|---------|
+| microsoft/DirectX-Headers | v1.621.0 `4f308ef` | MIT (`LICENSE`, "Copyright (c) Microsoft Corporation", read 2026-12-13) | https://github.com/microsoft/DirectX-Headers | Build time only: `d3d12*.h` adapted by `scripts/wp76/gen-d3d12-headers.py` for DXMT's native D3D12. Headers, not a Microsoft tool; nothing bundled. Owner approved 2026-12-13 |
 | swift-argument-parser | 1.8.2 | Apache-2.0 | https://github.com/apple/swift-argument-parser | `seemlessctl` |
 | swift-protobuf | 1.41.0 (`fed2f76`) | Apache-2.0 | https://github.com/apple/swift-protobuf | `SeemlessKit` runtime for the agent protocol; its `protoc-gen-swift` runs at dev time only (`scripts/gen-proto.sh`) |
 | prost, prost-derive | 0.14.6 | Apache-2.0 | https://github.com/tokio-rs/prost | Guest agent `proto` crate (ships in the agent) |
@@ -62,8 +64,10 @@ library is built from a pinned source by `scripts/build-deps.sh`, and
 | prost-build, prost-types | 0.14.6 | Apache-2.0 | https://github.com/tokio-rs/prost | Build time only (`proto/build.rs`, `protogen`) |
 | protox | 0.10.0 | MIT OR Apache-2.0 | https://github.com/andrewhickman/protox | Build time only: pure-Rust .proto compiler, so no `protoc` is needed |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs | Guest agent transport and svc crates: Win32 bindings, Windows target only (WP4.2) |
+| windows | 0.62.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs | The agent's `capture` crate (WP5.4: WGC, D3D11, DXGI bindings; Windows target only) and spike S5 (`spikes/S5-atlas`) |
+| LLVM-MinGW runtime (mingw-w64 CRT + LLVM libunwind, compiler-rt builtins) | llvm-mingw 20261202 (`10242c0`) | mingw-w64 runtime: ZPL-2.1 and public domain, some files MIT/BSD (`COPYING.MinGW-w64-runtime.txt`); LLVM parts: Apache-2.0 WITH LLVM-exception | https://github.com/mstorsjo/llvm-mingw, https://github.com/mingw-w64/mingw-w64, https://github.com/llvm/llvm-project | Statically linked into the agent exes (`aarch64-pc-windows-gnullvm`, docs/10 Q12). No Microsoft CRT: the exes import only Windows system DLLs (`api-ms-win-crt-*` / UCRT is part of Windows) |
 | serde (derive), serde_json, toml | 1.0.229, 1.0.154, 0.9.12 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde, https://github.com/serde-rs/json, https://github.com/toml-rs/toml | Guest agent `windows-model` only: `rules.toml` and the dump format (WP5.1) |
-| osy/vkd3d-proton (`neptune`) | `a8b7cd4` + `patches/vkd3d-proton-npt/` | LGPL-2.1 | https://github.com/osy/vkd3d-proton | D3D12 backend for `NPT_D3D12_LIBRARY_PATH` (WP7.5): `libvkd3d-proton-d3d12.dylib` + `-d3d12core`. Ship as a separately replaceable dylib with source |
+| osy/vkd3d-proton (`neptune`) | `a8b7cd4` + `patches/vkd3d-proton-npt/` | LGPL-2.1 | https://github.com/osy/vkd3d-proton | D3D12 backend for `NPT_D3D12_LIBRARY_PATH` (WP7.5): `libvkd3d-proton-d3d12.dylib` + `-d3d12core`. Ship as a separately replaceable dylib with source. Its precompiled test shaders (LGPL-2.1 test data) are extracted at build time into the ladder tests (`scripts/d3d12-host/extract-dxil.py`) and the D3D12 bench (`guest/tools/d3d12bench/extract-shaders.py`); generated into `build/`, never committed or shipped |
 | dxil-spirv | `7ecda13` (vkd3d-proton submodule) | MIT (`LICENSE.MIT`) | https://github.com/HansKristian-Work/dxil-spirv | Statically linked into d3d12core |
 | dxbc-spirv | `d5b0643` (dxil-spirv submodule) | MIT | https://github.com/doitsujin/dxbc-spirv | Statically linked into d3d12core |
 | SPIRV-Tools, SPIRV-Headers (vkd3d-proton's) | `199cb20`, `c63848e` / `f88a2d7` | Apache-2.0; SPIRV-Headers MIT-style Khronos licence (`LICENSE`, read 2026-11-24) | https://github.com/KhronosGroup | Build inputs of dxil-spirv / vkd3d-proton |
@@ -86,7 +90,7 @@ Unicode-3.0 data licence (unicode-ident). Only prost, prost-derive and bytes
 |-----------|----------------------------------------|-------|
 | HansKristian-Work/vkd3d-proton v3.1 | LGPL-2.1 | S8 spike only; the product uses the neptune fork above |
 | utmapp/d3dmetal-native | MIT | Optional; the Apple framework it loads is never bundled |
-| osy/kvm-guest-drivers-windows (`neptune`) | BSD-2-Clause | Guest drivers |
+| osy/kvm-guest-drivers-windows (`neptune`) | BSD-2-Clause | Source of our own driver builds (WP4.6); the app downloads UTM's signed build instead (row below) |
 | osy/virtio-win-mesa (`neptune`) | none reported; Mesa is MIT | Must be read before bundling |
 | osy/build-mesa | none reported | Build scripts only |
 | osy/neptune-protocol | Apache-2.0 | Code generator |
@@ -95,14 +99,22 @@ Unicode-3.0 data licence (unicode-ident). Only prost, prost-derive and bytes
 
 | Tool | Version | Licence | Source | Used for |
 |------|---------|---------|--------|----------|
-| cargo-xwin | 0.24.1 | MIT (crate metadata) | https://github.com/rust-cross/cargo-xwin | Windows build of the guest agent (WP4.2); its first build downloads Microsoft's CRT/SDK under Microsoft's licence (owner's decision, never bundled) |
-| rustup target `aarch64-pc-windows-msvc` | toolchain 1.99.1 | MIT OR Apache-2.0 (Rust) | https://rust-lang.org | Same |
+| LLVM-MinGW (mstorsjo/llvm-mingw) | 20261202, tag commit `10242c0ae0aa`, asset `llvm-mingw-20261202-ucrt-macos-universal.tar.xz` SHA-256 `cbf33e0d…` (`scripts/versions.lock`) | ISC (scripts, `LICENSE.txt`); the toolchain is LLVM's Apache-2.0 WITH LLVM-exception, mingw-w64 headers/CRT ZPL-2.1 / public domain | https://github.com/mstorsjo/llvm-mingw | Linker and C runtime for the published guest agent (`aarch64-pc-windows-gnullvm`, docs/10 Q12, owner 2026-12-14). Fetched by `scripts/bootstrap.sh --fetch-llvm-mingw` into `build/toolchains/`; never bundled. The runtime parts it links into the agent: row under "In use" |
+| rustup target `aarch64-pc-windows-gnullvm` | toolchain 1.99.1 | MIT OR Apache-2.0 (Rust) | https://rust-lang.org | Rust std for the published agent |
+| cargo-xwin | 0.24.1 | MIT (crate metadata) | https://github.com/rust-cross/cargo-xwin | Optional local developer path only (`guest/tools/build-agent.sh --msvc`): its first build downloads Microsoft's CRT/SDK under Microsoft's licence. Never used for published agents (docs/10 Q12); never bundled |
+| rustup target `aarch64-pc-windows-msvc` | toolchain 1.99.1 | MIT OR Apache-2.0 (Rust) | https://rust-lang.org | Same (optional) |
 
 ## Downloaded by Windows in the VM, never bundled
 
 | Project | Version | Licence | Source | Used for |
 |---------|---------|---------|--------|----------|
 | WacOS | build-46 (`629c7985`, asset SHA-256 `70bdbb97…`) | WacOS Source-Available License: personal, non-commercial use; no redistribution or bundling | https://github.com/renzyxx/WacOS | EXPERIMENTAL Mac-style desktop, a VM setup option (docs/03 "Optional: WacOS"). Seemless ships no WacOS file and copies none of its code: with the person's opt-in and licence acceptance, Windows downloads the official release asset, checks its SHA-256 and runs WacOS's own installer. Apple fonts, sounds and icons in that package are WacOS's, under their owners' terms. |
+
+## Downloaded by the app on the user's Mac, never bundled
+
+| Project | Version | Licence | Source | Used for |
+|---------|---------|---------|--------|----------|
+| UTM's signed Neptune guest graphics driver (`viogpu3d-arm64x-signed.zip`: `viogpu3d` WDDM KMD + Triton UMD + Vulkan ICD) | v0.6 (tag on `d25bb08c`, the `win-kmd` pin), asset SHA-256 `723131a1…` (`neptune-drivers` in `scripts/versions.lock`) | Built from osy/kvm-guest-drivers-windows (BSD-2-Clause as GitHub reports it) and osy/virtio-win-mesa (Mesa, MIT); the zip carries no licence file. Signed by Turing Software LLC (EV) with a Microsoft attestation catalog (docs/01 D12) | https://github.com/utmapp/viogpu-wddm/releases/tag/v0.6 | The 3D display driver injected into Windows at install (owner decision Q13, 2026-12-14). The app downloads it from GitHub on first run, checks size and SHA-256 before use and unpacks it into `<storage root>/guest-drivers` (kit `GuestDriverInstaller`); `scripts/release/audit-bundle.sh` fails if a driver file is in the app |
 
 ## Never bundled
 

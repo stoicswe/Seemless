@@ -142,6 +142,16 @@ impl Tracker {
     pub fn app_key_for_icon(&self, icon_id: u64) -> Option<&str> {
         self.icons.get(&icon_id).map(String::as_str)
     }
+    /// `(id, hwnd)` of the reported windows that are not minimised, back to
+    /// front: what the atlas captures (WP5.4).
+    pub fn on_screen(&self) -> Vec<(u64, u64)> {
+        self.order
+            .iter()
+            .filter_map(|h| self.known.get(h).map(|k| (k, *h)))
+            .filter(|(k, _)| k.window.state != WindowShowState::Minimized as i32)
+            .map(|(k, h)| (k.id, h))
+            .collect()
+    }
     /// The id of the window that covers display 1, if any.
     pub fn fullscreen_id(&self) -> Option<u64> {
         self.known.get(&self.fullscreen).map(|k| k.id)
@@ -405,6 +415,17 @@ mod tests {
         assert_eq!(s.windows[0].app_key, r"c:\apps\app.exe");
         assert_eq!(s.windows[0].icon_id, icon_id(r"c:\apps\app.exe"));
         assert_eq!(t.app_key_for_icon(s.windows[0].icon_id), Some(r"c:\apps\app.exe"));
+    }
+
+    #[test]
+    fn on_screen_skips_minimised_windows() {
+        let mut t = Tracker::new(Rules::defaults());
+        let mut min = w(0x30, 0, "Min");
+        min.style |= style::MINIMIZE;
+        t.snapshot(&D, &[w(0x20, 0, "Front"), min, w(0x10, 0, "Back")]);
+        let ids: Vec<u64> = t.on_screen().iter().map(|(_, h)| *h).collect();
+        assert_eq!(ids, [0x10, 0x20]);
+        assert_eq!(t.on_screen().iter().map(|(id, h)| t.id_for_hwnd(*h) == Some(*id)).collect::<Vec<_>>(), [true, true]);
     }
 
     #[test]

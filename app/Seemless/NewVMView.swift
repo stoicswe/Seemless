@@ -100,8 +100,13 @@ struct NewVMView: View {
                               systemImage: "doc.text")
                             .font(.callout).foregroundStyle(.secondary)
                         if model.drivers == nil {
-                            Label("3D graphics driver not found: Windows installs with basic graphics only.", systemImage: "exclamationmark.triangle")
+                            Label(model.isDownloadingDrivers ? "Downloading the 3D graphics driver…"
+                                    : "3D graphics driver not downloaded: Windows installs with basic graphics only.",
+                                  systemImage: "exclamationmark.triangle")
                                 .foregroundStyle(.orange)
+                            if !model.isDownloadingDrivers, model.needsDriverDownload {
+                                Button("Download the Driver") { model.downloadGuestDrivers() }
+                            }
                         }
                         if model.assets == nil {
                             Label("Install scripts (image/) not found next to the app.", systemImage: "exclamationmark.triangle")
@@ -152,11 +157,11 @@ struct NewVMView: View {
         }
         .frame(width: 560, height: 720)
         .onAppear {
-            // Developer switch for screenshot checks (see AppModel):
-            // SEEMLESS_OPEN=new-vm-automatic / new-vm-about.
-            switch ProcessInfo.processInfo.environment["SEEMLESS_OPEN"] {
-            case "new-vm-automatic": mode = .automatic
-            case "new-vm-about": mode = .automatic; showingAbout = true
+            // Launch argument for screenshot checks (see AppModel):
+            // --open new-vm-automatic / new-vm-about.
+            switch model.launch.open {
+            case .newVMAutomatic: mode = .automatic
+            case .newVMAbout: mode = .automatic; showingAbout = true
             default: break
             }
         }

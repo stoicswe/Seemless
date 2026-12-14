@@ -25,6 +25,13 @@ public enum DisplayScaling: String, Codable, Sendable, CaseIterable {
         case .retina: max(1, backingScale)
         }
     }
+
+    /// Mac points per guest pixel for Zen windows on a screen with this
+    /// backing scale: Zen draws the guest at the size the desktop window
+    /// would (standard: 1; Retina on a 2× screen: 0.5).
+    public func zenPointsPerPixel(backingScale: CGFloat) -> CGFloat {
+        1 / pixelsPerPoint(backingScale: backingScale)
+    }
 }
 
 /// Per-VM desktop window preferences (`vms/<name>/display.json`). Kept out
@@ -35,20 +42,35 @@ public struct DisplayPreferences: Codable, Sendable, Equatable {
     /// Resizing the window (or full screen) asks Windows for a matching
     /// resolution. Off: the window scales the guest screen, aspect kept.
     public var resizeGuest: Bool
+    /// Zen shows each Windows program as its own Mac app (per-app hosts,
+    /// WP6.8: own Cmd-Tab entry and Dock tile). On by default (owner,
+    /// 2026-12-14); off: every Zen window stays in the Seemless process.
+    /// Read when Zen starts.
+    public var zenAppHosts: Bool
+    /// Zen holds the agent's atlas lease (tier 1 per-window capture, WP5.4).
+    /// Off: Zen crops windows out of the guest screen (tier 2 only), for
+    /// comparing the two or working around an atlas problem. On by
+    /// default. Read when Zen starts.
+    public var zenAtlas: Bool
 
-    public init(scaling: DisplayScaling = .standard, keyboard: KeyboardStyle = .mac, resizeGuest: Bool = true) {
+    public init(scaling: DisplayScaling = .standard, keyboard: KeyboardStyle = .mac, resizeGuest: Bool = true,
+                zenAppHosts: Bool = true, zenAtlas: Bool = true) {
         self.scaling = scaling
         self.keyboard = keyboard
         self.resizeGuest = resizeGuest
+        self.zenAppHosts = zenAppHosts
+        self.zenAtlas = zenAtlas
     }
 
-    private enum CodingKeys: String, CodingKey { case scaling, keyboard, resizeGuest }
+    private enum CodingKeys: String, CodingKey { case scaling, keyboard, resizeGuest, zenAppHosts, zenAtlas }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         scaling = (try? c.decodeIfPresent(DisplayScaling.self, forKey: .scaling)) ?? .standard
         keyboard = (try? c.decodeIfPresent(KeyboardStyle.self, forKey: .keyboard)) ?? .mac
         resizeGuest = (try? c.decodeIfPresent(Bool.self, forKey: .resizeGuest)) ?? true
+        zenAppHosts = (try? c.decodeIfPresent(Bool.self, forKey: .zenAppHosts)) ?? true
+        zenAtlas = (try? c.decodeIfPresent(Bool.self, forKey: .zenAtlas)) ?? true
     }
 
     public static func file(for files: VMFiles) -> URL { files.directory.appending(path: "display.json") }

@@ -47,6 +47,11 @@ __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 __declspec(dllimport) HANDLE __stdcall CreateEventA(void *, int, int, const char *);
 __declspec(dllimport) unsigned int __stdcall WaitForSingleObject(HANDLE, unsigned int);
 __declspec(dllimport) int __stdcall CloseHandle(HANDLE);
+__declspec(dllimport) int __stdcall SetEvent(HANDLE);
+__declspec(dllimport) void __stdcall Sleep(unsigned int);
+__declspec(dllimport) HANDLE __stdcall CreateFileMappingA(HANDLE, void *, unsigned int, unsigned int, unsigned int, const char *);
+__declspec(dllimport) void *__stdcall MapViewOfFile(HANDLE, unsigned int, unsigned int, unsigned int, SIZE_T);
+__declspec(dllimport) HANDLE __stdcall CreateThread(void *, SIZE_T, unsigned int (__stdcall *)(void *), void *, unsigned int, unsigned int *);
 /* D3D12CreateDevice and CreateDXGIFactory1 are declared by the headers; the
  * import libraries (d3d12.def, dxgi.def) provide their thunks. */
 
@@ -79,6 +84,44 @@ static void putu(unsigned long long v, unsigned int base)
     do { buf[--i] = "0123456789abcdef"[v % base]; v /= base; } while (v && i);
     if (base == 16) { buf[--i] = 'x'; buf[--i] = '0'; }
     puts_(buf + i);
+}
+
+/* ---- OutputDebugString capture (WP7.6) ----
+ * Triton logs only through OutputDebugStringA (triton_log.h). A DBWIN
+ * reader thread in this process receives every ODS line in the session
+ * (the classic DBWIN_BUFFER protocol), so the driver's own reasons reach
+ * result.txt as "ods: " lines. No debugger or Microsoft tool needed. */
+#define PAGE_READWRITE_ 0x04u
+#define FILE_MAP_READ_ 0x0004u
+static volatile int dbwin_lines;
+
+static unsigned int __stdcall dbwin_thread(void *arg)
+{
+    HANDLE buffer_ready = CreateEventA(NULL, 0, 0, "DBWIN_BUFFER_READY");
+    HANDLE data_ready = CreateEventA(NULL, 0, 0, "DBWIN_DATA_READY");
+    HANDLE map = CreateFileMappingA((HANDLE)(LONG_PTR)-1, NULL, PAGE_READWRITE_, 0, 4096, "DBWIN_BUFFER");
+    const char *view = map ? MapViewOfFile(map, FILE_MAP_READ_, 0, 0, 4096) : NULL;
+    (void)arg;
+    if (!buffer_ready || !data_ready || !view)
+    {
+        puts_("ods: capture unavailable\r\n");
+        return 1;
+    }
+    for (;;)
+    {
+        static char line[4096 - 4 + 3]; /* static: no stack probes here */
+        unsigned int n = 0;
+        SetEvent(buffer_ready);
+        if (WaitForSingleObject(data_ready, INFINITE_WAIT) != 0)
+            break;
+        while (n < 4096 - 5 && view[4 + n]) { line[n] = view[4 + n]; n++; }
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
+        line[n++] = '\r'; line[n++] = '\n'; line[n] = 0;
+        puts_("ods: ");
+        puts_(line);
+        dbwin_lines++;
+    }
+    return 0;
 }
 
 static void putw(const WCHAR *s)
@@ -347,7 +390,9 @@ void start(void)
     HRESULT hr;
 
     out = GetStdHandle(STD_OUTPUT_HANDLE);
-    puts_("Seemless d3d12guesttest (WP7.5)\r\n");
+    puts_("Seemless d3d12guesttest (WP7.5, ODS capture WP7.6)\r\n");
+    CreateThread(NULL, 0, dbwin_thread, NULL, 0, NULL);
+    Sleep(200);
     adapter = pick_adapter();
     hr = D3D12CreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&device);
     puts_("rung1: D3D12CreateDevice(adapter, 11_0) hr "); putu((unsigned int)hr, 16); puts_("\r\n");
@@ -361,6 +406,7 @@ void start(void)
         ID3D12Device_Release(device);
     }
     if (adapter) IDXGIAdapter_Release(adapter);
+    Sleep(1000); /* let the ODS reader drain */
     puts_(failures ? "FAILED (" : "PASSED (");
     putu(failures, 10);
     puts_(" failures)\r\n");

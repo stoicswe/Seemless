@@ -4,10 +4,27 @@
 #   scripts/build-app.sh            debug build
 #   scripts/build-app.sh --release  release build
 #   scripts/build-app.sh --open     build, then launch
+#   scripts/build-app.sh --open -- --root /tmp/sl --open welcome
+#                                   build, then launch with the app's own
+#                                   launch arguments (AppLaunchArguments:
+#                                   --root, --open, --firstrun-*, --display-*;
+#                                   docs/testing/desktop-mode.md). The app
+#                                   reads no environment variables (D17).
 #
 # This is the development bundle: it finds the host stack (build/prefix) and
 # image assets (image/) by walking up from its own location, so run it from
-# build/app/ inside the repository. Ad-hoc signed.
+# build/app/ inside the repository.
+#
+# Signing: a stable identity keeps Keychain "Always Allow" across rebuilds
+# (the Windows account password, Credentials.swift). An ad-hoc signature is
+# only the binary's hash, so every rebuild looks like a new app and macOS
+# asks for the login password again. The identity is, in order:
+#   SEEMLESS_SIGN_IDENTITY   a name or SHA-1 from
+#                            `security find-identity -p codesigning`;
+#                            "-" forces ad-hoc
+#   "Seemless Self-Signed"   if scripts/release/make-signing-cert.sh made it
+#   the first "Apple Development:" identity in the keychain
+#   ad-hoc                   when there is none of these
 #
 # A self-contained, signed release app (QEMU, libraries, firmware and image
 # assets inside the bundle) is scripts/package-release.sh, which starts from
@@ -17,13 +34,19 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 config=debug
 open_after=0
-for arg in "$@"; do
-  case "$arg" in
+app_args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --release) config=release ;;
     --open) open_after=1 ;;
-    *) echo "unknown option: $arg" >&2; exit 2 ;;
+    --) shift; app_args=("$@"); break ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
+  shift
 done
+if [[ ${#app_args[@]} -gt 0 && $open_after == 0 ]]; then
+  echo "app arguments after -- need --open" >&2; exit 2
+fi
 
 swift build --package-path "$repo/app" -c "$config"
 bin="$(swift build --package-path "$repo/app" -c "$config" --show-bin-path)/Seemless"
@@ -84,9 +107,30 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$bundle" >/dev/null
+identity="${SEEMLESS_SIGN_IDENTITY:-}"
+if [[ -z $identity ]]; then
+  ids="$(security find-identity -p codesigning 2>/dev/null || true)"
+  identity="$(sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Seemless Self-Signed"$/\1/p' <<<"$ids" | head -1)"
+  [[ -n $identity ]] || identity="$(sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Apple Development: .*"$/\1/p' <<<"$ids" | head -1)"
+  [[ -n $identity ]] || identity=-
+fi
+sign_flags=(--force --sign "$identity")
+[[ -n "${SEEMLESS_SIGN_KEYCHAIN:-}" ]] && sign_flags+=(--keychain "$SEEMLESS_SIGN_KEYCHAIN")
+if ! codesign "${sign_flags[@]}" "$bundle" 2>"$repo/build/app/codesign.err"; then
+  echo "warning: signing with '$identity' failed ($(head -1 "$repo/build/app/codesign.err")); signing ad-hoc" >&2
+  identity=-
+  codesign --force --sign - "$bundle"
+fi
+rm -f "$repo/build/app/codesign.err"
+if [[ $identity == - ]]; then
+  echo "signed: ad-hoc (Keychain asks again after every rebuild)" >&2
+else
+  echo "signed: $(codesign -dvv "$bundle" 2>&1 | sed -n 's/^Authority=//p' | head -1)" >&2
+fi
 # Register with Launch Services so Finder offers Open With / the service.
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$bundle" || true
 /System/Library/CoreServices/pbs -update || true
 echo "$bundle"
-if [[ $open_after == 1 ]]; then open "$bundle"; fi
+if [[ $open_after == 1 ]]; then
+  if [[ ${#app_args[@]} -gt 0 ]]; then open -n "$bundle" --args "${app_args[@]}"; else open "$bundle"; fi
+fi

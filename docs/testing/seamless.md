@@ -14,14 +14,32 @@ answers `HitTest`, `SetWindowRect` and `WindowCommand` like Windows would
 ```bash
 kit/.build/debug/seemlessctl vm run --root build/s3/root --name fw --export-display &
 kit/.build/debug/seemlessctl mock-agent --socket /tmp/zt/agent.sock --script /tmp/zt/t1.json &
-SEEMLESS_ROOT=$PWD/build/s3/root SEEMLESS_ZEN_AGENT=/tmp/zt/agent.sock \
-  SEEMLESS_OPEN=zen:fw SEEMLESS_ZEN_STATS=1 build/app/Seemless.app/Contents/MacOS/Seemless
+kit/.build/debug/seemlessctl developer --root build/s3/root --agent-socket /tmp/zt/agent.sock --zen-stats on
+build/app/Seemless.app/Contents/MacOS/Seemless --root $PWD/build/s3/root --open zen:fw
 ```
+
+**Settings, not environment variables (docs/01 D17, 2026-12-14).** Zen
+reads two files when it starts; nothing comes from the environment:
+
+| Setting | Where (app) | `seemlessctl` | Replaces |
+|---|---|---|---|
+| Per-app hosts (per VM) | VM ▸ Show Programs as Separate Mac Apps | `zen --app-hosts on\|off` | `SEEMLESS_ZEN_HOSTS` |
+| Per-window capture, tier 1 atlas (per VM) | VM ▸ Use Per-Window Capture in Zen | `zen --atlas on\|off` | `SEEMLESS_ZEN_ATLAS=0` |
+| Points per guest pixel (per VM) | Display ▸ Scaling (standard 1, Retina 1/backing scale) | `zen --scaling standard\|retina` | `SEEMLESS_ZEN_SCALE` |
+| Zen diagnostics log | Settings ▸ Developer | `developer --zen-stats on\|off` | `SEEMLESS_ZEN_STATS=1` |
+| Mock-agent socket | Settings ▸ Developer | `developer --agent-socket <path>` / `--clear-agent-socket` | `SEEMLESS_ZEN_AGENT` |
+| Test script (single-process Zen) | Settings ▸ Developer | `developer --zen-script '<steps>'` / `--clear-zen-script` | `SEEMLESS_ZEN_SCRIPT` |
+| Host minimise test | Settings ▸ Developer | `developer --minimize-test <s>` / `--clear-minimize-test` | `SEEMLESS_APPHOST_MINIMIZE_TEST` |
+
+Per-VM values live in `vms/<name>/display.json`, developer ones in
+`<root>/developer.json` (all take `--root`). The rounds below ran with the
+old variables; use the column on the right to repeat them. Clear developer
+settings after a round so the next normal start is not affected.
 
 - **Seeing windows:** `CGWindowListCopyWindowInfo` (owner "Seemless") for
   frames and titles, and `screencapture -x -o -l <id>` for pixels. Compare
   with `seemlessctl screenshot`.
-- **`SEEMLESS_ZEN_STATS=1`:** every 10 s the app logs hit tests,
+- **Zen diagnostics (`developer --zen-stats on`):** every 10 s the app logs hit tests,
   `SetWindowRect`s, frames and windows so far. It also logs the guest pixel
   of every mouse-down.
 - **Echo check:** the mock logs every host request (`← setWindowRect`,
@@ -164,10 +182,193 @@ polled every 50 ms.
 | Last window removed | **Pass.** The Zen window closed, and 0.4 s later the desktop window `fw` (800×600 content) opened with the live screen (window screenshot seen). No alert. The mock agent saw the host disconnect, and QEMU had one `input.sock` client (the desktop window's) |
 | Zen started with no windows; agent restart | Unit tests only (`ZenLastWindowWatchTests`) |
 
+## Per-app hosts (WP6.8) — 2026-12-13, throwaway firmware VM `fw` + mock agent
+
+Setup: `seemlessctl vm create --name fw --root <tmp>` (4 GiB, no network),
+`vm run --export-display`; `seemlessctl mock-agent --socket /tmp/slw68.sock
+--script <two-apps.json>` with Notepad
+(`c:\windows\system32\notepad.exe`, icon 11) and Explorer
+(`c:\windows\explorer.exe`, icon 22), a simulated window manager, a
+scripted `getIcon` reply (64 × 64 PNG as `IconImage`), and a guest-side
+minimise/restore of Explorer at 15 s / 20 s. App (per-app hosts were the default during this run; add
+`SEEMLESS_ZEN_HOSTS=1` now): `SEEMLESS_ROOT=<tmp>
+SEEMLESS_OPEN=zen:fw SEEMLESS_ZEN_AGENT=/tmp/slw68.sock
+SEEMLESS_APPHOST_MINIMIZE_TEST=6` (each host Dock-minimises its first window
+at 6 s and restores it at 12 s). Checked with `lsappinfo list` and a
+`CGWindowListCopyWindowInfo` sampler (window owner, size, on screen).
+
+**Proposed acceptance:** two Windows programs appear as two separate Cmd-Tab
+entries named after their `.exe`, each with its own Dock tile. Minimise and
+restore work from both sides.
+
+| Check | Result |
+|-------|--------|
+| One process per program | ✅ `lsappinfo`: `"explorer.exe"` bundleID `app.seemless.host.07f7ab47.4cee57f2a02b5c67`, `"notepad.exe"` `app.seemless.host.07f7ab47.c57b7b10de62e0a6`, both `type="Foreground"` (Dock tile + Cmd-Tab entry), executables `…/app-hosts/fw/<hash>/<name>.exe.app/Contents/MacOS/SeemlessAppHost` |
+| Windows owned by their program's process | ✅ CGWindowList: `notepad.exe:520x300:on`, `explorer.exe:200x400:on` (Explorer cropped to the 800-px firmware display) |
+| Mac-side minimise / restore | ✅ t=6–9 s both windows shrink and go off screen (Dock); the agent got 2 × `windowCommand` (minimise). t=12–15 s both come back; 2 × `windowCommand` (restore) |
+| Guest-side minimise / restore | ✅ t=17–18 s Explorer's window goes to its own Dock tile, Notepad's stays; t=22–23 s it comes back |
+| Icon | ✅ each host sent `getIcon` through its relay, got `IconImage`, and saved `AppIcon.icns` (512 px) beside its bundle. The bundle is valid on disk after ad-hoc signing (`codesign --verify`). The real agent does not answer `GetIcon` yet, so with Windows the tile is the placeholder |
+| Relayed requests | ✅ `activate`/`deactivate` (WP5.3 code running inside the hosts), `hitTest`, `windowCommand`, `getIcon` reached the mock |
+| Program opens while Zen runs | ✅ `windowAdded` of `mspaint.exe` at 4 s → `mspaint.exe` host launched about 1 s later |
+| Program closes | ✅ `windowRemoved` of Notepad's only window at 8 s → `notepad.exe` gone from `lsappinfo` 2 s later |
+| Host crash | ✅ `kill -9` of the `mspaint.exe` host → relaunched 1.2 s later (log: `exited`, then `launched … pid 61657`) |
+| Main app killed | ✅ both hosts gone within 2 s (parent watch) |
+| Agent lost (mock killed) | ✅ both hosts gone within 3 s; the main app stays |
+| VM stopped (`vm stop`) | ✅ host gone within 4 s; the main app stays |
+
+**Not verified:** pixels (no Screen Recording permission in this session).
+Cmd-Tab and the Dock were not looked at: `type="Foreground"` is what puts a
+process in both, but nobody saw the tiles. Not checked: which app is
+frontmost after a launch (`activates`), Dock-tile click with all windows
+minimised (`applicationShouldHandleReopen`), the host menus, Quit from a
+host, and a real Windows VM.
+
+## Per-app hosts on a real VM (WP6.8) — 2026-12-14, 'Windows 11', agent 0.0.10
+
+After WP5.4. Notepad (7 windows, restored session) and Explorer open in the
+guest. `SEEMLESS_ROOT=$PWD/build/p2/root SEEMLESS_OPEN="zen:Windows 11"
+SEEMLESS_ZEN_HOSTS=1 SEEMLESS_APPHOST_MINIMIZE_TEST=12`. Window owners
+sampled with CGWindowList each second; guest keys sent over QMP `ctl.sock`.
+
+| Step | Result |
+|---|---|
+| Hosts start | ✅ two hosts 8 s after launch; atlas lease held by the main app |
+| `lsappinfo` | ✅ `"notepad.exe"` and `"explorer.exe"`, both `type="Foreground"`, bundle ids `app.seemless.host.254d3817.<key>` |
+| Window ownership | ✅ 7 Notepad windows in the notepad.exe host, Explorer's in the explorer.exe host |
+| Mac-side Dock minimise + restore (test switch) | ✅ each host's first window went to the Dock and came back |
+| Guest-side Win+Down on Explorer | ✅ only Explorer's Mac window went to the Dock |
+| Guest-side Alt+Tab back to Explorer | ✅ its Mac window came back |
+| Alt+F4 on Explorer | ✅ explorer.exe host quit ~3 s later; notepad.exe host stayed |
+| Quit Seemless | ✅ both hosts gone at once |
+| Default path (no switch), Explorer reopened | ✅ all 8 Zen windows owned by Seemless, no hosts |
+| Clicks / typing through a host | not tried: synthetic CGEvents need a permission this Mac lacks |
+| Cmd-Tab and Dock looked at | not seen (no Screen Recording); evidence is `lsappinfo` |
+
+Before this run the VM's agent had stopped answering after about 6.5 h idle
+(screen black, no Hello). Windows shut down cleanly on request and the
+agent answered after the reboot. Not a WP6.8 issue; cause not looked at.
+
+## Icons and names (WP6.8b) — 2026-12-14, 'Windows 11', agent 0.0.11
+
+Agent 0.0.11 installed with `tools update` (0.0.10 → 0.0.11). Notepad
+(7 windows), Explorer, Calculator (Store app) and a Windows Terminal console
+open. `seemlessctl agent icon --id N --out x.png` fetches one window's
+program icon and checks it as hosts do.
+
+| Step | Result |
+|---|---|
+| App keys (`agent windows`) | ✅ `notepad.exe`, `explorer.exe`, `calculatorapp.exe` (not `applicationframehost.exe`), `windowsterminal.exe` |
+| `agent icon` for each | ✅ 256×256 RGBA PNG, 262 488 bytes, accepted by `AppHostIcon` |
+| Icons looked at (PNG read back) | ✅ Notepad's notepad, Explorer's folder; Calculator first showed the generic app icon (`CalculatorApp.exe` has none), then its package logo once the agent asked `shell:AppsFolder\<AUMID>` first |
+| Zen, default (hosts), Seemless launched | ✅ four hosts in 4 s: `lsappinfo` shows `"calculatorapp.exe"`, `"notepad.exe"`, `"windowsterminal.exe"`, `"explorer.exe"` |
+| Bundle icons | ✅ each running program's `AppIcon.icns` (cache and bundle identical) rendered: Notepad, folder, calculator, Terminal. Old placeholder bundles (Notepad, Explorer from WP6.8) were upgraded by the broker's prefetch. `s5windows.exe` (not running) keeps its placeholder |
+| Signatures | ✅ `codesign --verify` valid for Notepad, Terminal and the old bundles. For the Explorer and Calculator bundles it says "No such process" in place, even after the hosts quit; a `ditto` copy of the same bundle is "valid on disk" and "satisfies its Designated Requirement", and macOS launched both |
+| Quit Seemless | ✅ all hosts gone |
+| Dock / Cmd-Tab looked at | not seen (no Screen Recording); evidence is `lsappinfo` and the bundle icons |
+
+## Round 4 (WP5.3) — 2026-12-13, wp42 + real agent: focus and input
+
+Setup: `wp42` (`build/wp42/root`, no 3D driver) running with
+`--export-display`, guest tools 0.0.7 → 0.0.8. Two overlapping programs: Notepad
+(790×547 at 5,0) under File Explorer (784×543 at 8,1). Explorer covers
+Notepad almost entirely, so every click on Notepad's Mac window is a
+wrong-window click unless the activation works. Before each run, Notepad was
+cleared (`agent activate` + Ctrl+A, Delete over QMP) and Explorer was put in
+front with `agent activate`.
+
+**Test script** (single-process Zen; the test script is read only on that
+path, so per-app hosts off. Run with the old `SEEMLESS_ZEN_*` variables;
+today:)
+
+```bash
+seemlessctl zen --root build/wp42/root --name wp42 --app-hosts off
+seemlessctl developer --root build/wp42/root --zen-stats on \
+  --zen-script 'click:Notepad@300,300;wait:2500;type:zen one;wait:2500;click:File Explorer@532,113;wait:2500;click:File Explorer@700,450;wait:2500;click:Notepad@300,300;wait:2500;type: two;wait:2500'
+build/app/Seemless.app/Contents/MacOS/Seemless --root $PWD/build/wp42/root --open zen:wp42
+```
+
+`click:<title>@x,y` sends a synthetic left mouse down/up to that Zen window
+at a guest point relative to the window's top-left. `type:` sends key
+events to the key window. A `seemlessctl screenshot` of the guest was taken
+1.5 s after each click or type step.
+
+| Step | Expected | Run 6 | Run 7 |
+|------|----------|-------|-------|
+| 1. Click Notepad (guest 305,300, under Explorer) | Notepad in front with the caret; Explorer gets no click | ✅ | ✅ |
+| 2. Type "zen one" | Text in Notepad | ✅ | ✅ |
+| 3. Click Explorer's View button (540,114) | Explorer in front, View menu open | ✅ menu open | ✅ menu open |
+| 4. Click Explorer blank area (708,451) | Menu closes; Explorer stays | ✅ | ✅ |
+| 5. Click Notepad again | Notepad in front, text intact, no Explorer tile selected | ✅ | ✅ |
+| 6. Type " two" | "zen one two" in Notepad, no extra activation needed | ✅ | ✅ |
+
+Run 6 log (host, `SEEMLESS_ZEN_STATS=1`):
+
+```
+19:46:47.830 mouse-down at guest (305, 300) on window 1: passThrough (no hover hit test yet)
+19:46:47.867 Activate 1 → activated
+19:46:53.416 mouse-down at guest (540, 114) on window 2: passThrough (no hover hit test yet)
+19:46:53.457 Activate 2 → activated
+19:46:56.069 mouse-down at guest (708, 451) on window 2: passThrough (no hover hit test yet)
+19:46:58.703 mouse-down at guest (305, 300) on window 1: passThrough (no hover hit test yet)
+19:46:58.736 Activate 1 → activated
+19:47:04.119 script done
+```
+
+**How it got there (failures on the way):**
+
+- Runs 1–2: polluted by real mouse-downs on the Zen windows from outside
+  this test (the log showed clicks the script did not send). Discarded.
+- Run 3 (agent: `SetForegroundWindow` steps, answer as soon as
+  `GetForegroundWindow` agreed): step 1 failed. "Activate 2 → activated",
+  but the click opened Explorer's Documents tile. Windows switches the
+  foreground at once and raises and activates the window later.
+- Run 4 (also waits until no other window is above it in `EnumWindows`):
+  clicks reached the right window, but step 3's View menu didn't open.
+  The click arrived before Explorer's thread had processed the
+  activation, and the activation closed the menu again.
+- Run 5 (also waits for `GetGUIThreadInfo(..).hwndActive`): View menu
+  still closed, and step 5 hit Explorer's Documents tile again.
+  Reproduced without the Mac app: `agent activate --id <Notepad>` then
+  an immediate QMP click at (305,300), alternating with Explorer:
+  - 3 of 8 clicks landed in Explorer.
+  - With a 20 ms wait after "activated": 0 of 5 (20 ms), 0 of 5 (40 ms),
+    0 of 3 (100 ms), 0 of 3 (300 ms).
+
+  Windows hit-tests the pointer against the frame DWM last composed, so
+  for about a frame the old z-order still gets the click.
+- Fix (tools 0.0.8): after those checks the agent calls `DwmFlush()`
+  (returns after the next present) before it answers `Activated`. Same
+  repro: 10 of 10 clicks reached Notepad, with activation taking 30–48 ms
+  (the first one 99 ms). The View menu opened on a click straight after
+  activating Explorer (screenshot). Runs 6 and 7 above.
+
+**Other WP5.3 checks on wp42** (`seemlessctl agent …`, QMP pointer moves):
+
+- `agent activate --id <Notepad>` under the active Explorer → "activated 2 in
+  73 ms". Screenshot: Notepad in front and active.
+- `agent deactivate` → "deactivated", then `agent windows --follow` printed
+  "foreground: none of ours". Screenshot: Notepad drawn inactive (grey
+  caption buttons, no caret, taskbar button not highlighted).
+- Cursor shapes from `agent windows --follow` while moving the guest pointer:
+  `ibeam` over Notepad's text, `sizeNs` on the top edge, `sizeWe` on the
+  left edge, `hidden` while typing.
+
+**Not verified:**
+
+- The Mac side with real clicks. The script sends synthetic `NSEvent`s
+  through `NSWindow.sendEvent`, and Claude read guest screenshots: Mac
+  window pixels and the Mac cursor were not seen (no Screen Recording here).
+- NSCursor changes were not seen.
+- A refused activation (foreground lock wins every step) never happened on
+  wp42; it is unit-tested only.
+- Per-app hosts (WP6.8) relay `Activate`/`Deactivate`, but the script
+  only runs on the single-process path.
+
 ## Known gaps (not bugs in Z1)
 
 - Windows windows that overlap the mirrored one in the guest show in its
-  crop (tier 2). Needs `PointerFocus` raising (Z3) and the atlas (Z4).
+  crop (tier 2) until it is clicked. Clicks reach the clicked window since
+  WP5.3 (round 4); the bleed itself needs the atlas (Z4, WP5.4).
 - The work area is assumed (48 px taskbar at the bottom, 100%) until the
   agent reports it.
 
@@ -176,3 +377,53 @@ polled every 50 ms.
 - No `SetHostInfo.work_area` is sent, so Windows' maximise does not match
   the Mac's usable area yet.
 - The crop is tier 2: overlapping guest windows bleed into each other (Z4).
+
+## Round 5 (WP5.4) — 2026-12-13, VM "Windows 11" (`build/p2/root`) + agent 0.0.9: tier 1 atlas
+
+Setup: agent installed on a VM that had none, through the SLRUN launcher
+(`spikes/S5-atlas/out/s5install.exe` runs `agent\install.cmd` from a USB
+disk with the agent folder, attached with `vm run --usb`), then `tools
+update`. Test windows: `spikes/S5-atlas/out/s5windows.exe` (two 886×593
+windows, A red and B blue, repainting at 30 Hz with a frame counter and a
+moving bar; B overlaps A).
+
+```bash
+seemlessctl agent atlas --root build/p2/root --name "Windows 11" --seconds 14   # overlay alone
+seemlessctl developer --root build/p2/root --zen-stats on   # was SEEMLESS_ZEN_STATS=1
+build/app/Seemless.app/Contents/MacOS/Seemless --root $PWD/build/p2/root --open 'zen:Windows 11'
+```
+
+| Check | Result |
+|-------|--------|
+| Overlay alone (`agent atlas`): both windows in the atlas, complete | ✅ 4 frames in 14 s (shown, B ready, A ready, hidden); screenshots show A and B side by side, counters moving |
+| Zen: windows that don't fit grow the display | ✅ 1464×996 dropped B → asked for 1464×1992 → both slots |
+| Zen: both Zen windows draw from their slots, live | ✅ `window 1 "WP54 B": atlas slot 896x608+2+612, 1897 frames drawn`, `window 2 "WP54 A": atlas slot 896x608+2+2, 1875 frames drawn` (30 s, 1904 display frames) |
+| Overlapping in the guest and on the Mac | ✅ guest A 118,185 / B 156,266; Mac windows 163,218 and 201,299 (886×593 pt) |
+| A Mac window between them | Not done: no computer-use or Screen Recording grant in this session |
+| Lease expires when the app dies | ✅ overlay up 2 s after the kill, desktop back 9 s after |
+| `SEEMLESS_ZEN_HOSTS=1` | ✅ broker lease + growth, atlas shows both, host shows two windows; the host's per-window source not seen |
+| Mac screen | Not seen (no permission): pixels on the Mac are inferred from the stats log |
+
+Found: a constantly repainting window dropped out of every other
+`AtlasFrame` (reported only with no copy pending): fixed.
+
+### Round 5b — 2026-12-14, agent 0.0.10: item 3 (pixels stay until a newer entry)
+
+```bash
+seemlessctl vm open --root build/p2/root --name "Windows 11" spikes/S5-atlas/out/s5resize.exe
+seemlessctl agent atlas --root build/p2/root --name "Windows 11" --seconds 30 --check-pixels
+```
+
+`s5resize.exe` is `s5windows.exe` resizing its own windows every 1.5 s
+(`vm open` starts programs elevated, where the agent's `SetWindowRect`
+fails: UIPI). `--check-pixels` names the colour at five points across the
+middle of every listed slot, in every display frame.
+
+| Check | Result |
+|-------|--------|
+| A window is withdrawn before the present that changes it | ✅ every resize: a frame with 1 slot, then 2 again; a repack: 0 slots, then B back at +2+717 |
+| No slot ever reads as the other window's colour | ✅ 1670 frames: A red 1664 / mixed 3, B blue 1661 / black 6 (the resized window's own unpainted surface, ~2 frames) |
+| `shown: false` before the overlay goes | ✅ the last-frame "mixed" reading of 0.0.9 is gone |
+| Without the withdrawal (throwaway build) | No wrong colours either (1539 frames): this cycle moves slots only once, so the risk isn't reproduced here |
+| Acceptance again, both Zen paths | ✅ default: ~72 frames/s per window from its slot; `SEEMLESS_ZEN_HOSTS=1`: one host, two windows, display grown |
+| A Mac window between them | Not done: no screen permission, and shell scripting of TextEdit/System Events was refused. Left to the owner |

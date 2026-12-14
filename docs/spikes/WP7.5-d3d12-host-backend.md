@@ -1,8 +1,9 @@
 # WP7.5 — D3D12 host backend (vkd3d-proton on MoltenVK)
 
 Date: 2026-11-24 · Machine: Apple M3, macOS 27.3 · Status: **rungs 1–3 pass
-in the guest with DXBC; DXIL in the guest is blocked by Triton's caps** (see
-"Ladder").
+in the guest with DXBC; DXIL in the guest was blocked by the caps, and
+passes since 2026-12-13 with two host variables** (see "Ladder" and
+`docs/spikes/WP7.6-d3d12-metal4.md`).
 
 The D3D12 library Neptune loads from `NPT_D3D12_LIBRARY_PATH` is now built by
 us: upstream's Neptune fork of vkd3d-proton, native macOS arm64, running on a
@@ -187,6 +188,11 @@ What this shows:
   not confirmed, since Triton's debug output was not captured in the guest.
   Fix options: a Triton change (DXIL independent of the 12_1 label; needs
   the driver build VM, WP4.6), or a host that reaches 12_1.
+  **Update 2026-12-13 (WP7.6):** neither was needed. Triton's log
+  (captured with a DBWIN reader) shows it accepts the forced caps; the
+  runtime refused the device because the SM list was only 5.1 + 6.0. With
+  `VKD3D_SHADER_MODEL=6_6` as well, rungs 1–3 pass with DXIL
+  (`docs/spikes/WP7.6-d3d12-metal4.md`).
 - **Not done yet:** shared-texture export and the shmem heap import fail
   with `E_NOTIMPL` (vkd3d-proton's native sharing is dmabuf-only). Triton
   falls back to host heaps, so off-screen work is fine; presentation and
@@ -216,7 +222,7 @@ from the image after `vm stop`. `VKD3D_DEBUG=warn` in the environment of
 |------|------|-------|
 | 1 `D3D12CreateDevice`, feature level | ✅ FL 11_0, SM 6.0 | ✅ device created; runtime reports FL 12_0, SM 5.1 (Triton's caps, above) |
 | 2 clear + readback | ✅ | ✅ exact, Win32 fence event signalled |
-| 3 triangle vs host reference | ✅ DXBC and DXIL, reference `af00704d` | ✅ DXBC = `af00704d`; ❌ DXIL refused (SM 5.1 caps) |
+| 3 triangle vs host reference | ✅ DXBC and DXIL, reference `af00704d` | ✅ DXBC = `af00704d`; ✅ DXIL = `af00704d` since 2026-12-13 with `NPT_CAPSET_CAPS=0xf7 VKD3D_SHADER_MODEL=6_6` (WP7.6 note, run 5; was refused with SM 5.1 caps) |
 | 4 swapchain present through DXGI/DWM | not tried | not tried: shared textures fail (`E_NOTIMPL`) |
 | 5–7 samples, vkd3d-proton suite, Time Spy | not tried | not tried |
 

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SeemlessKit
 
 /// One VM in Zen mode (docs/05, step Z1): the agent's window list becomes
@@ -12,7 +13,7 @@ import SeemlessKit
 final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDelegate {
     let vm: String
     private let display: DisplayClient
-    private let agent: AgentClient
+    let agent: AgentClient
     private let qmp: QMPClient
     private let input: GuestInput
     private let renderer: ZenRenderer
@@ -23,7 +24,26 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     private var observers: [NSObjectProtocol] = []
     /// Input in order. Releasing held keys goes through the same queue, so it
     /// can never overtake a key-down that is still waiting to be sent.
-    private enum InputOp { case events([GuestInputEvent]), releaseAll }
+    /// Focus changes go through it too (docs/05 "Input model", WP5.3):
+    /// `activate` (Mac key window → guest foreground, awaited), `press` (a
+    /// mouse-down: activates its window first unless it is already the guest
+    /// foreground, and is dropped if Windows refuses, so it can never click
+    /// another window), `release` (dropped with its press), `deactivate` (a
+    /// Mac app took focus) and `foreground` (the agent's `ForegroundChanged`).
+    private enum InputOp {
+        case events([GuestInputEvent]), releaseAll
+        case activate(UInt64)
+        /// `button` is a QEMU button name, or `key:<qcode>` for a key.
+        case press(UInt64, button: String, events: [GuestInputEvent])
+        case release(button: String, events: [GuestInputEvent])
+        case deactivate
+        case foreground(UInt64)
+        case syncModifiers(UInt)
+    }
+    /// The guest pointer's shape (`CursorShape`), shown as the Mac cursor.
+    private var cursor = ZenCursor.arrow
+    /// The window last clicked: where keys go when no Zen window is key.
+    private weak var lastPressed: ZenWindow?
     private let sendInput: AsyncStream<InputOp>.Continuation
     /// Called once when the session ends by itself (agent gone or silent, VM
     /// stopped), with the reason to show (nil: nothing to report); not after `stop()`.
@@ -52,7 +72,58 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     private var pendingMoves: [UInt64: Task<Void, Never>] = [:]
     private var scrollAccumulator = ScrollAccumulator()
     private var resizePacer: [UInt64: LiveResizePacer] = [:]
-    /// Counters for diagnostics and tests (`SEEMLESS_ZEN_STATS=1` logs them).
+    /// The last `SetWindowRect` per window, to learn app minimum sizes.
+    private var lastSizeRequest: [UInt64: GuestRect] = [:]
+    private var lastDisplayRequest: (width: Int, height: Int)?
+    private var focusOnFirstWindow = true
+    let options: Options
+    /// The guest z-order as far as the host knows it, for tier 2 only: a
+    /// desktop crop is right only while nothing covers the window there.
+    private var stack = ZenGuestStack()
+    /// Tier 1 (WP5.4): where each window is in the atlas overlay.
+    private var atlas = ZenAtlas()
+    /// A taller guest display when the atlas drops windows.
+    private var atlasGrowth = ZenAtlasGrowth()
+
+    /// The window became key on the Mac: make it the guest's foreground
+    /// window too, so keys and clicks reach it and its crop shows it.
+    private func activateInGuest(_ window: ZenWindow) {
+        guard !stopped, model.mirrored.contains(where: { $0.id == window.guestID }) else { return }
+        stack.raise(window.guestID)
+        sendInput.yield(.syncModifiers(UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)))
+        sendInput.yield(.activate(window.guestID))
+    }
+
+    /// Focus left Zen for a window that is not a Zen window (another app,
+    /// or Seemless's own main window): keys held in the guest are released
+    /// and the guest foreground moves to the agent's hidden window, so
+    /// Windows apps draw themselves inactive (docs/05 "Input model" 4).
+    private func focusLeftZen() {
+        guard !stopped else { return }
+        sendInput.yield(.releaseAll)
+        sendInput.yield(.deactivate)
+    }
+
+    /// Guest rectangles of windows on screen, for `ZenGuestStack.isCovered`.
+    private var shownRects: [UInt64: GuestRect] {
+        var r: [UInt64: GuestRect] = [:]
+        for info in model.mirrored where info.state != .minimized { r[info.id] = info.rect }
+        return r
+    }
+    private var awaitingFirstSnapshot = true
+
+    /// Makes the front-most open (shown, not minimised) Zen window key and
+    /// the app active. False when there is none.
+    @discardableResult
+    private func focusTopWindow() -> Bool {
+        let open = NSApp.orderedWindows.compactMap { $0 as? ZenWindow }
+            .filter { windows[$0.guestID] === $0 && $0.isVisible && !$0.isMiniaturized }
+        guard let top = open.first ?? windows.values.first(where: { $0.isVisible && !$0.isMiniaturized }) else { return false }
+        NSApp.activate()
+        top.makeKeyAndOrderFront(nil)
+        return true
+    }
+    /// Counters for diagnostics and tests (Settings ▸ Developer ▸ Zen diagnostics logs them).
     private(set) var hitTestsSent = 0
     private(set) var setWindowRectsSent = 0
     private(set) var framesSeen = 0
@@ -67,9 +138,37 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         }
     }
 
+    /// How a session runs. The defaults are single-process Zen; a per-app
+    /// host process (WP6.8, docs/05 "Per-app host processes") shows one
+    /// program's windows, talks to the guest through the main app's relays
+    /// and leaves the display size and the desktop handover to the main app.
+    struct Options {
+        /// Only windows of this `app_key` become Mac windows. The model still
+        /// holds every window (the guest stack needs them).
+        var showOnly: String?
+        /// QMP socket for input (a host's relay); nil: the VM's input monitor.
+        var qmpSocket: URL?
+        /// Ask the guest for a display the size of the Mac screen.
+        var drivesDisplaySize = true
+        /// Activate the app on the first window shown.
+        var activateOnFirstWindow = true
+        /// Hand over to the desktop window when the last program closes.
+        var handsOver: Bool { showOnly == nil }
+        /// Hold the agent's atlas lease (atlas.v1). The main app does; a
+        /// per-app host reads the `AtlasFrame`s its relay forwards.
+        /// The VM's Zen setting "Use per-window capture" (`DisplayPreferences.zenAtlas`)
+        /// off turns tier 1 off (tier 2 crops only).
+        var atlas = true
+        var holdsAtlas: Bool { showOnly == nil && atlas }
+    }
+    /// What the session asks the agent for.
+    nonisolated static let capabilities = [AgentHandshake.Capability.core, AgentHandshake.Capability.windows,
+                                           AgentHandshake.Capability.atlas]
+
     /// Connects to a running VM. `agentSocket` is the VM's agent channel, or
     /// a `seemlessctl mock-agent` socket while the Windows agent does not exist.
-    static func start(vm: String, run: RunPaths, agentSocket: URL, pointsPerPixel: CGFloat) async throws -> ZenSession {
+    static func start(vm: String, run: RunPaths, agentSocket: URL, pointsPerPixel: CGFloat,
+                      options: Options = Options()) async throws -> ZenSession {
         let display = try DisplayClient(run: run)
         // The display size comes with the surface ring QEMU announces on
         // connect. A still guest screen sends no frame until something
@@ -87,14 +186,15 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         guard let renderer = ZenRenderer(display: display) else { display.close(); throw StartError.noMetal }
         // Zen holds its QMP connection for as long as it runs, so it uses its
         // own monitor; a VM started before input.sock existed only has ctl.sock.
-        let qmpSocket = FileManager.default.fileExists(atPath: run.inputSocket.path(percentEncoded: false))
-            ? run.inputSocket : run.controlSocket
-        let qmp = try await QMPClient.connect(socket: qmpSocket, timeout: .seconds(5))
+        let qmpSocket = options.qmpSocket ?? (FileManager.default.fileExists(atPath: run.inputSocket.path(percentEncoded: false))
+            ? run.inputSocket : run.controlSocket)
+        let qmp: QMPClient
+        do { qmp = try await QMPClient.connect(socket: qmpSocket, timeout: .seconds(5)) } catch { display.close(); throw error }
         let agent: AgentClient
         do {
             agent = try await AgentClient.connect(
                 socket: agentSocket,
-                options: AgentClient.Options(capabilities: [AgentHandshake.Capability.core, AgentHandshake.Capability.windows]),
+                options: AgentClient.Options(capabilities: Self.capabilities),
                 connectTimeout: .seconds(3))
         } catch {
             await qmp.close()
@@ -103,12 +203,14 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         }
         let geometry = ZenGeometry(guestWidth: size.width, guestHeight: size.height,
                                    topLeft: guestTopLeft(), pointsPerPixel: pointsPerPixel)
-        return ZenSession(vm: vm, display: display, agent: agent, qmp: qmp, renderer: renderer, geometry: geometry)
+        return ZenSession(vm: vm, display: display, agent: agent, qmp: qmp, renderer: renderer, geometry: geometry, options: options)
     }
 
     private init(vm: String, display: DisplayClient, agent: AgentClient, qmp: QMPClient,
-                 renderer: ZenRenderer, geometry: ZenGeometry) {
+                 renderer: ZenRenderer, geometry: ZenGeometry, options: Options) {
         self.vm = vm
+        self.options = options
+        self.focusOnFirstWindow = options.activateOnFirstWindow
         self.display = display
         self.agent = agent
         self.qmp = qmp
@@ -116,16 +218,55 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         self.renderer = renderer
         self.geometry = geometry
         self.model = ZenWindowModel(bounds: GuestRect(x: 0, y: 0, width: geometry.guestWidth, height: geometry.guestHeight))
-        let (stream, cont) = AsyncStream.makeStream(of: InputOp.self, bufferingPolicy: .bufferingNewest(512))
+        // Unbounded: dropping the oldest input would drop key-ups (stuck keys).
+        let (stream, cont) = AsyncStream.makeStream(of: InputOp.self, bufferingPolicy: .unbounded)
         sendInput = cont
         super.init()
+        requestDisplaySize()
         // One consumer keeps input in order.
         let input = self.input
+        let agent = self.agent
+        let vmName = vm
         tasks.append(Task.detached {
+            var focus = ZenFocus()
             for await op in stream {
                 switch op {
                 case .events(let events): await input.send(events)
                 case .releaseAll: await input.releaseAll()
+                case .syncModifiers(let flags): await input.syncModifiers(flags: flags)
+                case .foreground(let id): focus.foregroundChanged(id)
+                case .activate(let id):
+                    guard focus.activateSupported else { await Self.raise(id, agent); continue }
+                    let outcome = await Self.activate(id, agent, vm: vmName)
+                    if focus.activation(id, outcome) == .raiseThenSend { await Self.raise(id, agent) }
+                case .press(let id, let button, let events):
+                    var decision = ZenFocus.Decision.raiseThenSend
+                    if focus.activateSupported {
+                        decision = focus.needsActivation(id) ? focus.activation(id, await Self.activate(id, agent, vm: vmName)) : .send
+                    }
+                    // Keys (`key:<qcode>`) need no raise from old agents.
+                    if decision == .raiseThenSend, !button.hasPrefix("key:") { await Self.raise(id, agent) }
+                    if focus.press(button, decision) {
+                        await input.send(events)
+                    } else {
+                        // The pointer still moves; only the click or key is withheld.
+                        NSLog("Zen %@: %@ on window %llu dropped: the guest did not bring it to the front", vmName, button, id)
+                        await input.send(events.filter { if case .absolute = $0 { true } else { false } })
+                    }
+                case .release(let button, let events):
+                    if focus.release(button) {
+                        await input.send(events)
+                    } else {
+                        await input.send(events.filter { if case .absolute = $0 { true } else { false } })
+                    }
+                case .deactivate:
+                    focus.deactivated()
+                    do {
+                        _ = try await agent.request(.deactivate(Seemless_V1_Deactivate()), timeout: Self.focusTimeout)
+                    } catch AgentError.remote(.unsupported, _) {
+                    } catch {
+                        NSLog("Zen %@: Deactivate failed: %@", vmName, String(describing: error))
+                    }
                 }
             }
         })
@@ -147,6 +288,9 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
                 }
             }
         })
+        if options.holdsAtlas {
+            tasks.append(Task { [weak self] in await Self.holdAtlasLease(agent, vm: vmName) { self?.stopped ?? true } })
+        }
         // QMP closes when QEMU exits: the VM stopped, so Zen ends with it.
         tasks.append(Task { [weak self] in
             for await _ in qmp.events {}
@@ -171,7 +315,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         })
         // The guest display can change size (resolution change, SET_SIZE).
         tasks.append(Task { [weak self] in
-            let stats = ProcessInfo.processInfo.environment["SEEMLESS_ZEN_STATS"] == "1"
+            let stats = ZenDiagnostics.stats
             var ticks = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
@@ -187,8 +331,66 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         })
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.lostFocus() }
+            MainActor.assumeIsolated { self?.focusLeftZen() }
         })
+    }
+
+    /// How long the input queue waits for `Activate`/`Deactivate`. The agent
+    /// tries up to three ways, each waiting up to 50 ms for Windows.
+    nonisolated static let focusTimeout: Duration = .milliseconds(500)
+
+    /// Keeps the agent's atlas overlay up (atlas.v1, WP5.4): `SetAtlas` on
+    /// now and every `ZenAtlasLease.renew` until `done()` or the agent says
+    /// it has no atlas. An agent without atlas.v1 is asked again after a
+    /// restart (it may have been updated). Shared with `ZenBroker`.
+    nonisolated static func holdAtlasLease(_ agent: AgentClient, vm: String, done: @escaping @MainActor () -> Bool) async {
+        var refused = false
+        var logged = false
+        while !Task.isCancelled {
+            if await done() { return }
+            if let n = await agent.negotiated, n.has(AgentHandshake.Capability.atlas), !refused {
+                do {
+                    _ = try await agent.request(.setAtlas(.with { $0.enabled = true }), timeout: .seconds(1))
+                    if stats, !logged { NSLog("Zen %@: atlas lease held", vm); logged = true }
+                } catch AgentError.remote(.unsupported, let why) {
+                    NSLog("Zen %@: no atlas in the guest (%@): tier 2 crops only", vm, why)
+                    refused = true
+                } catch {
+                    if stats { NSLog("Zen %@: SetAtlas failed: %@", vm, String(describing: error)) }
+                }
+            }
+            try? await Task.sleep(for: ZenAtlasLease.renew)
+        }
+    }
+
+    /// Takes the atlas overlay down (before the desktop window shows the scanout).
+    nonisolated static func releaseAtlas(_ agent: AgentClient) async {
+        guard let n = await agent.negotiated, n.has(AgentHandshake.Capability.atlas) else { return }
+        _ = try? await agent.request(.setAtlas(.with { $0.enabled = false }), timeout: .milliseconds(500))
+    }
+
+    /// `Activate` for one window, as a `ZenFocus.Outcome`.
+    nonisolated private static func activate(_ id: UInt64, _ agent: AgentClient, vm: String) async -> ZenFocus.Outcome {
+        let outcome: ZenFocus.Outcome
+        do {
+            let reply = try await agent.request(.activate(.with { $0.id = id }), timeout: focusTimeout)
+            if case .activated? = reply.body { outcome = .activated } else { outcome = .refused }
+        } catch AgentError.remote(.unsupported, _) {
+            outcome = .unsupported
+        } catch AgentError.remote(let code, let message) {
+            NSLog("Zen %@: Activate %llu refused: %@ %@", vm, id, String(describing: code), message)
+            outcome = .refused
+        } catch {
+            NSLog("Zen %@: Activate %llu got no answer: %@", vm, id, String(describing: error))
+            outcome = .timedOut
+        }
+        if stats { NSLog("Zen %@: Activate %llu → %@", vm, id, String(describing: outcome)) }
+        return outcome
+    }
+
+    /// `PointerFocus` (raise without activating), for agents without `Activate`.
+    nonisolated private static func raise(_ id: UInt64, _ agent: AgentClient) async {
+        _ = try? await agent.request(.pointerFocus(.with { $0.id = id }), timeout: .milliseconds(300))
     }
 
     /// Guest pixel (0, 0) sits at the top-left of the primary screen's usable
@@ -201,15 +403,57 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
 
     private func handle(_ body: Seemless_V1_Envelope.OneOf_Body) {
         guard !stopped else { return }
-        apply(model.apply(body))
+        let changes = model.apply(body)
+        switch body {
+        case .windowSnapshot: stack.reset(backToFront: model.mirrored.map(\.id))
+        case .windowAdded(let a): stack.raise(a.window.id)   // new windows open on top
+        case .windowRemoved(let r):
+            stack.remove(r.id)
+            atlas.remove(r.id)
+        case .atlasFrame(let f):
+            do {
+                let wasShown = atlas.shown
+                try atlas.apply(f)
+                if options.drivesDisplaySize, atlasGrowth.update(atlas, base: baseDisplaySize()) {
+                    if Self.stats { NSLog("Zen %@: atlas full (dropped %@): asking for a taller display", vm, atlas.dropped.sorted().description) }
+                    requestDisplaySize()
+                }
+                if Self.stats, wasShown != atlas.shown || !atlas.dropped.isEmpty {
+                    NSLog("Zen %@: atlas %@ %dx%d, %d slot(s), dropped %@", vm, atlas.shown ? "shown" : "hidden",
+                          atlas.width, atlas.height, atlas.slots.count, atlas.dropped.sorted().description)
+                }
+            } catch {
+                NSLog("Zen %@: AtlasFrame %llu refused: %@", vm, f.serial, String(describing: error))
+            }
+        case .foregroundChanged(let f):
+            // Windows' foreground window is on top of its z-order (the
+            // agent sends no other z-order changes).
+            if f.id != 0 { stack.raise(f.id) }
+            sendInput.yield(.foreground(f.id))
+        case .cursorShape(let c):
+            cursor = ZenCursor(c.kind)
+            applyCursorIfOver()
+        default: break
+        }
+        apply(changes)
+        // Entering (or returning to) Zen brings its front window forward.
+        if focusOnFirstWindow, focusTopWindow() { focusOnFirstWindow = false }
+        if case .windowSnapshot = body, awaitingFirstSnapshot {
+            awaitingFirstSnapshot = false
+            scheduleLastWindowCheck(lastWindowWatch.firstSnapshot(hasOpenWindows: model.hasOpenAppWindows, now: now))
+            return
+        }
         watchForLastWindow()
     }
 
     /// The guest closed its last app window (minimised ones still count):
     /// after a short debounce, hand over to the desktop window.
     private func watchForLastWindow() {
-        guard case .checkAfter(let delay) = lastWindowWatch.update(hasOpenWindows: model.hasOpenAppWindows, now: now)
-        else { return }
+        scheduleLastWindowCheck(lastWindowWatch.update(hasOpenWindows: model.hasOpenAppWindows, now: now))
+    }
+
+    private func scheduleLastWindowCheck(_ action: ZenLastWindowWatch.Action) {
+        guard options.handsOver, case .checkAfter(let delay) = action else { return }
         lastWindowCheck?.cancel()
         lastWindowCheck = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
@@ -228,10 +472,25 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
                 // The window moved or changed under the pointer: the cached
                 // hit test no longer describes what is there.
                 if windows[info.id]?.info.rect != info.rect { lastHit[info.id] = nil }
+                if Self.stats { NSLog("Zen %@: guest window %@", vm, info.summary) }
+                if let asked = lastSizeRequest.removeValue(forKey: info.id), let w = windows[info.id],
+                   w.appMinimum.learn(requested: asked, reported: info.fullRect) {
+                    let s = geometry.pointsPerPixel
+                    w.minSize = CGSize(width: max(ZenWindow.baseMinSize.width, CGFloat(w.appMinimum.width) * s),
+                                       height: max(ZenWindow.baseMinSize.height, CGFloat(w.appMinimum.height) * s))
+                    if Self.stats { NSLog("Zen %@: window %llu minimum %dx%d", vm, info.id, w.appMinimum.width, w.appMinimum.height) }
+                }
                 show(info)
             case .removed(let id):
                 forget(id)
-                if let w = windows.removeValue(forKey: id) { w.delegate = nil; w.close() }
+                if let w = windows.removeValue(forKey: id) {
+                    let hadFocus = w.isKeyWindow
+                    w.delegate = nil
+                    w.close()
+                    // Like Windows: closing the focused program focuses the
+                    // next open one, not the Seemless main window.
+                    if hadFocus { focusTopWindow() }
+                }
             }
         }
     }
@@ -249,6 +508,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         // A new agent: it may hit-test now, and old answers are stale. Its
         // snapshot follows and replaces the window list (docs/06).
         hitTestSupported = true
+        atlas.reset()                    // its serials start again
         lastWindowWatch.reset()          // its snapshot is a fresh start
         lastWindowCheck?.cancel()
         for id in Array(lastHit.keys) { lastHit[id] = nil }
@@ -258,6 +518,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     private func checkDisplaySize() {
         guard !stopped, let s = display.scanout(), s.width > 0, s.height > 0,
               s.width != geometry.guestWidth || s.height != geometry.guestHeight else { return }
+        if Self.stats { NSLog("Zen %@: guest display %dx%d -> %dx%d", vm, geometry.guestWidth, geometry.guestHeight, s.width, s.height) }
         geometry.guestWidth = s.width
         geometry.guestHeight = s.height
         // Windows outside the new display are no longer mirrored; the rest
@@ -267,16 +528,60 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     }
 
     private func screenChanged() {
+        guard !stopped else { return }
+        requestDisplaySize()
         let tl = Self.guestTopLeft()
-        guard !stopped, tl != geometry.topLeft else { return }
+        guard tl != geometry.topLeft else { return }
         geometry.topLeft = tl
         relayout()
     }
 
-    /// Totals since the session started (`SEEMLESS_ZEN_STATS=1`: every 10 s and at the end).
+    /// Asks the guest for a display as large as the Mac screen's usable
+    /// area plus the taskbar, so Zen windows can grow to fill the screen
+    /// (docs/05 "Geometry model"). The guest driver decides: viogpu3d
+    /// follows within a second; Windows' basic display driver ignores it and
+    /// keeps its size (wp42, 800x600). `checkDisplaySize` picks up the change.
+    /// The display that fits the Mac screen's usable area (before atlas growth).
+    private func baseDisplaySize() -> (width: Int, height: Int) {
+        let area = NSScreen.screens.first?.visibleFrame.size ?? CGSize(width: 1280, height: 800)
+        return ZenGeometry.guestDisplaySize(forUsableArea: area, pointsPerPixel: geometry.pointsPerPixel)
+    }
+
+    private func requestDisplaySize() {
+        guard options.drivesDisplaySize, let screen = NSScreen.screens.first else { return }
+        let size = atlasGrowth.size(base: baseDisplaySize())
+        if let last = lastDisplayRequest, last == size { return }
+        lastDisplayRequest = size
+        var mm = (width: 0, height: 0)
+        if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
+            let content = CGSize(width: CGFloat(size.width) * geometry.pointsPerPixel, height: CGFloat(size.height) * geometry.pointsPerPixel)
+            mm = DisplayResize.physicalSize(forContent: content, screenPoints: screen.frame.size, screenMillimetres: CGDisplayScreenSize(id))
+        }
+        do {
+            try display.requestSize(width: size.width, height: size.height, widthMM: mm.width, heightMM: mm.height)
+            if Self.stats { NSLog("Zen %@: asked the guest for a %dx%d display (now %dx%d)", vm, size.width, size.height, geometry.guestWidth, geometry.guestHeight) }
+        } catch {
+            NSLog("Zen %@: display size request failed: %@", vm, String(describing: error))
+        }
+    }
+
+    /// Totals since the session started (Zen diagnostics on: every 10 s and at the end).
     private func logStats() {
         NSLog("Zen %@: %d hit tests, %d SetWindowRect, %d frames, %d windows",
               vm, hitTestsSent, setWindowRectsSent, framesSeen, windows.count)
+        // Per window: where its pixels come from and how many frames it drew (WP5.4).
+        for (id, w) in windows.sorted(by: { $0.key < $1.key }) {
+            let source = atlas.source(for: w.info, guestWidth: geometry.guestWidth, guestHeight: geometry.guestHeight)
+            let what: String
+            switch source {
+            case .atlas:
+                let s = atlas.slots[id]
+                what = "atlas slot \(s.map { "\($0.rect)" } ?? "?")"
+            case .desktop: what = "desktop crop"
+            case .hold: what = "holding last picture"
+            }
+            NSLog("Zen %@: window %llu \"%@\": %@, %d frames drawn", vm, id, w.info.title, what, w.view.framesDrawn)
+        }
     }
 
     /// One command buffer per frame for all windows.
@@ -289,12 +594,34 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         if any { cb.commit() }
     }
 
+    /// The part of the display frame a window shows now (`ZenCropView.cropProvider`);
+    /// nil keeps its last picture.
+    private func crop(for w: ZenWindow) -> ZenCropView.Crop? {
+        let info = w.info
+        switch atlas.source(for: info, guestWidth: geometry.guestWidth, guestHeight: geometry.guestHeight) {
+        case .atlas(let u, let v, let width, let height):
+            return (u, v, width, height)                    // tier 1: never covered
+        case .hold:
+            return nil
+        case .desktop:
+            // Tier 2, covered in the guest: the crop would show the window on
+            // top of it, so keep its last picture (it updates once raised).
+            if w.view.hasDrawn, stack.isCovered(w.guestID, shown: shownRects) { return nil }
+            return geometry.textureRect(for: info.rect)
+        }
+    }
+
     /// Puts every window where the current geometry says.
     private func relayout() {
         for info in model.mirrored { windows[info.id]?.apply(info, geometry: geometry) }
     }
 
     private func show(_ info: ZenWindowInfo) {
+        // A per-app host shows its own program only (WP6.8).
+        if let only = options.showOnly, info.appKey != only {
+            if let w = windows.removeValue(forKey: info.id) { forget(info.id); w.delegate = nil; w.close() }
+            return
+        }
         // Minimised in Windows → minimised in the Dock (not hidden), so the
         // user brings it back from there like any Mac window. That includes
         // windows that were already minimised when Zen started.
@@ -325,6 +652,10 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         w.offset = offset
         w.delegate = self
         w.behavior = self
+        w.view.cropProvider = { [weak self, weak w] in
+            guard let self, let w else { return nil }
+            return self.crop(for: w)
+        }
         windows[info.id] = w
         return w
     }
@@ -379,9 +710,22 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
             rect = ZenGeometry.place(rect, in: self.geometry.assumedWorkArea)
             // The guest window's new top-left is where the Mac frame's top-left is now.
             window.offset = self.geometry.offset(placing: rect, at: window.frame)
+            if Self.stats {
+                let f = info.fullRect
+                let line = "resize window \(id): Mac frame \(Int(window.frame.width))x\(Int(window.frame.height)), guest "
+                    + "\(f.width)x\(f.height)+\(f.x)+\(f.y) -> \(rect.width)x\(rect.height)+\(rect.x)+\(rect.y)"
+                    + (rect == f ? " (unchanged, not sent)" : "")
+                NSLog("Zen %@: %@", self.vm, line)
+            }
             guard rect != info.fullRect else { return }
             self.setWindowRectsSent += 1
-            _ = try? await agent.request(.setWindowRect(.with { $0.id = id; $0.rect = rect.protoRect }))
+            self.lastSizeRequest[id] = rect
+            do {
+                let reply = try await agent.request(.setWindowRect(.with { $0.id = id; $0.rect = rect.protoRect }))
+                if Self.stats, case .error(let e)? = reply.body { NSLog("Zen %@: %@", self.vm, "SetWindowRect \(id) refused: \(e.code) \(e.message)") }
+            } catch {
+                if Self.stats { NSLog("Zen %@: SetWindowRect %llu failed: %@", self.vm, id, String(describing: error)) }
+            }
         }
     }
 
@@ -395,7 +739,53 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         w.offset = geometry.offset(placing: w.info.rect, at: w.frame)
     }
 
-    func windowDidResignKey(_ notification: Notification) { lostFocus() }
+    func windowDidResignKey(_ notification: Notification) {
+        lostFocus()
+        // Another Zen window becoming key activates itself; Seemless's own
+        // windows (or none) leave the guest without a focused program. The
+        // new key window is known on the next turn of the run loop. App
+        // deactivation is handled by `didResignActive`.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, NSApp.isActive, !(NSApp.keyWindow is ZenWindow) else { return }
+            self.focusLeftZen()
+        }
+    }
+
+    /// Focused on the Mac (click, Cmd-`, Mission Control, app activation):
+    /// the guest's foreground window too, so its crop shows it and keys and
+    /// clicks reach it.
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let w = notification.object as? ZenWindow else { return }
+        activateInGuest(w)
+    }
+
+    /// The Mac cursor for the guest's current pointer shape.
+    var nativeCursor: NSCursor {
+        switch cursor {
+        case .arrow, .busy, .contextualHelp, .hidden: .arrow
+        case .iBeam: .iBeam
+        case .crosshair: .crosshair
+        case .pointingHand: .pointingHand
+        case .notAllowed: .operationNotAllowed
+        case .resizeLeftRight: .frameResize(position: .left, directions: .all)
+        case .resizeUpDown: .frameResize(position: .top, directions: .all)
+        case .resizeDiagonalNWSE: .frameResize(position: .topLeft, directions: .all)
+        case .resizeDiagonalNESW: .frameResize(position: .topRight, directions: .all)
+        case .move: .openHand
+        }
+    }
+
+    /// Shows the guest's pointer shape (ZenCropView asks on cursor updates).
+    func applyCursor() {
+        if cursor == .hidden { NSCursor.setHiddenUntilMouseMoves(true) } else { nativeCursor.set() }
+    }
+
+    /// A new shape arrived: show it if the pointer is over one of our windows.
+    private func applyCursorIfOver() {
+        let number = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
+        guard windows.values.contains(where: { $0.windowNumber == number }) else { return }
+        applyCursor()
+    }
 
     /// A window that was covered missed frames (`drawAll` skips it): catch up.
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -456,11 +846,19 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         return false                           // the guest decides; WindowRemoved closes it
     }
 
+    /// A request to the agent on this session's connection (a host's icon, WP6.8).
+    func agentRequest(_ body: Seemless_V1_Envelope.OneOf_Body) async throws -> Seemless_V1_Envelope {
+        try await agent.request(body, timeout: .seconds(3))
+    }
+
+    /// The session's Zen windows (a host's Dock menu and reopen, WP6.8).
+    var zenWindows: [ZenWindow] { Array(windows.values) }
+
     /// Closes every Zen window and connection. Safe to call more than once.
     func stop() {
         guard !stopped else { return }
         stopped = true
-        if ProcessInfo.processInfo.environment["SEEMLESS_ZEN_STATS"] == "1" { logStats() }
+        if ZenDiagnostics.stats { logStats() }
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
         for t in pendingMoves.values { t.cancel() }
@@ -473,8 +871,10 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         sendInput.yield(.releaseAll)      // after any queued key-downs
         sendInput.finish()
         for t in tasks.dropFirst() { t.cancel() }  // the input consumer drains, then ends
-        let agent = agent, qmp = qmp, inputDone = tasks.first
+        let agent = agent, qmp = qmp, inputDone = tasks.first, holdsAtlas = options.holdsAtlas
         closed = Task {
+            // The overlay goes before anything shows the desktop (handover).
+            if holdsAtlas { await Self.releaseAtlas(agent) }
             await inputDone?.value
             await qmp.close()
             await agent.close()
@@ -559,6 +959,9 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
                 self.hoverThrottle[id]?.requestFinished()
                 if case .hitTestResult(let r)? = reply?.body, self.windows[id] != nil {
                     self.lastHit[id] = (g, ZenHitArea(hitTestCode: r.code))
+                    if Self.stats { NSLog("Zen %@: hit test window %llu at guest (%.0f, %.0f) → %d", self.vm, id, g.x, g.y, r.code) }
+                } else if Self.stats {
+                    NSLog("Zen %@: hit test window %llu at guest (%.0f, %.0f) got no answer", self.vm, id, g.x, g.y)
                 }
             }
         }
@@ -566,22 +969,42 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
 
     func hitArea(atMac point: CGPoint, in window: ZenWindow) -> ZenHitArea {
         let g = guestPoint(point, in: window)
-        // No agent hit test: assume a standard Windows 11 caption, so the
-        // window can still be dragged on the Mac.
-        guard hitTestSupported else { return .standardFrame(at: g, window: window.info.rect) }
-        guard let last = lastHit[window.guestID] else { return .passThrough }
-        // Only trust an answer taken close to where the button went down.
-        guard HoverHitTestThrottle.trusts(last.point, for: g) else { return .passThrough }
-        return last.area
+        let (area, why) = hitAreaDecision(g, window)
+        if Self.stats { NSLog("Zen %@: mouse-down at guest (%.0f, %.0f) on window %llu: %@ (%@)", vm, g.x, g.y, window.guestID, String(describing: area), why) }
+        return area
     }
 
+    private func hitAreaDecision(_ g: CGPoint, _ window: ZenWindow) -> (ZenHitArea, String) {
+        // No agent hit test: assume a standard Windows 11 caption, so the
+        // window can still be dragged on the Mac.
+        guard hitTestSupported else { return (.standardFrame(at: g, window: window.info.rect), "no agent hit test: standard frame") }
+        guard let last = lastHit[window.guestID] else { return (.passThrough, "no hover hit test yet") }
+        // Only trust an answer taken close to where the button went down.
+        guard HoverHitTestThrottle.trusts(last.point, for: g) else {
+            return (.passThrough, String(format: "last answer at (%.0f, %.0f) is too far", last.point.x, last.point.y))
+        }
+        return (last.area, "hover answer")
+    }
+
+    nonisolated private static var stats: Bool { ZenDiagnostics.stats }
+
     func button(_ number: Int, down: Bool, atMac point: CGPoint, in window: ZenWindow) {
-        guard let name = GuestInputEvent.buttonName(number) else { return }
-        if down, ProcessInfo.processInfo.environment["SEEMLESS_ZEN_STATS"] == "1" {
+        guard let name = GuestInputEvent.buttonName(number), !stopped else { return }
+        let events = [absolute(point, in: window), .button(name, down: down)]
+        guard down else {
+            sendInput.yield(.release(button: name, events: events))
+            return
+        }
+        if Self.stats {
             let g = guestPoint(point, in: window)
             NSLog("Zen %@: %@ button down at guest (%.1f, %.1f)", vm, name, g.x, g.y)
         }
-        enqueue([absolute(point, in: window), .button(name, down: down)])
+        stack.raise(window.guestID)
+        lastPressed = window
+        // The click's own modifiers (Shift-click, Ctrl-click), whatever the
+        // guest saw before.
+        if let flags = NSApp.currentEvent?.modifierFlags.rawValue { sendInput.yield(.syncModifiers(flags)) }
+        sendInput.yield(.press(window.guestID, button: name, events: events))
     }
 
     func scroll(deltaX: Double, deltaY: Double, precise: Bool, newGesture: Bool) {
@@ -590,9 +1013,17 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         enqueue(GuestInputEvent.wheel(clicksY: c.y, clicksX: c.x))
     }
 
+    /// Keys are gated like clicks: a key-down first makes sure its window
+    /// is the guest's foreground window (Windows may have moved it, or the
+    /// activation on becoming key may have failed), and is dropped with its
+    /// key-up if Windows refuses, so typing never lands in another program.
     func key(code: UInt16, down: Bool) {
-        guard let q = GuestKeyMap.qcode(forKeyCode: Int(code)) else { return }
-        enqueue([.key(qcode: q, down: down)])
+        guard let q = GuestKeyMap.qcode(forKeyCode: Int(code)), !stopped else { return }
+        let events: [GuestInputEvent] = [.key(qcode: q, down: down)]
+        let name = "key:" + q
+        if !down { sendInput.yield(.release(button: name, events: events)); return }
+        guard let id = ((NSApp.keyWindow as? ZenWindow) ?? lastPressed)?.guestID, windows[id] != nil else { enqueue(events); return }
+        sendInput.yield(.press(id, button: name, events: events))
     }
 
     func modifiers(code: UInt16, flags: NSEvent.ModifierFlags) {
@@ -605,4 +1036,73 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         guard !stopped else { return }
         sendInput.yield(.releaseAll)
     }
+
+    // MARK: Developer switch (checks without UI automation)
+
+    /// Settings ▸ Developer ▸ Zen test script (`DeveloperSettings.zenTestScript`): drives Zen windows with synthetic events sent
+    /// through the windows as the mouse and keyboard would (window → view
+    /// → this session → agent and QMP), for the WP5.3 test script
+    /// (docs/testing/seamless.md). Steps separated by `;`:
+    /// `click:<title part>@x,y` clicks a window at a guest point relative to
+    /// its top-left (activating the app and the window as a real click does),
+    /// `type:<text>` types lowercase letters, digits and spaces into the key
+    /// window, `wait:<ms>`. Each step is logged.
+    func runTestScript(_ script: String) async {
+        try? await Task.sleep(for: .seconds(2))          // the snapshot and first frames
+        for step in script.split(separator: ";").map({ $0.trimmingCharacters(in: .whitespaces) }) where !stopped {
+            NSLog("Zen %@: script: %@", vm, step)
+            if step.hasPrefix("wait:"), let ms = Int(step.dropFirst(5)) {
+                try? await Task.sleep(for: .milliseconds(ms))
+            } else if step.hasPrefix("click:") {
+                let body = step.dropFirst(6)
+                guard let at = body.lastIndex(of: "@") else { continue }
+                let title = String(body[..<at])
+                let xy = body[body.index(after: at)...].split(separator: ",").compactMap { Double($0) }
+                guard xy.count == 2, let w = windows.values.first(where: { $0.info.title.localizedCaseInsensitiveContains(title) && $0.isVisible }) else {
+                    NSLog("Zen %@: script: no window like %@", vm, title)
+                    continue
+                }
+                let s = geometry.pointsPerPixel
+                let p = CGPoint(x: xy[0] * s, y: w.frame.height - xy[1] * s)
+                NSApp.activate()
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    if let e = NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                                                  pressure: type == .leftMouseDown ? 1 : 0) {
+                        w.sendEvent(e)
+                    }
+                    try? await Task.sleep(for: .milliseconds(60))
+                }
+            } else if step.hasPrefix("type:") {
+                guard let w = (NSApp.keyWindow as? ZenWindow) ?? lastPressed else { NSLog("Zen %@: script: no Zen window to type into", vm); continue }
+                // A window that never became key (the app launched in the
+                // background) has no first responder for key events yet.
+                if w.firstResponder !== w.view { w.makeFirstResponder(w.view) }
+                for ch in step.dropFirst(5) {
+                    guard let code = Self.testKeyCodes[ch] else { continue }
+                    for type in [NSEvent.EventType.keyDown, .keyUp] {
+                        if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
+                                                    context: nil, characters: String(ch), charactersIgnoringModifiers: String(ch),
+                                                    isARepeat: false, keyCode: UInt16(code)) {
+                            w.sendEvent(e)
+                        }
+                        try? await Task.sleep(for: .milliseconds(30))
+                    }
+                }
+            }
+        }
+        NSLog("Zen %@: script done", vm)
+    }
+
+    private static let testKeyCodes: [Character: Int] = {
+        var m: [Character: Int] = [" ": kVK_Space]
+        let letters: [Int] = [kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G, kVK_ANSI_H,
+                              kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N, kVK_ANSI_O, kVK_ANSI_P,
+                              kVK_ANSI_Q, kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U, kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X,
+                              kVK_ANSI_Y, kVK_ANSI_Z]
+        for (i, c) in "abcdefghijklmnopqrstuvwxyz".enumerated() { m[c] = letters[i] }
+        let digits: [Int] = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+        for (i, c) in "0123456789".enumerated() { m[c] = digits[i] }
+        return m
+    }()
 }

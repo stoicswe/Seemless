@@ -22,15 +22,18 @@ public struct ImageAssets: Sendable, Equatable {
     public static let wacosScript = "install-wacos.ps1"
     public func recipe(_ name: String) -> URL { root.appending(path: "recipes/\(name)", directoryHint: .isDirectory) }
 
-    /// `$SEEMLESS_IMAGE_ASSETS`, else `Contents/Resources/image` of the app
+    /// `explicit` (`seemlessctl --image-assets`), else `Contents/Resources/image` of the app
     /// bundle containing the running executable (release builds), else
     /// `image/` in the repository containing the running executable or the
-    /// current directory.
-    public static func locate(environment: [String: String] = ProcessInfo.processInfo.environment) -> ImageAssets? {
-        if let explicit = environment["SEEMLESS_IMAGE_ASSETS"], !explicit.isEmpty {
-            return ImageAssets(root: URL(filePath: explicit, directoryHint: .isDirectory))
+    /// current directory. Never reads the environment (docs/01 D17).
+    public static func locate(explicit: URL? = nil,
+                              executable: URL = URL(filePath: CommandLine.arguments.first ?? ""),
+                              currentDirectory: URL = URL(filePath: FileManager.default.currentDirectoryPath,
+                                                          directoryHint: .isDirectory)) -> ImageAssets? {
+        if let explicit {
+            return ImageAssets(root: explicit)
         }
-        let exeDir = URL(filePath: CommandLine.arguments.first ?? "").resolvingSymlinksInPath().deletingLastPathComponent()
+        let exeDir = executable.resolvingSymlinksInPath().deletingLastPathComponent()
         let contents = exeDir.deletingLastPathComponent()
         if contents.lastPathComponent == "Contents" {
             let bundled = ImageAssets(root: contents.appending(path: "Resources/image", directoryHint: .isDirectory))
@@ -38,11 +41,7 @@ public struct ImageAssets: Sendable, Equatable {
                 return bundled
             }
         }
-        let starts = [
-            exeDir,
-            URL(filePath: FileManager.default.currentDirectoryPath, directoryHint: .isDirectory),
-        ]
-        for start in starts {
+        for start in [exeDir, currentDirectory] {
             var dir = start
             for _ in 0..<8 {
                 let candidate = ImageAssets(root: dir.appending(path: "image", directoryHint: .isDirectory))

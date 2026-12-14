@@ -154,6 +154,20 @@ public enum GuestKeyMap {
         if q == "caps_lock" { return [.key(qcode: q, down: true), .key(qcode: q, down: false)] }
         return [.key(qcode: q, down: flags & mask != 0)]
     }
+
+    /// Key events that make the guest's held modifiers match the Mac's
+    /// (`flags`: raw `modifierFlags`). Modifier changes made while no Zen
+    /// window was key never reach the guest: Shift held while clicking into
+    /// Zen would otherwise be missing, and one released elsewhere stuck
+    /// (docs/05 "Input model", stuck keys). Caps Lock is a lock, not a held
+    /// key, and is left alone.
+    public static func modifierSync(flags: UInt, held: Set<String>) -> [GuestInputEvent] {
+        deviceFlag.keys.sorted().compactMap { q -> GuestInputEvent? in
+            guard q != "caps_lock", let mask = deviceFlag[q] else { return nil }
+            let down = flags & mask != 0
+            return down == held.contains(q) ? nil : .key(qcode: q, down: down)
+        }
+    }
 }
 
 /// Sends input over a QMP connection (the VM's control socket).
@@ -162,20 +176,36 @@ public actor GuestInput {
     /// Keys currently held, released on `releaseAll` (focus loss: docs/05
     /// "Mac → Windows focus loss" — no stuck modifiers in the guest).
     private var held: Set<String> = []
+    /// Mouse buttons currently pressed, released on `releaseAll` too: a
+    /// press whose release went elsewhere (window closed under the pointer,
+    /// focus moved mid-drag) would otherwise leave Windows dragging.
+    private var heldButtons: Set<String> = []
 
     public init(qmp: QMPClient) { self.qmp = qmp }
 
     public func send(_ events: [GuestInputEvent]) async {
         guard !events.isEmpty else { return }
         for e in events {
-            if case .key(let q, let down) = e { if down { held.insert(q) } else { held.remove(q) } }
+            switch e {
+            case .key(let q, let down): if down { held.insert(q) } else { held.remove(q) }
+            case .button(let b, let down) where !b.hasPrefix("wheel-"):
+                if down { heldButtons.insert(b) } else { heldButtons.remove(b) }
+            default: break
+            }
         }
         _ = try? await qmp.execute("input-send-event", arguments: ["events": .array(events.flatMap(\.qmp))])
     }
 
     public func releaseAll() async {
-        let keys = held
-        held = []
-        await send(keys.sorted().map { .key(qcode: $0, down: false) })
+        let keys = held, buttons = heldButtons
+        await send(buttons.sorted().map { .button($0, down: false) } + keys.sorted().map { .key(qcode: $0, down: false) })
     }
+
+    /// Brings the guest's modifiers in line with the Mac's (`GuestKeyMap.modifierSync`).
+    public func syncModifiers(flags: UInt) async {
+        await send(GuestKeyMap.modifierSync(flags: flags, held: held))
+    }
+
+    /// The keys and buttons the guest holds now (tests, diagnostics).
+    public var holding: (keys: Set<String>, buttons: Set<String>) { (held, heldButtons) }
 }

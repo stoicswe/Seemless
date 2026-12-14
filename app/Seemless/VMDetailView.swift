@@ -19,6 +19,7 @@ struct VMDetailView: View {
                 if let build = model.builds[name] {
                     BuildSection(name: name, progress: build)
                 }
+                ProgramsSection(item: item)
                 HStack(alignment: .top, spacing: 18) {
                     HardwareSection(item: item) { editing = true }
                     BootSection(item: item) { editing = true }
@@ -225,7 +226,8 @@ private struct HardwareSection: View {
                     ProgressView(value: min(1, Double(disk.actualSize) / Double(max(disk.virtualSize, 1))))
                         .tint(.accentColor)
                 }
-                InfoRow("Graphics", Format.graphics(c.graphicsBackend))
+                InfoRow("Graphics", Format.graphics(c.graphicsBackend)
+                        + (c.graphicsBackend == .dxmt ? " · D3D12 on \(Format.d3d12Submission(c.d3d12Submission))" : ""))
                 InfoRow("Network") {
                     Text(c.isQuarantined && !c.allows(.network)
                          ? "Off (quarantined)"

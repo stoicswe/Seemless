@@ -12,6 +12,10 @@
 #   - dylib install names are @rpath/<leaf>;
 #   - no load command or rpath names build/prefix, the repository, a home
 #     directory or Homebrew.
+# It also fails if the bundle carries Windows guest drivers (any .inf, .sys
+# or .cat, or Contents/Resources/guest-drivers): the app downloads UTM's
+# signed driver release on the user's Mac and never redistributes it (owner
+# decision Q13, docs/10).
 # Prints one line per file and a summary; exits 1 on any failure.
 #
 # --allow-newer-minos reports a too-new minimum macOS as a warning instead
@@ -84,6 +88,12 @@ while IFS= read -r -d '' f; do
     esac
   done < <(otool -l "$f")
 done < <(find "$app" -type f -print0 | sort -z)
+
+echo "guest drivers (Q13: downloaded on the user's Mac, never bundled)"
+[[ -e "$contents/Resources/guest-drivers" ]] && problem "Contents/Resources/guest-drivers is present"
+while IFS= read -r -d '' f; do
+  problem "Windows driver file in the bundle: ${f#"$app"/}"
+done < <(find "$app" -type f \( -iname '*.inf' -o -iname '*.sys' -o -iname '*.cat' \) -print0 | sort -z)
 
 echo "audit: $files Mach-O files, $fail problems, $warn warnings"
 if [[ $warn -gt 0 ]]; then echo "audit: NOT RELEASABLE: $warn files need a newer macOS than $minos_limit"; fi

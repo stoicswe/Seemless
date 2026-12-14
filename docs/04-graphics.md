@@ -154,13 +154,27 @@ Bring-up ladder, each rung a work package. Host and guest tests for rungs
 1–3: `scripts/d3d12-host/` and `guest/tools/d3d12test/` (WP7.5; results in
 `docs/spikes/WP7.5-d3d12-host-backend.md`). State on 2026-11-24 with
 upstream's driver: rungs 1–3 pass in the guest with DXBC shaders, rung 3's
-frame byte-identical to the host. **DXIL is refused in the guest:** Triton
-advertises SM 6.x only for a capset with `CAP_DXIL`, which Neptune sets for
-D3DMetal and not for DXMT, and forcing the bit makes Triton also claim
-pipeline level 12_1, which our host does not back (device creation fails).
-Triton also derives FL 12_0 and tiled tier 2 by itself while the host
-device is FL 11_0, tier 0. Both need a guest-driver change (WP4.6) or more
-host features; rung 4 needs Metal-backed shared textures for vkd3d-proton.
+frame byte-identical to the host. **DXIL works in the guest since
+2026-12-13 (WP7.6 note, run 5), with no guest-driver change:** Triton
+advertises SM 6.x only for a capset with `CAP_DXIL` (Neptune sets it for
+D3DMetal only, so `NPT_CAPSET_CAPS=0xf7` for now), and Windows' runtime
+then refuses a DXIL driver that lists only SM 5.1 + 6.0. With
+`VKD3D_SHADER_MODEL=6_6` the device is FL 12_1 / SM 6.6 and rung 3 with
+DXIL equals the host reference. That shader model is over-claimed (the
+host executes 6.0); making it honest is host work. Triton labels FL 12_1,
+tiled tier 2 (committed-backing shim) and conservative raster tier 1
+whatever the host has, and caps SM at 6.6 (6.7+ is a guest-driver change).
+Rung 4 needs Metal-backed shared textures for vkd3d-proton.
+**Route decided (owner, 2026-12-13, D3c):** a native Metal 4 backend built
+from DXMT's D3D12 with Apple's Metal Shader Converter for DXIL (WP7.10);
+vkd3d-proton stays as the reference backend. Note:
+`docs/spikes/WP7.6-d3d12-metal4.md`.
+**DXMT in the guest (WP7.10b part 1, 2026-12-14):** with the DXMT
+umbrella as D3D11, DXGI and D3D12, plus `patches/virglrenderer/0002`, Neptune
+claims DXIL because the library reports SM ≥ 6.1. 6.1 is the runtime's
+bisected minimum, and airconv meets it honestly. Rungs 1–3 pass in the
+guest, DXBC and DXIL equal to the host reference, with no
+`NPT_CAPSET_CAPS` or shader-model override. Note §8.
 
 1. Driver loads; `D3D12CreateDevice` succeeds; `dxdiag` reports feature level.
 2. Clear a render target and read it back (no presentation).

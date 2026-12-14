@@ -22,6 +22,19 @@ public struct GuestRect: Sendable, Equatable, CustomStringConvertible {
     public var description: String { "\(width)x\(height)+\(x)+\(y)" }
 }
 
+extension ZenWindowInfo {
+    /// One line for `seemlessctl agent windows`: id, kind, state, the
+    /// rectangle as reported, whether Zen shows it (`*`), owner, app, title.
+    public var summary: String {
+        let kind = String(describing: kind).replacingOccurrences(of: "Kind", with: "")
+        let app = appKey.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map(String.init) ?? appKey
+        var line = "\(isMirrored ? "*" : " ") \(id) \(kind) \(state) \(fullRect)"
+        if ownerID != 0 { line += " owner=\(ownerID)" }
+        line += " \(app.isEmpty ? "?" : app) \"\(title)\""
+        return line
+    }
+}
+
 /// One guest window as the host keeps it: everything validated, because the
 /// guest is untrusted (docs/06 "Host-side validation rules").
 public struct ZenWindowInfo: Sendable, Equatable {
@@ -76,11 +89,13 @@ extension ZenWindowInfo {
 ///
 /// Fires only after open app windows went from some to none and stayed
 /// none for `delay` (an app that swaps a splash screen for its main window
-/// must not flip to the desktop and back). Starting with no windows never
-/// fires. Agent loss, VM stop and Exit Zen end the session instead, so
+/// must not flip to the desktop and back; 1 s, owner 2026-12-13, so a
+/// program that closes one window and opens the next, such as Run → Notepad
+/// or an installer's steps, stays in Zen). Starting with no windows fires
+/// only through `firstSnapshot`. Agent loss, VM stop and Exit Zen end the session instead, so
 /// they never reach here. Pure logic: the session feeds it and runs the timer.
 public struct ZenLastWindowWatch: Sendable, Equatable {
-    public static let defaultDelay = 0.3
+    public static let defaultDelay = 1.0
     public let delay: Double
     /// Some app window has been open since the start (or the last reset).
     public private(set) var sawWindows = false
@@ -107,6 +122,14 @@ public struct ZenLastWindowWatch: Sendable, Equatable {
         return .checkAfter(delay)
     }
 
+    /// The agent's first snapshot: entering Zen with no program open shows
+    /// the desktop too (owner, 2026-12-13), after the same `delay`, and the
+    /// desktop window then waits for a program (`ZenReturnWatch`).
+    public mutating func firstSnapshot(hasOpenWindows: Bool, now: Double) -> Action {
+        if !hasOpenWindows { sawWindows = true }
+        return update(hasOpenWindows: hasOpenWindows, now: now)
+    }
+
     /// At the timer: true if the set is still empty and has been for `delay`.
     public func shouldSwitch(hasOpenWindows: Bool, now: Double) -> Bool {
         guard !hasOpenWindows, let since = emptySince else { return false }
@@ -117,6 +140,74 @@ public struct ZenLastWindowWatch: Sendable, Equatable {
     public mutating func reset() {
         sawWindows = false
         emptySince = nil
+    }
+}
+
+/// The host's idea of the guest's stacking order, front first. Tier 2 crops
+/// one shared guest screen, so a window covered by another in Windows would
+/// show the other's pixels (testing 2026-12-13 on an 800x600 guest: Notepad
+/// and Explorer overlapped, each Zen window showed the same program, and
+/// clicks reached the front one). The host raises a window in the guest
+/// before sending it a click (`PointerFocus`) and keeps a covered window's
+/// last picture. The agent sends no z-order changes, so this follows the
+/// snapshot (back to front), new windows (on top) and the host's raises;
+/// changes made inside Windows (Alt+Tab there) are not seen.
+public struct ZenGuestStack: Sendable, Equatable {
+    public private(set) var frontFirst: [UInt64] = []
+
+    public init() {}
+
+    public var front: UInt64? { frontFirst.first }
+
+    /// A snapshot: its windows in back-to-front order.
+    public mutating func reset(backToFront: [UInt64]) { frontFirst = backToFront.reversed() }
+
+    /// A new window, or one raised by the host: now on top.
+    public mutating func raise(_ id: UInt64) {
+        frontFirst.removeAll { $0 == id }
+        frontFirst.insert(id, at: 0)
+    }
+
+    public mutating func remove(_ id: UInt64) { frontFirst.removeAll { $0 == id } }
+
+    /// True when a shown window above `id` overlaps it in the guest. `shown`
+    /// holds the guest rectangles of windows on screen (not minimised).
+    public func isCovered(_ id: UInt64, shown: [UInt64: GuestRect]) -> Bool {
+        guard let mine = shown[id] else { return false }
+        for above in frontFirst {
+            if above == id { return false }
+            if let r = shown[above], !r.intersection(mine).isEmpty { return true }
+        }
+        return false
+    }
+}
+
+/// When to go back to Zen from the desktop window it handed over to: a
+/// program opened in the guest (owner, 2026-12-13: "Zen mode (if enabled)"
+/// stays on; the desktop is shown only while no program window is open).
+/// Fires once app windows have been open for `delay`, so a splash screen
+/// that closes at once does not flip the view. Pure logic: the watcher
+/// feeds it and runs the timer.
+public struct ZenReturnWatch: Sendable, Equatable {
+    public static let defaultDelay = 0.5
+    public let delay: Double
+    /// When app windows appeared, while a return is pending.
+    public private(set) var openSince: Double?
+
+    public init(delay: Double = Self.defaultDelay) { self.delay = delay }
+
+    /// Call after every change to the window model.
+    public mutating func update(hasOpenWindows: Bool, now: Double) -> ZenLastWindowWatch.Action {
+        guard hasOpenWindows else { openSince = nil; return .none }
+        guard openSince == nil else { return .none }
+        openSince = now
+        return .checkAfter(delay)
+    }
+
+    /// At the timer: true if app windows are still open and have been for `delay`.
+    public func shouldReturn(hasOpenWindows: Bool, now: Double) -> Bool {
+        guard hasOpenWindows, let since = openSince else { return false }
+        return now - since >= delay - 1e-9
     }
 }
 

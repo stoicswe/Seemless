@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import IOSurface
 import SeemlessKit
 
 @main
@@ -9,7 +10,7 @@ struct SeemlessCtl: AsyncParsableCommand {
         abstract: "Headless control of the Seemless Windows runtime.",
         version: Seemless.version,
         subcommands: [VMCommand.self, ImageCommand.self, DiskCommand.self, StackCommand.self, AgentCommand.self, ToolsCommand.self,
-                      MockAgentCommand.self, ScreenshotCommand.self, DisplayCommand.self, Paths.self]
+                      MockAgentCommand.self, ScreenshotCommand.self, DisplayCommand.self, BenchCommand.self, DriversCommand.self, ZenCommand.self, DeveloperCommand.self, Paths.self]
     )
 }
 
@@ -21,14 +22,14 @@ struct VMSelection: ParsableArguments {
     @Option(name: .long, help: ArgumentHelp("Storage root (default: ~/Library/Application Support/Seemless).", valueName: "dir"))
     var root: String?
 
+    @OptionGroup var stackLocation: StackLocation
+
     var layout: StorageLayout {
         root.map { StorageLayout(root: URL(filePath: $0, directoryHint: .isDirectory)) } ?? .default
     }
 
     func stack() throws -> HostStack {
-        guard let stack = HostStack.locate() else {
-            throw ValidationError("host stack not found: set SEEMLESS_PREFIX or run scripts/build-deps.sh all")
-        }
+        let stack = try stackLocation.locate()
         let missing = stack.missingFiles()
         guard missing.isEmpty else { throw ValidationError("host stack incomplete, missing: \(missing.joined(separator: ", "))") }
         return stack
@@ -44,6 +45,40 @@ struct VMSelection: ParsableArguments {
 
     func requireStopped() throws {
         if VMRemote.attach(files) != nil { throw ValidationError("VM '\(name)' is running; stop it first") }
+    }
+}
+
+/// `--prefix`: where the host stack (QEMU, swtpm, firmware) lives. Replaces
+/// the old `SEEMLESS_PREFIX` variable: nothing is read from the environment
+/// (docs/01 D17).
+struct StackLocation: ParsableArguments {
+    @Option(help: ArgumentHelp("Host stack prefix (QEMU, swtpm, firmware). Default: the app bundle's, else build/prefix in the repository.",
+                               valueName: "dir"))
+    var prefix: String?
+
+    func locate() throws -> HostStack {
+        guard let stack = HostStack.locate(explicit: prefix.map { URL(filePath: $0, directoryHint: .isDirectory) }) else {
+            throw ValidationError("host stack not found: pass --prefix <dir> or run scripts/build-deps.sh all")
+        }
+        return stack
+    }
+}
+
+/// `--image-assets`: the image/ folder (unattend, recipes, WinPE scripts).
+/// Replaces `SEEMLESS_IMAGE_ASSETS` (D17).
+struct ImageAssetsLocation: ParsableArguments {
+    @Option(help: ArgumentHelp("Image assets folder (unattend, recipes, WinPE scripts). Default: the app bundle's, else image/ in the repository.",
+                               valueName: "dir"))
+    var imageAssets: String?
+
+    /// nil when nothing is found (callers that can do without it).
+    var found: ImageAssets? { ImageAssets.locate(explicit: imageAssets.map { URL(filePath: $0, directoryHint: .isDirectory) }) }
+
+    func resolve() throws -> ImageAssets {
+        guard let a = found else {
+            throw ValidationError("image assets not found: pass --image-assets <dir> or run from the repository")
+        }
+        return a
     }
 }
 
@@ -69,7 +104,7 @@ struct AgentTarget: ParsableArguments {
         }
         var options = AgentClient.Options(capabilities: [AgentHandshake.Capability.core, AgentHandshake.Capability.system,
                                                          AgentHandshake.Capability.windows, AgentHandshake.Capability.apps,
-                                                         AgentHandshake.Capability.clipboard])
+                                                         AgentHandshake.Capability.clipboard, AgentHandshake.Capability.atlas])
         options.helloTimeout = .milliseconds(Int(timeout * 1000))
         return try await AgentClient.connect(socket: url, options: options, connectTimeout: .seconds(2))
     }
@@ -79,7 +114,7 @@ struct AgentCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "agent",
         abstract: "Talk to the guest agent (docs/06).",
-        subcommands: [Hello.self, Info.self, Sync.self, Shutdown.self])
+        subcommands: [Hello.self, Info.self, Windows.self, Atlas.self, HitTest.self, Icon.self, Programs.self, Activate.self, Deactivate.self, Sync.self, Shutdown.self])
 
     struct Hello: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Exchange Hello and print what was negotiated.")
@@ -107,6 +142,367 @@ struct AgentCommand: AsyncParsableCommand {
             for d in info.driverVersions { print("driver:   \(d.name) \(d.version)") }
         }
     }
+
+    struct HitTest: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "hittest",
+            abstract: "Ask the guest what part of a window is at a guest screen point (WM_NCHITTEST code; 1 client, 2 caption).")
+        @OptionGroup var target: AgentTarget
+        @Option(help: "Window id, as `agent windows` prints it.") var id: UInt64
+        @Argument(help: "Guest screen x, then y (pixels).") var point: [Int32]
+
+        func validate() throws {
+            guard point.count == 2 else { throw ValidationError("give x and y") }
+        }
+
+        func run() async throws {
+            let client = try await target.connect()
+            defer { Task { await client.close() } }
+            let reply = try await client.request(.hitTest(.with {
+                $0.id = id
+                $0.point = .with { $0.x = point[0]; $0.y = point[1] }
+            }))
+            guard case .hitTestResult(let r)? = reply.body else { throw ValidationError("unexpected reply") }
+            print("\(r.code) \(ZenHitArea(hitTestCode: r.code))")
+        }
+    }
+
+    struct Icon: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Fetch a window's program icon (GetIcon, WP6.8b), check it as app hosts do, and save it as a PNG.",
+            discussion: "Prints the app key, the Mac name its host gets, and the PNG's size. While this runs it holds the VM's agent channel.")
+        @OptionGroup var target: AgentTarget
+        @Option(help: "Window id, as `agent windows` prints it.") var id: UInt64
+        @Option(help: "32, 64 or 256 pixels.") var size: UInt32 = AppHostIcon.requestSize
+        @Option(help: "Where to save the PNG (optional).") var out: String?
+
+        func run() async throws {
+            let client = try await target.connect()
+            defer { Task { await client.close() } }
+            // The snapshot that follows Hello; the stream keeps running (ending it closes the client).
+            let (snapshots, found) = AsyncStream.makeStream(of: ZenWindowModel.self)
+            let reader = Task {
+                var model = ZenWindowModel(bounds: GuestRect(x: -65_536, y: -65_536, width: 131_072, height: 131_072))
+                for await env in client.events {
+                    guard let body = env.body else { continue }
+                    _ = model.apply(body)
+                    if case .windowSnapshot = body { found.yield(model) }
+                }
+                found.finish()
+            }
+            defer { reader.cancel() }
+            let timer = Task { try? await Task.sleep(for: .seconds(5)); found.finish() }
+            var first: ZenWindowModel?
+            for await m in snapshots { first = m; break }
+            timer.cancel()
+            guard let model = first else { throw ValidationError("no WindowSnapshot within 5 s") }
+            guard let w = model.windows[id] else { throw ValidationError("no window \(id) in the snapshot") }
+            guard w.iconID != 0 else { throw ValidationError("window \(id) has no icon id") }
+            let reply = try await client.request(.getIcon(.with { $0.iconID = w.iconID; $0.size = size }), timeout: .seconds(5))
+            guard case .iconImage(let icon)? = reply.body, icon.iconID == w.iconID else { throw ValidationError("unexpected reply \(reply.bodyName)") }
+            let image = try AppHostIcon.decode(png: icon.png)
+            print("\(w.appKey) -> \"\(AppHostIdentity.displayName(forAppKey: w.appKey))\": \(image.width)x\(image.height) PNG, \(icon.png.count) bytes")
+            if let out {
+                try icon.png.write(to: URL(fileURLWithPath: out))
+                print("saved \(out)")
+            }
+        }
+    }
+
+    struct Programs: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "List the Windows programs installed in the guest (ListApps, agent 0.0.13), or start one.",
+            discussion: """
+                Prints one line per program: S (Store app) or - , the icon id, the name and the agent's key. \
+                --launch takes a key or a name (case ignored) from the list. --icons fetches every icon, \
+                checks it as the app does, and saves it as <dir>/<icon id>.png. While this runs it holds the \
+                VM's agent channel.
+                """)
+        @OptionGroup var target: AgentTarget
+        @Option(help: "Start this program: its key or its name.") var launch: String?
+        @Option(help: "Save every program's icon into this folder.") var icons: String?
+        @Option(help: "Only programs whose name contains these words.") var search: String = ""
+
+        func run() async throws {
+            let client = try await target.connect()
+            defer { Task { await client.close() } }
+            guard let n = await client.negotiated, n.capabilities.contains(AgentHandshake.Capability.apps) else {
+                throw ValidationError("the agent does not offer apps.v1 (no session agent signed in, or tools older than 0.0.13)")
+            }
+            let start = ContinuousClock.now
+            let (all, rejected) = try await GuestPrograms.list(client)
+            let took = ContinuousClock.now - start
+            let programs = GuestPrograms.filter(all, query: search)
+            if let launch {
+                let wanted = programs.first { $0.key == launch }
+                    ?? programs.first { $0.key.caseInsensitiveCompare(launch) == .orderedSame || $0.name.caseInsensitiveCompare(launch) == .orderedSame }
+                guard let p = wanted else { throw ValidationError("no program \"\(launch)\" in the list") }
+                let t0 = ContinuousClock.now
+                try await GuestPrograms.launch(client, key: p.key)
+                print("launched \(p.name) (\(p.key)) in \((ContinuousClock.now - t0).formatted(.units(allowed: [.milliseconds])))")
+                return
+            }
+            for p in programs {
+                print("\(p.isStoreApp ? "S" : "-") \(String(format: "%016llx", p.iconID))  \(p.name)  [\(p.key)]")
+            }
+            print("\(programs.count) of \(all.count) programs in \(took.formatted(.units(allowed: [.milliseconds])))\(rejected > 0 ? "; rejected by host validation: \(rejected)" : "")")
+            guard let icons else { return }
+            let cache = GuestProgramIconCache(directory: URL(fileURLWithPath: icons))
+            var ok = 0
+            var failed: [String] = []
+            let t0 = ContinuousClock.now
+            for p in programs where p.iconID != 0 {
+                do {
+                    try cache.store(try await GuestPrograms.iconPNG(client, iconID: p.iconID), for: p.iconID)
+                    ok += 1
+                } catch {
+                    failed.append("\(p.name): \(error)")
+                }
+            }
+            print("icons: \(ok) saved, \(failed.count) failed in \((ContinuousClock.now - t0).formatted(.units(allowed: [.milliseconds]))) -> \(cache.directory.path(percentEncoded: false))")
+            for f in failed.prefix(20) { print("  \(f)") }
+        }
+    }
+
+    struct Activate: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Make a window the guest's foreground window (Activate, WP5.3), as Zen does before a click.",
+            discussion: "Prints the time the agent took. The agent's log (%LOCALAPPDATA%\\Seemless\\logs\\agent.log) names the method that worked.")
+        @OptionGroup var target: AgentTarget
+        @Option(help: "Window id, as `agent windows` prints it.") var id: UInt64
+
+        func run() async throws {
+            let client = try await target.connect()
+            defer { Task { await client.close() } }
+            let start = ContinuousClock.now
+            let reply = try await client.request(.activate(.with { $0.id = id }), timeout: .seconds(2))
+            let took = ContinuousClock.now - start
+            guard case .activated(let a)? = reply.body else { throw ValidationError("unexpected reply \(reply.bodyName)") }
+            print("activated \(a.id) in \(took.formatted(.units(allowed: [.milliseconds])))")
+        }
+    }
+
+    struct Deactivate: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Move the guest's foreground to the agent's hidden window (Deactivate, WP5.3), as Zen does when a Mac app takes focus.")
+        @OptionGroup var target: AgentTarget
+
+        func run() async throws {
+            let client = try await target.connect()
+            defer { Task { await client.close() } }
+            _ = try await client.request(.deactivate(Seemless_V1_Deactivate()), timeout: .seconds(2))
+            print("deactivated")
+        }
+    }
+
+    struct Windows: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Print the guest's window list (windows.v1, WP5.2), then follow changes.",
+            discussion: "Lines start with * for windows Zen shows as their own Mac window. While this runs it holds the VM's agent channel (Zen cannot connect).")
+        @OptionGroup var target: AgentTarget
+        @Option(help: "Seconds to keep printing changes after the snapshot (0: snapshot only).")
+        var follow: Double = 0
+
+        func run() async throws {
+            let client = try await target.connect()
+            defer { Task { await client.close() } }
+            guard let n = await client.negotiated, n.capabilities.contains(AgentHandshake.Capability.windows) else {
+                throw ValidationError("the agent does not offer windows.v1 (no session agent signed in, or tools older than 0.0.5)")
+            }
+            // Wide bounds: print rectangles as reported, not clipped.
+            var model = ZenWindowModel(bounds: GuestRect(x: -65_536, y: -65_536, width: 131_072, height: 131_072))
+            var gotSnapshot = false
+            // Closing the client ends `events`: 5 s for the snapshot, then `follow`.
+            let total = Duration.milliseconds(Int((5 + max(0, follow)) * 1000))
+            let timer = Task { try? await Task.sleep(for: total); await client.close() }
+            defer { timer.cancel() }
+            var snapshotAt: ContinuousClock.Instant?
+            for await env in client.events {
+                guard let body = env.body else { continue }
+                if let at = snapshotAt, ContinuousClock.now - at > .milliseconds(Int(follow * 1000)) { break }
+                let changes = model.apply(body)
+                if case .windowSnapshot = body {
+                    gotSnapshot = true
+                    snapshotAt = .now
+                    print("snapshot: \(model.order.count) windows (back to front)")
+                    for id in model.order { if let w = model.windows[id] { print(w.summary) } }
+                    if follow <= 0 { break }
+                    continue
+                }
+                for c in changes {
+                    switch c {
+                    case .added(let w): print("+ \(w.summary)")
+                    case .updated(let w): print("~ \(w.summary)")
+                    case .removed(let id): print("- \(id)")
+                    }
+                }
+                if case .fullscreenState(let f) = body { print("fullscreen: \(f.id)") }
+                if case .foregroundChanged(let f) = body { print("foreground: \(f.id == 0 ? "none of ours" : String(f.id))") }
+                if case .cursorShape(let c) = body { print("cursor: \(c.kind)") }
+            }
+            if !gotSnapshot { throw ValidationError("no WindowSnapshot within 5 s") }
+            if model.rejected > 0 { print("rejected by host validation: \(model.rejected)") }
+        }
+    }
+
+    struct Atlas: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Turn the guest's atlas overlay on for a while and print its layout (atlas.v1, WP5.4).",
+            discussion: "Holds the atlas lease like Zen does (SetAtlas every 2 s), prints each AtlasFrame as the host validates it (ZenAtlas), then turns the overlay off. Take a `seemlessctl screenshot` meanwhile to see the atlas. Holds the VM's agent channel while it runs.")
+        @OptionGroup var target: AgentTarget
+        @Option(help: "Seconds to keep the overlay up.")
+        var seconds: Double = 10
+        @Option(help: ArgumentHelp("Resize a guest window meanwhile: `ID:WxH@SECONDS` (SetWindowRect, keeps its position). Repeatable.", valueName: "spec"))
+        var resize: [String] = []
+        @Flag(help: "Read the VM's exported display and check, in every frame, what each listed slot holds (five points across its middle; ZenAtlasProbe). Needs `vm run --export-display`.")
+        var checkPixels = false
+
+        struct ResizeStep { var id: UInt64; var width: Int32; var height: Int32; var at: Double }
+
+        func steps() throws -> [ResizeStep] {
+            try resize.map { spec in
+                let parts = spec.split(whereSeparator: { ":x@".contains($0) }).map(String.init)
+                guard parts.count == 4, let id = UInt64(parts[0]), let w = Int32(parts[1]), let h = Int32(parts[2]), let t = Double(parts[3]), w > 0, h > 0, t >= 0 else {
+                    throw ValidationError("--resize wants ID:WxH@SECONDS, got \(spec)")
+                }
+                return ResizeStep(id: id, width: w, height: h, at: t)
+            }
+        }
+
+        /// State shared by the event printer and the pixel checker.
+        final class Shared: @unchecked Sendable {
+            private let lock = NSLock()
+            private var model = ZenWindowModel(bounds: GuestRect(x: -65_536, y: -65_536, width: 131_072, height: 131_072))
+            private var atlas = ZenAtlas()
+            /// Per window: reading → display frames.
+            private var readings: [UInt64: [String: Int]] = [:]
+            private var odd: [String] = []
+            private var frames = 0
+
+            /// Applies one agent event; returns the lines to print.
+            func apply(_ body: Seemless_V1_Envelope.OneOf_Body, at t: Double) -> [String] {
+                lock.lock(); defer { lock.unlock() }
+                _ = model.apply(body)
+                guard case .atlasFrame(let f) = body else { return [] }
+                do {
+                    try atlas.apply(f)
+                } catch {
+                    return ["AtlasFrame \(f.serial) refused: \(error)"]
+                }
+                var lines = [String(format: "%6.2f s  ", t) + "AtlasFrame \(f.serial): \(atlas.shown ? "shown" : "hidden") \(atlas.width)x\(atlas.height), \(atlas.slots.count) slot(s)"
+                    + (atlas.dropped.isEmpty ? "" : ", dropped \(atlas.dropped.sorted())")]
+                for (id, sl) in atlas.slots.sorted(by: { $0.key < $1.key }) {
+                    lines.append("    \(id) \"\(model.windows[id]?.title ?? "?")\": slot \(sl.rect), content \(sl.contentWidth)x\(sl.contentHeight)")
+                }
+                return lines
+            }
+
+            func window(_ id: UInt64) -> ZenWindowInfo? {
+                lock.lock(); defer { lock.unlock() }
+                return model.windows[id]
+            }
+
+            /// Reads every listed slot in one display frame.
+            func check(_ frame: DisplayFrame, at t: Double) {
+                let s = frame.surface
+                IOSurfaceLock(s, .readOnly, nil)
+                defer { IOSurfaceUnlock(s, .readOnly, nil) }
+                let base = IOSurfaceGetBaseAddress(s).assumingMemoryBound(to: UInt8.self)
+                let bpr = IOSurfaceGetBytesPerRow(s), w = IOSurfaceGetWidth(s), h = IOSurfaceGetHeight(s)
+                lock.lock(); defer { lock.unlock() }
+                guard atlas.shown else { return }
+                frames += 1
+                for (id, slot) in atlas.slots {
+                    let names = ZenAtlasProbe.points(slot).map { p -> String in
+                        guard p.x >= 0, p.y >= 0, p.x < w, p.y < h else { return "outside" }
+                        let px = base + p.y * bpr + p.x * 4  // BGRA
+                        return ZenAtlasProbe.name(r: px[2], g: px[1], b: px[0])
+                    }
+                    let r = ZenAtlasProbe.reading(names)
+                    readings[id, default: [:]][r, default: 0] += 1
+                    if odd.count < 20, let common = readings[id]?.max(by: { $0.value < $1.value })?.key, r != common {
+                        odd.append(String(format: "%6.2f s  ", t) + "frame \(frame.serial): window \(id) read \(r) \(names) at slot \(slot.rect)")
+                    }
+                }
+            }
+
+            func summary() -> [String] {
+                lock.lock(); defer { lock.unlock() }
+                var lines = ["pixel check: \(frames) display frames with the atlas shown"]
+                for (id, r) in readings.sorted(by: { $0.key < $1.key }) {
+                    lines.append("    \(id) \"\(model.windows[id]?.title ?? "?")\": " + r.sorted(by: { $0.value > $1.value }).map { "\($0.key) \($0.value)" }.joined(separator: ", "))
+                }
+                return lines + odd.map { "    odd: " + $0 }
+            }
+        }
+
+        func run() async throws {
+            let resizeSteps = try steps()
+            let display: DisplayClient? = checkPixels ? try DisplayClient(run: target.vm.remote().record.run) : nil
+            let client = try await target.connect()
+            guard let n = await client.negotiated, n.has(AgentHandshake.Capability.atlas) else {
+                await client.close()
+                throw ValidationError("the agent does not offer atlas.v1 (tools older than 0.0.9)")
+            }
+            let shared = Shared()
+            let lease = Task {
+                while !Task.isCancelled {
+                    do { _ = try await client.request(.setAtlas(.with { $0.enabled = true }), timeout: .seconds(2)) } catch {
+                        print("SetAtlas: \(error)")
+                    }
+                    try? await Task.sleep(for: ZenAtlasLease.renew)
+                }
+            }
+            let start = ContinuousClock.now
+            @Sendable func elapsed() -> Double {
+                let d = (ContinuousClock.now - start).components
+                return Double(d.seconds) + Double(d.attoseconds) / 1e18
+            }
+            let printer = Task {
+                for await env in client.events {
+                    guard let body = env.body else { continue }
+                    for line in shared.apply(body, at: elapsed()) { print(line) }
+                }
+            }
+            let resizer = Task {
+                for step in resizeSteps.sorted(by: { $0.at < $1.at }) {
+                    let wait = step.at - elapsed()
+                    if wait > 0 { try? await Task.sleep(for: .milliseconds(Int(wait * 1000))) }
+                    if Task.isCancelled { return }
+                    guard let info = shared.window(step.id) else { print("resize: no window \(step.id)"); continue }
+                    print(String(format: "%6.2f s  ", elapsed()) + "SetWindowRect \(step.id) → \(step.width)x\(step.height)")
+                    do {
+                        let reply = try await client.request(.setWindowRect(.with {
+                            $0.id = step.id
+                            $0.rect = .with { $0.x = Int32(info.fullRect.x); $0.y = Int32(info.fullRect.y); $0.width = UInt32(step.width); $0.height = UInt32(step.height) }
+                        }), timeout: .seconds(2))
+                        if case .ack? = reply.body {} else { print("    SetWindowRect reply: \(reply.bodyName)") }
+                    } catch {
+                        print("    SetWindowRect failed: \(error)")
+                    }
+                }
+            }
+            let checker = Task {
+                guard let display else { return }
+                var after: UInt64 = 0
+                while !Task.isCancelled {
+                    guard let frame = try? await display.nextFrame(head: 0, after: after, timeout: .seconds(2)) else { continue }
+                    after = frame.serial
+                    shared.check(frame, at: elapsed())
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
+            resizer.cancel()
+            checker.cancel()
+            lease.cancel()
+            _ = try? await client.request(.setAtlas(.with { $0.enabled = false }), timeout: .seconds(2))
+            try? await Task.sleep(for: .milliseconds(500))
+            printer.cancel()
+            await client.close()
+            display?.close()
+            if checkPixels { for line in shared.summary() { print(line) } }
+        }
+    }
 }
 
 // MARK: - tools
@@ -118,7 +514,7 @@ struct ToolsCommand: AsyncParsableCommand {
         subcommands: [Info.self, Update.self])
 
     struct ToolsLocation: ParsableArguments {
-        @Option(help: ArgumentHelp("Guest tools folder (agent/, seemless-tools.iso). Default: $SEEMLESS_GUEST_TOOLS, the app bundle's, or build/guest-tools.", valueName: "dir"))
+        @Option(help: ArgumentHelp("Guest tools folder (agent/, seemless-tools.iso). Default: the app bundle's, or build/guest-tools.", valueName: "dir"))
         var tools: String?
 
         func resolve() throws -> GuestTools {
@@ -312,6 +708,13 @@ struct VMCommand: AsyncParsableCommand {
         @Option(help: ArgumentHelp("Write the guest's serial port to this file.", valueName: "file")) var serialLog: String?
         @Flag(help: "Press Escape during boot to open the UEFI firmware menu.") var firmwareSetup = false
         @Flag(help: "Press Space during boot to answer \"Press any key to boot from CD\".") var cdPrompt = false
+        @Option(help: ArgumentHelp("Debugging: leave out parts of the agent link (repeatable).",
+                                   valueName: "part"))
+        var agentLinkSkip: [AgentLinkPart] = []
+
+        enum AgentLinkPart: String, ExpressibleByArgument, CaseIterable {
+            case all, time, hostinfo
+        }
 
         func validate() throws {
             if firmwareSetup && cdPrompt { throw ValidationError("--firmware-setup and --cd-prompt are exclusive") }
@@ -344,14 +747,13 @@ struct VMCommand: AsyncParsableCommand {
             print("QEMU pid \(await process.qemuPID ?? 0); QMP \(run.controlSocket.path(percentEncoded: false))")
             // Clock, appearance and the end of an offline first setup (WP4.4).
             var linkTask: Task<Void, Never>?
-            if config.allows(.agent), ProcessInfo.processInfo.environment["SEEMLESS_AGENT_LINK_SKIP"] != "all" {
+            if config.allows(.agent), !agentLinkSkip.contains(.all) {
                 let manager = VMManager(layout: vm.layout, stack: stack)
                 let name = vm.name
                 var c = AgentLink.Configuration(socket: run.agentSocket, finishSetupWhenSignedIn: config.offlineUntilSetupDone)
-                // Debugging switch: SEEMLESS_AGENT_LINK_SKIP=time,hostinfo
-                let skip = ProcessInfo.processInfo.environment["SEEMLESS_AGENT_LINK_SKIP"] ?? ""
-                c.sendTime = !skip.contains("time")
-                c.sendHostInfo = !skip.contains("hostinfo")
+                // Debugging: --agent-link-skip time / hostinfo.
+                c.sendTime = !agentLinkSkip.contains(.time)
+                c.sendHostInfo = !agentLinkSkip.contains(.hostinfo)
                 c.keepRunning = { [weak process] in
                     guard let process else { return false }
                     switch await process.state { case .stopped, .crashed: return false; default: return true }
@@ -392,6 +794,8 @@ struct VMCommand: AsyncParsableCommand {
         @Option(help: "Disk size in GiB (grow only).") var disk: Int?
         @Option(help: "Network: user, vmnet-shared or none.") var network: String?
         @Option(help: "Graphics backend: dxmt or d3dmetal.") var graphics: String?
+        @Option(help: ArgumentHelp("Direct3D 12 submission with dxmt: metal4 (default) or metal3.", valueName: "api"))
+        var d3d12Submission: String?
         @Option(help: "Boot order: disk-first or removable-first.") var bootOrder: String?
         @Option(help: "TPM 2.0: on or off (Windows 11 needs it).") var tpm: String?
         @Option(help: "Seconds the firmware waits for a key (0-30).") var firmwareTimeout: Int?
@@ -412,6 +816,12 @@ struct VMCommand: AsyncParsableCommand {
             if let graphics {
                 guard let g = VMConfig.GraphicsBackend(rawValue: graphics) else { throw ValidationError("--graphics must be dxmt or d3dmetal") }
                 c.graphicsBackend = g
+            }
+            if let d3d12Submission {
+                guard let s = VMConfig.D3D12Submission(rawValue: d3d12Submission) else {
+                    throw ValidationError("--d3d12-submission must be metal4 or metal3")
+                }
+                c.d3d12Submission = s
             }
             if let bootOrder {
                 guard let o = VMConfig.BootSettings.Order(rawValue: bootOrder) else { throw ValidationError("--boot-order must be disk-first or removable-first") }
@@ -524,11 +934,12 @@ struct VMCommand: AsyncParsableCommand {
             in File Explorer (run "Enable automatic installs.cmd" on it once).
             """)
         @OptionGroup var vm: VMSelection
+        @OptionGroup var assets: ImageAssetsLocation
         @Argument(help: "Installer on the Mac.") var installer: String
         func run() async throws {
             let manager = VMManager(layout: vm.layout, stack: try vm.stack())
             let request = try await manager.launch(vm.name, installer: URL(filePath: installer).standardizedFileURL,
-                                                   assets: ImageAssets.locate())
+                                                   assets: assets.found)
             print("sent \(request.fileName) (request \(request.id.prefix(8)))")
         }
     }
@@ -733,13 +1144,6 @@ struct ImageCommand: AsyncParsableCommand {
         subcommands: [Inspect.self, Build.self, Payload.self, Result.self]
     )
 
-    static func assets() throws -> ImageAssets {
-        guard let a = ImageAssets.locate() else {
-            throw ValidationError("image assets not found: set SEEMLESS_IMAGE_ASSETS or run from the repository")
-        }
-        return a
-    }
-
     struct Inspect: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "List the editions on a Windows ISO and whether each is supported.")
         @Argument(help: "Windows 11 ARM64 ISO.") var iso: String
@@ -777,6 +1181,7 @@ struct ImageCommand: AsyncParsableCommand {
             """
         )
         @OptionGroup var vm: VMSelection
+        @OptionGroup var assets: ImageAssetsLocation
         @Option(help: "Windows 11 ARM64 ISO.") var iso: String
         @Option(help: "Edition index from `image inspect` (default: Pro).") var edition: Int?
         @Option(help: "Windows account name.") var user = "Seemless"
@@ -827,7 +1232,7 @@ struct ImageCommand: AsyncParsableCommand {
             }
             try ImageBuilder.checkWacOS(request)
 
-            let builder = ImageBuilder(layout: vm.layout, stack: try vm.stack(), assets: try ImageCommand.assets())
+            let builder = ImageBuilder(layout: vm.layout, stack: try vm.stack(), assets: try assets.resolve())
             let report = try await builder.build(request) { line in
                 print("[\(Date().formatted(date: .omitted, time: .standard))] \(line)")
             }
@@ -849,11 +1254,12 @@ struct ImageCommand: AsyncParsableCommand {
         @Option(help: "Edition index.") var edition = 6
         @Option(help: "Recipe under image/recipes.") var recipe = "seemless-default"
         @Flag(name: .customLong("accept-windows-license"), help: "Same meaning as for `image build`.") var acceptLicense = false
+        @OptionGroup var assets: ImageAssetsLocation
         func run() async throws {
             let settings = SetupPayload.Settings(imageIndex: edition, password: WindowsCredentials.generatePassword(),
                                                  timeZone: WindowsTimeZone.current, hideLicensePage: acceptLicense,
                                                  recipeName: recipe)
-            try await SetupPayload(assets: try ImageCommand.assets(), settings: settings)
+            try await SetupPayload(assets: try assets.resolve(), settings: settings)
                 .writeDiskImage(to: URL(filePath: out))
             print("wrote \(out) (throwaway password; not stored)")
         }
@@ -952,10 +1358,9 @@ struct DiskCommand: AsyncParsableCommand {
 
 struct StackCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(commandName: "stack", abstract: "Check the host stack (QEMU, swtpm, firmware).")
+    @OptionGroup var location: StackLocation
     func run() async throws {
-        guard let stack = HostStack.locate() else {
-            throw ValidationError("not found: set SEEMLESS_PREFIX or run scripts/build-deps.sh all")
-        }
+        let stack = try location.locate()
         print("prefix   \(stack.prefix.path(percentEncoded: false))")
         print("layout   \(stack.layout == .appBundle ? "app bundle" : "build prefix")")
         let missing = stack.missingFiles()
@@ -996,7 +1401,7 @@ func printConfig(_ c: VMConfig) {
     print("memory   \(c.memoryMiB) MiB")
     print("disk     \(c.diskSizeGiB) GiB")
     print("network  \(c.network.rawValue)\(c.portForwards.isEmpty ? "" : ", forwards " + c.portForwards.map { "\($0.proto.rawValue) \($0.hostPort)->\($0.guestPort)" }.joined(separator: ", "))")
-    print("graphics \(c.graphicsBackend.rawValue)")
+    print("graphics \(c.graphicsBackend.rawValue)\(c.graphicsBackend == .dxmt ? ", d3d12 \(c.d3d12Submission.rawValue)" : "")")
     print("mac      \(c.macAddress)")
     print("boot     \(c.boot.order.rawValue), tpm \(c.boot.tpm ? "on" : "off"), firmware wait \(c.boot.firmwareTimeoutSeconds) s")
     for m in c.media { print("media    \(m.kind.rawValue) \(m.path)\(m.exists ? "" : " (missing)")") }

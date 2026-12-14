@@ -24,11 +24,12 @@ pixel tier below.
 | Moving | **Mac-only** (owner, 2026-11-24: "feel like a native Mac app, but be the native app in the Windows VM"). A single-click mouse-down on the caption starts `NSWindow.performDrag(with:)`: a native move with no lag, plus Mac edge snapping and Stage Manager. **The guest window does not move**: each Zen window keeps an offset between its guest position and its Mac position, and pointer input is mapped through it (`ZenGeometry.macFrame(for:offset:)`, `guestPoint(fromMac:offset:)`). Nothing is sent to the guest for a move. An owned dialog opens at its owner's offset and moves with it (child window). "Caption" comes from the agent's `HitTest`, asked while the pointer hovers (cached, paced by `HoverHitTestThrottle`: ≤10/s while moving, one where the pointer rests). An agent that cannot hit-test gets a stand-in: the caption strip of a standard Windows 11 frame (`ZenHitArea.standardFrame`, 32 px minus the three buttons). Double-clicks on the caption go to Windows (maximise or restore) |
 | Resizing | **Live, re-laid out, never stretched** (owner, 2026-11-24). Native macOS edge resize; during the drag `SetWindowRect` sends the new size about 20 times a second (`LiveResizePacer`), so the app lays itself out as the edge moves. The crop is drawn 1:1 from the top-left (`ZenGeometry.fit`); where the guest has not caught up yet the view shows a neutral background. The requested guest rectangle is kept wholly inside the guest's work area (`ZenGeometry.place`; the guest window may move to fit, since only the Mac position is the user's): outside it, the taskbar and other guest windows show in the crop (seen in testing). The Mac window's `maxSize` is the work area. When the resize ends the Mac frame snaps to the size the app really took |
 | Maximise / snap | The guest's work area equals the Mac screen's `visibleFrame` (`SetHostInfo.work_area`), so Windows' own maximise fills exactly the area a Mac zoom would. Windows Snap Layouts (hover on maximise) are guest UI, and shown as a transient |
-| Menu bar | With a Zen window key, the Mac menu bar shows Seemless's menus in v1. Windows apps keep their in-window menus. In v2 (M6 stub apps), a per-app host process gives each Windows app its own name, icon, Dock tile and Cmd-Tab entry, which completes the "native app" illusion |
-| DPI | One guest pixel maps to one Mac backing pixel. The guest runs at the Mac's scale (200% on Retina), so Windows apps appear at their natural size |
+| Menu bar | Windows apps keep their in-window menus. With per-app hosts (WP6.8, the default) the Mac menu bar shows the program's own name and a small host menu ("Per-app host processes"); without them it shows Seemless's menus |
+| DPI | Zen follows the VM's display scaling (Display ▸ Scaling, `DisplayPreferences.scaling`; `seemlessctl zen --scaling`), as the desktop window does: **Retina** maps one guest pixel to one Mac backing pixel (the guest runs at the Mac's scale, 200 %, so Windows apps appear at their natural size); **standard** maps one guest pixel to one Mac point. Read when Zen starts (2026-12-14, D17; replaced `SEEMLESS_ZEN_SCALE`) |
 | Pointer | **The Windows pointer is never shown** (owner, 2026-11-24). Only the Mac pointer is visible over Zen windows, so nothing gives away a second system. Its shape still follows the guest (I-beam over text, resize arrows on window edges, hand over links), as the matching native `NSCursor`, never Windows' bitmap. **UTM's `viogpu3d` v0.6 draws a software cursor into the scanout** (no `CURSOR`/`MOUSE` events; S3, and seen in every Zen crop on `zen1`), so the host cannot leave it out. While Zen is active the guest side replaces Windows' standard system cursors with blank ones (`SetSystemCursor`) and restores them on exit (`SPI_SETCURSORS`): the agent's job in Z3; `proto/mock/zen-guest-helper.ps1` does it for testing. A driver with a hardware cursor would make this unnecessary. Mapping a bitmap to a native shape is unreliable, so the agent reports the cursor's kind (standard `IDC_*` handles compared via `GetCursorInfo`); a custom cursor falls back to the arrow. This is a small protocol addition (`CursorShape { kind }`, G→H) for Z3 |
 | Clipboard | **Copy and paste work both ways** (owner, 2026-11-24): text, RTF, HTML and images, as designed in docs/06 ("Clipboard and drag and drop", WP4.5). It is lazy: formats are announced on change and data is fetched on paste. Data only crosses while a Zen window or a Mac app is key, so background apps can't read the other side's clipboard. It is in the protocol schema already (`ClipboardOffer`/`ClipboardRequest` + bulk) and needs the Windows agent. It is Zen step Z3b below |
 | Escape hatch | A Seemless menu-bar item and a shortcut toggle Zen ↔ Desktop. "Agent lost" falls back to Desktop automatically (mode transitions below) |
+| Settings | **No environment switches** (owner, 2026-12-14, docs/01 D17). Per VM, in `vms/<name>/display.json`: per-app hosts, per-window capture and scaling (VM and Display menus; `seemlessctl zen`). App-wide, in `<root>/developer.json`: Zen diagnostics log, a mock-agent socket, the WP5.3 test script and the per-app host minimise test (Settings ▸ Developer; `seemlessctl developer`). Zen reads both when it starts; a per-app host gets the developer values in its launch arguments, never from the environment. Table of old variable → setting: docs/testing/seamless.md |
 
 ## The core problem: occlusion
 
@@ -51,44 +52,87 @@ DWM redirection surface for HWND 1 ─┐
 DWM redirection surface for HWND 2 ─┼─ WGC capture ─► agent D3D11 device
 DWM redirection surface for HWND n ─┘        │
                                              ▼ CopySubresourceRegion per dirty window
-                         Atlas swapchain, fullscreen on display 2 (scanout 1)
+        Atlas swapchain: topmost click-through overlay over the desktop (scanout 0)
                                              │                         │
-                                             └── virtio-gpu scanout ──►│ IOSurface "atlas"
-agent ── WindowUpdate{hwnd, rect, atlasRect, serial} ─ virtio-serial ─►│ WindowBridge
+                                             └── virtio-gpu scanout ──►│ IOSurface (scanout 0)
+agent ── AtlasFrame{serial, entries[id, atlas_rect, content_size], shown} ─►│ ZenSession (ZenAtlas)
                                                                        ▼
-                                                       NSWindow per HWND samples its atlasRect
+                                                       NSWindow per HWND samples its atlas_rect
 ```
 
-1. The VM has two virtio-gpu outputs. Display 1 is the normal Windows desktop
-   (never shown in seamless mode). Display 2 is the **atlas**, e.g.
-   8192×8192, set as a non-primary monitor positioned far from display 1.
+1. **Revised by S5 (2026-12-13, `docs/spikes/S5-atlas.md`).** The plan was
+   a second output (display 2 = atlas). UTM's viogpu3d drives one output
+   (`MAX_CHILDREN 1`; head 1's size even takes over head 0), so the atlas is
+   a window instead: a full-screen swapchain window on the only display,
+   topmost and click-through (`WS_EX_TOPMOST | WS_EX_LAYERED |
+   WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`). The windows
+   it captures stay under it on the desktop and keep receiving input
+   (`WindowFromPoint` skips the overlay). The atlas is as large as the guest
+   display (sizes up to 8192×8192 work), so the agent grows the display when
+   the windows don't fit. Scanout 1 stays for a future multi-head driver.
 2. The agent creates one `GraphicsCaptureItem` per tracked window
    (`CreateForWindow`), with `IsCursorCaptureEnabled = false` and
    `IsBorderRequired = false`, and a free-threaded frame pool on its own
    D3D11 device (on the Triton adapter).
-3. A shelf/skyline allocator assigns each window a rectangle in the atlas,
-   padded by 2 px. Allocations are stable across frames; a resize reallocates.
+3. An allocator (`capture::layout`, WP5.4) gives each window a slot,
+   padded by 2 px and rounded up to 32 px so small resizes keep it: lowest
+   then leftmost free spot; a window that outgrows its slot moves without
+   moving the others; only when something does not fit at all is the whole
+   atlas repacked (kept only if it fits more). What still does not fit is
+   reported in `AtlasFrame.dropped` (the host keeps its last picture; growing
+   the display for it is not built yet). At most 64 captures.
 4. On each `FrameArrived`, the agent copies the frame into its atlas rect and
-   marks it dirty. Once per vblank it presents the atlas swapchain and sends
-   one `AtlasFrame` message listing the windows updated in that present, with
-   the present serial.
-5. The host receives the atlas scanout damage (via the display backend) and
-   the `AtlasFrame` message, matches them by serial, and each `NSWindow`'s
-   layer redraws from its sub-rectangle.
+   marks it dirty (S5: a flip-sequential swapchain with two buffers; each
+   window's newest frame is kept in its own texture and copied into each
+   back buffer once after it changes; blt model is far too slow on this
+   driver). An all-transparent frame (S5 saw them right after capture
+   starts) counts as not ready: three 8×8 samples are read back until a
+   real frame arrives; after 500 ms the window is repainted (`RedrawWindow`),
+   after 2 s its capture restarts (3 times at most). Presents wait for vsync;
+   nothing is presented while nothing changed. After a present the agent
+   sends `AtlasFrame` when the layout changed: the **full layout** (every
+   window whose pixels are in both buffers), the overlay size and `shown`.
+5. The host (`ZenAtlas`, kit) validates each frame whole and, per window
+   and per draw, picks the source (`ZenAtlas.source`): the atlas slot
+   (mapped from the window's visible part of its frame bounds), the
+   desktop crop while the overlay is down, or "hold" (keep the last
+   picture) while the overlay is up but the window is not in the atlas or
+   the display is changing size. QEMU's frames carry no present serial, so
+   frames and `AtlasFrame`s are not matched; a slot that moves can show one
+   stale frame. Slots of unchanged windows never move.
+6. The host holds a lease (`SetAtlas{enabled}` every 2 s; the main app or
+   the per-app broker, never a host); the agent takes the overlay down 6 s
+   after the last renewal, on a new host `Hello`, or on `SetAtlas{false}`,
+   which Zen sends before handing over to the desktop window.
 
 Why this design:
 
-- No changes to the GPU driver or QEMU beyond a second scanout.
+- No changes to the GPU driver or QEMU.
 - Occluded, off-screen (but not minimised) windows keep updating.
-- Per-pixel alpha comes through, so Windows 11 rounded corners and
-  non-rectangular windows work without shape masks.
+- ~~Per-pixel alpha comes through~~: S5 found WGC frames carry alpha but
+  DWM composes the overlay opaque, so alpha is lost. The Mac's 16 pt corner
+  clip hides Windows' 8 px corners; non-rectangular windows would need an
+  alpha plane in the atlas (not designed yet).
+- The agent keeps the guest display awake while Zen is on
+  (`ES_DISPLAY_REQUIRED`): a sleeping display is black and throttled.
+- Tier 1 is a per-VM setting, on by default: VM ▸ "Use Per-Window Capture
+  in Zen" (`zenAtlas` in `display.json`, `seemlessctl zen --atlas on|off`).
+  Off, Zen holds no atlas lease and crops the guest screen (tier 2 only).
+  It replaced `SEEMLESS_ZEN_ATLAS=0` (2026-12-14, D17).
+- With the overlay up, scanout 0 shows the atlas, so tier 2 (crop) works
+  only while the overlay is hidden. The guest-stack freeze (`ZenGuestStack`,
+  keep a covered window's last picture) is used only for tier 2 now.
+  Raising a window before input still happens: absolute clicks land on
+  whatever is on top of the guest desktop at that point (WP5.3's
+  `Activate`, `PointerFocus` for older agents).
 - Cost: one GPU copy per changed window per frame in the guest, plus one
   frame of latency. Acceptable for apps; games use game mode instead.
 
-Risks to prove in spike S5: WGC works on the Triton driver; a second scanout
-works end to end; `IsBorderRequired = false` is honoured without a consent
-prompt for a LocalSystem-spawned, session-interactive process; throughput with
-~20 windows at 4K total area.
+S5 answered (2026-12-13): WGC works on Triton; a second scanout does not
+(single-head driver); `IsBorderRequired = false` is honoured with no prompt
+from a process in the user's session (spawned by the SLRUN launcher, not
+yet by the LocalSystem service); ~0.4 ms GPU per window copy, 73–75
+presents/s at 1080p and 4K with four windows. ~20 windows not tried.
 
 ### Fallback tiers
 
@@ -177,6 +221,15 @@ window: Office sets it on the main window only, so without these steps
 Word's dialogs would form a second Dock group. `icon_id` is a stable FNV-1a
 hash of `app_key`; `Tracker::app_key_for_icon` maps it back for `GetIcon`.
 
+As built (agent 0.0.11, WP6.8b): the agent does not read AUMIDs yet, so
+every key is an image path. A Store app's frame (`ApplicationFrameWindow`)
+belongs to `ApplicationFrameHost.exe`, which hosts all such apps; the agent
+reports the image of the app inside it instead (`attribute_frames`: the
+frame's child `CoreWindow`, else what that frame had before, else a
+top-level `CoreWindow` with the same title). Calculator is
+`…\calculatorapp.exe`, not `applicationframehost.exe`, so each Store app
+is its own program and its own host.
+
 **Ids and diffs** (`Tracker`):
 
 - Ids are never reused. An HWND that returns with another pid or class is
@@ -254,26 +307,48 @@ so the right guest window must be under the guest cursor and have focus.
 2. **Pointer move**: the host converts the event location to guest pixels and
    sends an absolute pointer event. Because of the 1:1 mapping this is the
    same coordinate the window occupies in the guest.
-3. **Click / key focus**: when the `NSWindow` becomes key, the host sends
-   `Activate{B}`; the agent calls `SetForegroundWindow` (the agent holds
-   foreground-lock rights by being started with UIAccess or by the
-   `AttachThreadInput`/`LockSetForegroundWindow` techniques; choose in M5).
-   The host withholds the mouse-down until `Activated{B}` arrives or 30 ms
-   pass, to avoid clicking through to the wrong window.
-4. **Mac → Windows focus loss**: when a non-Seemless Mac window becomes key,
-   the host sends `Deactivate`; the agent gives foreground to a hidden agent
-   window so Windows apps see `WM_ACTIVATE(WA_INACTIVE)` and stop blinking
-   carets, and held modifier keys are released.
+3. **Click / key focus** (built WP5.3): when the `NSWindow` becomes key, the
+   host sends `Activate{B}`. Every mouse-down and key-down for B waits in
+   the input queue for B to be the guest's foreground window: if the last
+   `Activated` or `ForegroundChanged` says it is, it goes at once; otherwise
+   the host sends `Activate{B}` and waits for the answer (500 ms at most).
+   A refusal or no answer **drops the press and its release**: clicking or
+   typing into another program is worse than a lost click (logged as
+   `... dropped: the guest did not bring it to the front`). The agent
+   answers only once B is active on its own thread, on top of the
+   z-order and composed by DWM (docs/06 "Session agent: focus and pointer shape": an empty
+   `SendInput` grants foreground rights, no UIAccess needed). Agents
+   without `Activate` get the old `PointerFocus` raise before each click.
+   Logic: kit `ZenFocus`.
+4. **Mac → Windows focus loss** (built WP5.3): when another app becomes
+   active, or a Seemless window that isn't a Zen window becomes key, the
+   host releases held keys and buttons and sends `Deactivate`; the agent
+   gives the foreground to a hidden agent window so Windows apps see
+   `WM_ACTIVATE(WA_INACTIVE)` and stop blinking carets.
+   **Stuck keys:** held keys *and* mouse buttons are released on every
+   focus loss and on exit; the guest's modifiers are synced to the Mac's
+   on becoming key and at each click (`GuestKeyMap.modifierSync`: Shift
+   held while clicking into Zen arrives held, Ctrl released in another app
+   is released); the input queue is unbounded, so a key-up is never
+   dropped behind a burst.
 5. **Cursor**: the guest cursor is never drawn, neither in the atlas nor as a
    bitmap on the Mac. The Mac pointer is the only pointer, and its shape
    follows the guest's cursor *kind* reported by the agent ("The Zen window",
-   Pointer).
+   Pointer). Built WP5.3: `CursorShape` → `ZenCursor` → I-beam, crosshair,
+   pointing hand, not-allowed, `NSCursor.frameResize` for the four resize
+   kinds, open hand for size-all; wait/app-starting/help show the arrow (no
+   public Mac equivalent); hidden hides the Mac pointer until it moves.
+   Blanking Windows' own cursors while Zen runs is not built yet.
 6. **Keyboard**: see 07 for the shortcut map (Cmd→Ctrl option, IME, dead keys).
 7. **Elevated windows (UAC)**: the secure desktop cannot be captured or
    controlled by a normal process. Configure UAC to prompt on the normal
-   desktop (`PromptOnSecureDesktop=0`) in the image, and run the agent with
-   UIAccess (signed, installed in `Program Files`) so it can interact with
-   elevated windows. Document the security trade-off.
+   desktop (`PromptOnSecureDesktop=0`) in the image (not done yet). Elevated
+   windows: the session agent runs with the user's elevated token (D16,
+   agent 0.0.12, docs/06 "Elevation"), so Zen can move, resize and activate
+   programs run as administrator; UIAccess (signed, installed in
+   `Program Files`) was the earlier plan. Security trade-off: a compromised
+   agent has the user's admin rights in the guest, which the user already
+   has through UAC consent; the host's trust in the guest is unchanged.
 
 ## App identity on the Mac side
 
@@ -283,8 +358,8 @@ Windows from the same guest application should group like a Mac app:
   running Windows app looks like that app's own icon, so the user can tell
   which app it is. Per-app Dock tiles are therefore required, not optional
   (WP6.8 in the roadmap). The icon comes from the agent: `icon_id` on the
-  window, then `GetIcon` at 512 px (docs/06). The host checks it as an
-  untrusted image (size, format, ImageIO only).
+  window, then `GetIcon` (256 px today; 512 needs the bulk channel, docs/06).
+  The host checks it as an untrusted image (size, format, ImageIO only).
 - Group key: AppUserModelID if set, else process image path.
 - v1: all guest windows belong to `Seemless.app`'s single Dock icon; the Dock
   menu and Window menu list them grouped by app, with icons.
@@ -294,15 +369,161 @@ Windows from the same guest application should group like a Mac app:
     Seemless badge macOS draws by default. This needs no extra processes.
     Changing `Seemless.app`'s own icon to the frontmost Windows app's icon
     was rejected: with two Windows apps open, one icon would be wrong.
-- v2 (M6): **stub apps**. For each pinned Windows app, generate a tiny
-  `.app` bundle in `~/Applications/Seemless/` (name, icon extracted by the
-  agent, a launcher executable that messages `Seemless.app`). To get separate
-  Dock tiles for *running* windows, the windows must be owned by a separate
-  process: a small `SeemlessAppHost` process per guest app that receives its
-  windows' IOSurface sub-rects and input over XPC from the main app. This is
-  how separate Dock icons, Cmd-Tab entries and per-app Mission Control groups
-  become possible. It is a significant piece of work; keep the `WindowBridge`
-  API process-agnostic from the start so it can move out of process later.
+- v2 (M6): **stub apps** (WP6.5) for *pinned* apps: a tiny `.app` in
+  `~/Applications/Seemless/` (name, icon, a launcher that messages
+  `Seemless.app`). Separate Dock tiles for *running* programs need a separate
+  process per program: **per-app host processes** (WP6.8), next section.
+
+## Per-app host processes (WP6.8)
+
+**Requirement (owner, 2026-12-13):** each running Windows program in Zen is
+its own Mac app. It has its own Cmd-Tab entry, named after its executable
+(`notepad.exe`). It has its own Dock tile with the program's icon
+(2026-11-24). It minimises and restores like a Mac app. macOS lists
+*processes*, not windows, in Cmd-Tab and the Dock, so this needs one Mac
+process per Windows program.
+
+```
+                   Seemless.app (main)                       SeemlessAppHost "notepad.exe"
+VM agent.sock ◄──► AgentClient ─► ZenBroker ─► AgentRelay ─ hN.agent ─► AgentClient ┐
+VM input.sock ◄──► QMPClient   ─┘    │      └► QMPRelay  ─ hN.qmp ───► QMPClient   ├ ZenSession(showOnly: app_key)
+                                     │ launches (LaunchServices)                  │  ZenWindows (Dock, Cmd-Tab)
+VM display.sock ─────────────────────┴───────── DisplayClient (own connection) ───┘
+```
+
+| Concern | Decision |
+|---------|----------|
+| Grouping | One host per **(VM, `app_key`)**: AUMID, else image path, as the agent reports it (docs/06 "App identity"). Two VMs running Notepad give two hosts. A host exists while its app has an open app window (mirrored, or minimised: `isOpenAppWindow`). It is launched as soon as one appears and asked to quit when the app has had none for 2 s (`AppHostPlan`), so a splash → main window swap does not restart it |
+| Frames | **Each host opens its own `DisplayClient`** on the VM's exported display and samples the IOSurface ring itself, as single-process Zen does. The display already serves several clients (Zen and `seemlessctl screenshot` run together), so no pixels cross between Seemless processes and nothing needs IOSurface passing over XPC. The atlas (tier 1, WP5.4) is scanout 0 itself while the agent's overlay is up (S5), so it reaches hosts the same way |
+| Agent | The VM's agent channel takes one client, so the main app keeps it and **relays** (`AgentRelay`). Each host gets its own Unix socket that speaks the ordinary agent protocol (frames, Hello, Ping), so the host uses the normal `AgentClient`. Every `windows.v1` event goes to every host unchanged: a host needs the other programs' windows for the guest stack (`ZenGuestStack`), and it validates them itself like any guest data. Requests are checked by `ZenHostPolicy` against the broker's own window model: only `PointerFocus`, `Activate`, `Deactivate`, `SetWindowRect`, `WindowCommand`, `HitTest` and `GetIcon`. Every window id must be a window of that host's `app_key`, and a `GetIcon` must name its app's `icon_id`. Anything else gets `Error` (`INVALID_ARGUMENT` or `UNSUPPORTED`). The relay answers pings itself. When the guest agent restarts, the relay sends each host a fresh Hello (the host sees `peerRestarted`), then the new snapshot |
+| Input | QMP `input.sock` also takes one client: **`QMPRelay`** gives each host a socket that speaks a QMP subset: the greeting, `qmp_capabilities` and `input-send-event` (at most 64 events per command, only `key`, `btn`, `abs`, `rel`). Commands are sent on the main app's one input connection in arrival order. Only the active app sends keys, so mixing between hosts is not a concern. A host releases its held keys when it stops being active (`ZenSession.lostFocus`), as before |
+| Why sockets, not XPC | An XPC service belongs to its parent app's bundle and cannot be a separate LaunchServices app with its own Dock tile. An anonymous XPC listener would still need a bootstrap channel. Unix sockets let a host reuse the tested `AgentClient`/`QMPClient` and run exactly the same window code (`ZenSession`), so Zen behaves the same in both modes. Sockets live in `run/<app pid>/zen/` (0700, files 0600; under 104 bytes, else `/tmp/seemless-<uid>/<pid>/`) |
+| Name in Cmd-Tab | A generated bundle per host, `app-hosts/<vm>/<key hash>/<name>.app` under the storage root. Its `Info.plist` sets `CFBundleName` and `CFBundleDisplayName` to the executable's file name (`c:\windows\notepad.exe` → `notepad.exe`; Store apps too, `calculatorapp.exe`, since the agent reports the app inside `ApplicationFrameHost`'s frame. An AUMID key, which the agent does not send today, would give the package name without its publisher, `WindowsCalculator`). `CFBundleIdentifier` is `app.seemless.host.<vm hash>.<key hash>`, unique per VM and app, so the Dock keeps tiles apart. `SeemlessAppHost` = true. `CFBundleIconFile` is `AppIcon`. `Contents/MacOS/SeemlessAppHost` is an APFS clone of `Seemless.app`'s own executable. It is one binary: it starts in host mode when its bundle has the `SeemlessAppHost` key, and refreshes when Seemless's executable changes. The bundle is ad-hoc signed after writing. It is launched with `NSWorkspace.openApplication` (a new instance; the arguments name the VM, run directory, relay sockets, `app_key` and scale). Without them, a host started from Finder or Spotlight quits at once |
+| Icon | The host asks `GetIcon { icon_id, 256 }` through its relay. It accepts only a PNG of at most 512 KiB that ImageIO decodes to at most 1024 × 1024 (`AppHostIcon`). It sets it as `NSApp.applicationIconImage` (Dock tile and Cmd-Tab) and saves `AppIcon.icns` beside its bundle. Before a program's first launch the broker asks `GetIcon` itself (4 s at most) and saves the same cache, so the bundle has the real icon from the first launch; `AppHostBundle.ensure` copies the cache into the bundle (signs again and touches the bundle so LaunchServices re-reads it). The agent (0.0.11, WP6.8b) asks the shell (`IShellItemImageFactory::GetImage`, icon only): for a packaged app the package logo through `shell:AppsFolder\<AUMID>` (`GetApplicationUserModelId` on its process), else the exe's own icon; it sends a 256 × 256 RGBA PNG (about 257 KiB: stored deflate) and keeps the last 32. Icons travel inline on the control channel as `IconImage` (docs/06), not over the bulk channel, which does not exist yet. An icon is under 512 KiB, well under the 1 MiB frame. Without an icon (agent before 0.0.11, or the shell has none) a host shows a generated tile: the executable's initial on a neutral rounded square |
+| Activation and focus | Hosts are `.regular` apps, so macOS moves activation between them natively: click, Cmd-Tab, Dock, Mission Control. Inside a host, key-window changes drive guest focus exactly as in single-process Zen (`PointerFocus` now, `Activate` from WP5.3). The host the broker launches for a program that opens while Zen runs activates itself on its first window, as a Mac app does on launch. At Zen entry only the host of the front-most guest window does. Clicking a host's Dock tile while all its windows are minimised restores the front-most one (`applicationShouldHandleReopen`). The main app stays a normal app with its own tile (the VM manager) and is never activated by Zen |
+| Menus | A host's menu bar: the app menu (*name* ▸ Hide, Hide Others, Show All, Quit), File ▸ Close Window (Cmd-W), and Window ▸ Minimise (Cmd-M), Zoom, plus the window list. These keys act on the Windows program as in single-process Zen (`WM_CLOSE`, `SC_MINIMIZE`). Quit asks the program to close each of its windows (`WM_CLOSE`, so save prompts appear). The host exits when the broker sees the windows gone, never by itself |
+| Minimise | Unchanged from "The Zen window": a Windows minimise is a Dock minimise in that program's own process. Restoring from the Dock sends `WindowCommand restore`. A host with only minimised windows stays running, like a Mac app with minimised windows |
+| Desktop handover | The broker, not a host, watches for the last app window across all programs (`ZenLastWindowWatch`) and hands over to the desktop window as before. Hosts never hand over |
+| Agent lost, VM stopped | The broker ends as single-process Zen ends: alert on agent loss (no heartbeat for 3 s, or channel closed), silent on VM stop (QMP closed). Ending closes every relay connection. Each host's session then ends (its QMP closed), and the host quits. If the main app crashes, the sockets close and hosts quit the same way. If a host crashes while its app still has windows, the broker relaunches it after 1 s, at most 3 times a minute |
+| Exit Zen, Show Display | The broker stops, so all hosts quit |
+| Mode | **Default** (owner, 2026-12-14: "This should be default behavior"); per VM it can be turned off in the VM menu ▸ "Show Programs as Separate Mac Apps" (2026-12-14; saved as `zenAppHosts` in `vms/<name>/display.json`, read when Zen starts). `seemlessctl zen --app-hosts on|off` sets the same value (2026-12-14, D17: the `SEEMLESS_ZEN_HOSTS` override is gone). WP5.3 is done and a Windows-VM run passed (2026-12-14). It becomes the default once someone has clicked and typed into a host's windows by hand (not possible from an automated session here); single-process Zen stays as the fallback |
+| Clean-up | Bundles are kept for reuse, with their icon. Deleting a VM deletes its `app-hosts/<vm>/` |
+
+### What per-app hosts need from tier 1 (WP5.4)
+
+**As built (WP5.4):**
+- Items 1, 5 and 6 hold:
+  - `ZenAtlas` is a kit type, and a host's `ZenSession(showOnly:)`
+    applies `AtlasFrame` but never holds the lease.
+  - The overlay state is `AtlasFrame.shown`.
+  - The lease and display growth live only in the main app (`ZenSession`
+    without `showOnly`, or `ZenBroker`).
+- Item 7 holds: no batching. The relay hop is not measured.
+- Item 4 holds in a different shape. A reallocation arrives inside the
+  next `AtlasFrame`, and there is no other layout message. But each
+  `AtlasFrame` is a full layout, not a set of per-window deltas, so the
+  relay replays only the newest frame (`AtlasLayout.last`).
+- Item 2 differs: frames are not matched by serial. QEMU's display frames
+  carry no guest serial to match against.
+- Item 3 holds (agent 0.0.10). Before a present that moves, resizes or
+  clears a listed window, the agent sends an `AtlasFrame` without it
+  (`Reporter::before_present`), so its Zen window holds its last picture.
+  It comes back once both buffers hold it at the new slot. `shown: false`
+  is sent before the overlay goes. Checked with `seemlessctl agent atlas
+  --check-pixels` (docs/testing/seamless.md round 5).
+- Item 8 (skip frames without own changes) is not built: it is a
+  performance change and waits for `seemlessctl bench`.
+
+Written 2026-12-13 for the WP5.4 design, so WP6.8 integrates without
+changes to it. A host gets one window's pixels like this. It opens its own
+`DisplayClient` on scanout 0, which is the atlas while the overlay is up
+(S5). It receives `AtlasFrame` messages through its agent relay. Each of its
+windows samples its `atlas_rect` from the matching frame. Nothing new crosses
+between Seemless processes. Requirements:
+
+1. **Logic lives where both paths reach it.** Put the frame matching, tier
+   choice and drawing in `ZenSession`/`ZenCropView` and kit types
+   (`ZenWindowModel`-style, pure), not in code only the main app runs. A host
+   runs `ZenSession` with `Options.showOnly`. If tier 1 works in
+   single-process Zen through that code, it works in hosts.
+2. **`AtlasFrame` and the display frame arrive separately.** In a host, the
+   IOSurface frame comes from its own `DisplayClient` and `AtlasFrame` comes
+   one relay hop later. Match by serial, and tolerate either arriving
+   first: keep the last few frames and messages, a few frames' worth. Never
+   assume one stream orders the other.
+3. **A window's pixels stay valid until it changes.** S5's present copies
+   each changed window into both back buffers, so a window's rectangle holds
+   its latest pixels in every presented buffer until a newer `AtlasEntry`
+   for it. Keep that guarantee. A host that connects late gets the newest
+   entry of every window at once (`AtlasLayout` in the relay: an
+   `AtlasFrame` replayed after the window snapshot), and draws from the next
+   frame.
+4. **Allocation changes come as entries.** A resize or reallocation sends
+   a new `AtlasEntry` (`atlas_rect`, `content_size`) for that window in the
+   present that first shows it there. No separate "layout" message, or the
+   relay must replay that too.
+5. **Overlay state as an event.** Built as `AtlasFrame.shown` (WP5.4):
+   no separate event; `AtlasFrame` is already forwarded.
+6. **Agent-wide controls belong to the main app.** Starting or stopping
+   capture, showing or hiding the overlay, and growing the guest display
+   are decided once per VM, by the single-process `ZenSession` or the
+   broker. Hosts run with `drivesDisplaySize = false`. A per-window request
+   (for example, capture this window or not) is fine for hosts: give it a
+   window `id`, and add it to `ZenHostPolicy.check` as an own-window request.
+7. **No batching of `AtlasFrame`.** The relay forwards each one as it
+   arrives. Measure the extra hop with `seemlessctl bench` when both land
+   (CLAUDE.md: no performance change without numbers).
+8. **Draw only what changed.** A host should skip display frames whose
+   `AtlasFrame` has none of its own windows, so idle programs cost no GPU.
+   Today's tier 2 draws on every frame.
+
+Effects on WP6.8 once tier 1 lands:
+
+- The cross-host guest-stack limit goes away: the atlas needs no raise
+  before drawing.
+- Minimised windows produce no frames. The Dock keeps the last picture.
+- Each host maps the same IOSurface ring, shared memory, not copied.
+
+Code: `kit/Sources/SeemlessKit/AppHost/` (`AppHost.swift`, `ZenRelay.swift`)
+(identity, bundle writer, plan, policy, icon check, relays; tests in
+`AppHostTests`), `app/Seemless/Zen/ZenBroker.swift` (main app) and
+`app/Seemless/AppHost/` (host mode). Acceptance and results:
+docs/testing/seamless.md "Per-app hosts".
+
+## Programs view (agent 0.0.13, 2026-12-14)
+
+The VM page has a **Programs** grid (owner request 2026-12-14: like
+FineWine's program grid, in Seemless's own glass style), so programs are
+started from the Mac, mostly while in Zen.
+
+- **What it lists:** the guest's installed programs from `ListApps` (Start
+  menu shortcuts of all users and the current user, and Store apps; docs/06
+  "Session agent: programs"), validated by `GuestPrograms.validate`, with
+  their icons (`GetIcon`, 256 px, cached per VM in
+  `<vm>/program-icons/`). Search filters by name (every word, case and
+  accents ignored). Chips above the grid: the mode (Zen with separate Mac
+  apps, Zen, or "Opens in Zen"), the program count, the Store app count and
+  the agent version.
+- **When:** loaded when the VM is running, retried every 10 s until the
+  agent answers (Windows still starting, nobody signed in). Placeholders
+  for a stopped VM (with Start), a quarantined VM with its agent off, tools
+  older than 0.0.13 (`UNSUPPORTED`), and an empty search.
+- **The agent channel serves one client.** The grid talks through whatever
+  holds it: Zen (`ZenBroker`/`ZenSession`), or `ZenReturnWatcher` after a
+  Zen → Desktop handover. Otherwise it opens a short connection of its own
+  and closes it when done; loads and launches for a VM run one after the
+  other (`AppModel.programWork`).
+- **Click:** in Zen, `Launch` and the window feed does the rest: with
+  per-app hosts the program becomes its own Mac app. While the desktop
+  window waits for Zen to return, the watcher's connection launches and
+  `ZenReturnWatcher` brings Zen back. Otherwise the grid's own connection
+  waits for the window snapshot, launches, waits up to 10 s for a new
+  program window, closes, and enters Zen, so Zen starts with the program on
+  screen instead of handing over to the desktop first (WacOS VMs stay in
+  the desktop window).
+- Code: `kit/Sources/SeemlessKit/Programs/GuestPrograms.swift`,
+  `app/Seemless/ProgramsModel.swift`, `app/Seemless/ProgramsView.swift`;
+  CLI `seemlessctl agent programs [--search w] [--icons dir] [--launch key|name]`.
 
 ## WacOS VMs (experimental)
 
@@ -321,19 +542,20 @@ title bars off mirrored windows.
 | Seamless → Game | Agent reports a fullscreen-class window on display 1 that is foreground for more than 500 ms, or the user presses the game-mode shortcut |
 | Game → Seamless | That window closes, loses fullscreen, or the user presses the release shortcut |
 | Seamless ↔ Desktop | User toggle. Desktop mode shows scanout 0 in one window; the agent stops captures to save GPU |
-| Zen → Desktop | The guest closed its last app window (owner, 2026-11-24: "Closing all the running programs that have windows in Zen mode should cause the VM to show the full windows desktop view"). Open app windows went from some to none and stayed none for 300 ms (an app that swaps a splash screen for its main window does not flip). Minimised windows still count as open. It never fires when Zen starts with no windows, when the agent is lost or restarts, when QMP closes, or on Exit Zen. Zen ends with no alert, closes its input connection, then the desktop window opens (the Show Display path). Logic: `ZenLastWindowWatch` and `ZenWindowModel.hasOpenAppWindows` |
+| Zen → Desktop | The guest closed its last app window (owner, 2026-11-24: "Closing all the running programs that have windows in Zen mode should cause the VM to show the full windows desktop view"). Open app windows went from some to none and stayed none for 1 s (an app that swaps a splash screen for its main window, or closes one window and opens the next, does not flip; 300 ms until 2026-12-13, when Run → Notepad flipped). Minimised windows still count as open. Entering Zen with no program open shows the desktop the same way (owner, 2026-12-13; `ZenLastWindowWatch.firstSnapshot`). It never fires when the agent is lost or restarts, when QMP closes, or on Exit Zen. Zen ends with no alert, closes its input connection, then the desktop window opens (the Show Display path). Logic: `ZenLastWindowWatch` and `ZenWindowModel.hasOpenAppWindows` |
+| Desktop → Zen (Zen stays on) | Owner, 2026-12-13: Zen, once entered, stays on until the user leaves it. After a Zen → Desktop handover, `ZenReturnWatcher` holds the agent channel and follows the window list. When a program window has stayed open for 500 ms (`ZenReturnWatch`; a splash that closes at once does not count), Zen comes back with that window in front. Exit Zen, Show Display and closing the desktop window turn this off. Within Zen, closing the focused program focuses the front-most remaining open Zen window, not the Seemless main window. Verified on wp42: Notepad in Zen → Alt+F4 → desktop window → Win+R, `notepad` → back in Zen with Notepad in front |
 | Any → "Agent lost" | No heartbeat for 3 s: host falls back to desktop mode with a banner, so the user is never left with no way to see Windows. **Z1 (2026-11-24):** with no desktop mode window yet, Zen ends with an alert "The Windows agent stopped responding." It also ends, silently, when QMP closes (the VM stopped) |
 
 ## Readiness and build order (2026-11-24)
 
 | Piece | State |
 |-------|-------|
-| Desktop pixels on the Mac | **Ready (WP3.1).** `-display seemless` hands scanout 0 to the app as an IOSurface ring (Metal source with the 3D driver), plus cursor shape and pointer position. SeemlessKit's `DisplayClient` receives it. It supports up to 4 heads, enough for the atlas display (scanout 1) |
+| Desktop pixels on the Mac | **Ready (WP3.1).** `-display seemless` hands scanout 0 to the app as an IOSurface ring (Metal source with the 3D driver), plus cursor shape and pointer position. SeemlessKit's `DisplayClient` receives it. It supports up to 4 heads, but viogpu3d drives only one (S5), so the atlas shares scanout 0 |
 | Input to the guest | **Ready for absolute pointer and keys**: QMP `input-send-event` (S3 measured a ~1 ms round trip). `PointerFocus`/`Activate` need the agent |
 | Window messages | **Schema and host client ready (WP4.1):** `WindowSnapshot/Added/Updated/Removed`, `PointerFocus`, `Activate/Activated`, `Deactivate`, `SetWindowRect`, `WindowCommand`, `HitTest`. The mock agent can script them today |
 | Clipboard | **Schema ready (WP4.1)**; needs the agent (WP4.5) |
-| Real window rectangles from Windows | **Classification ready (WP5.1)**, tested on synthetic dumps only: `windows-model` turns a window list into the protocol's `Window` messages. **Still missing:** the Win32 enumerator, plus the Windows agent that sends the messages (WP4.2; its first build asks the owner to accept Microsoft's CRT/SDK licence for cargo-xwin) |
-| Per-window pixels (tier 1, atlas) | **Not proven.** Spike S5: WGC on the Neptune driver, a second scanout, and whether `IsBorderRequired = false` works without a prompt |
+| Real window rectangles from Windows | **Ready (WP5.2, 2026-12-13).** The session agent enumerates top-level windows, hooks WinEvents and sends `windows.v1` through the service; Zen uses the VM's agent channel. `HitTest` walks child windows under the point (modern captions are child windows). Verified on wp42 |
+| Per-window pixels (tier 1, atlas) | **Proven by S5 (2026-12-13), with a changed design:** WGC works on viogpu3d with no border or prompt; the atlas is an overlay on scanout 0 because the driver has one output. No alpha through the scanout. **Built (WP5.4, 2026-12-13):** `capture` crate + `atlas.v1`, host `ZenAtlas`; two overlapping live windows drawn from their slots on VM "Windows 11" (docs/testing/seamless.md round 5) |
 | 3D driver in the guest | **Ready:** UTM v0.6, D3D11 at FL 11_1. The reset abort is fixed. VM `wp31` has it |
 
 Tier 2's limit applies to Zen as it does to seamless. A crop shows whatever
@@ -364,10 +586,21 @@ Build order:
      desktop hidden, and can be typed into.
 2. **Z2, the real window feed:** WP4.2 (agent skeleton over vioserial) plus
    WP5.1 (enumeration, classification). Z1 then runs on real rectangles.
+   **Done 2026-12-13 (WP5.2):** Notepad, Explorer and Notepad's Open dialog
+   showed as separate Zen windows on wp42; Mac-only title-bar drags and
+   edge resize requests reach Windows. A press-and-drag faster
+   than the hover hit test still goes to Windows. Zen now asks the guest
+   for a display covering the Mac's usable area plus the taskbar
+   (`ZenGeometry.guestDisplaySize`), so windows can grow to the full
+   screen; this needs viogpu3d (the basic display driver ignores it).
+   Overlapping programs: a Mac click or focus raises the window in the
+   guest before the click (`PointerFocus`), and a window covered in the
+   guest keeps its last picture (`ZenGuestStack`) until tier 1 (Z4).
 3. **Z3, input and focus correctness (WP5.3):** `PointerFocus` raise,
    `Activate` handshake, `Deactivate` to a hidden agent window, stuck keys,
    and native cursor shapes from `CursorShape` (the Windows pointer stays
-   hidden from Z1 on).
+   hidden from Z1 on). **Done 2026-12-13:** see "Input model" 3–5 and
+   `docs/testing/seamless.md` round 4 (wp42, Notepad under Explorer).
    - **Z3b, clipboard (WP4.5):** text first, then RTF, HTML and images. It
      is gated on a Zen window or Mac app being key.
 4. **Z4, tier 1 atlas (S5 → WP5.4):** overlapping windows stay separate,
@@ -397,11 +630,11 @@ Build order:
        a Windows 11 frame and applies `SetWindowRect` / `WindowCommand`.
 5. **Z5, window life (WP5.5/5.7):** minimise, maximise and close mapping,
    transients as non-activating panels placed at their owner's offset.
-6. **Z6, native identity (M6 stub apps):** Dock tile with the Windows app's
+6. **Z6, native identity (WP6.8, "Per-app host processes"):** Dock tile with the Windows app's
    icon (an owner requirement, "App identity on the Mac side"), menu-bar
-   name and Cmd-Tab entry per Windows app. The interim minimised-tile badge
-   can land with Z5, once `GetIcon` works (agent, or icons served by the
-   mock agent for testing).
+   name and Cmd-Tab entry per Windows app. **Host side built 2026-12-13**
+   and checked with the mock agent; the agent's `GetIcon` landed in WP6.8b
+   (agent 0.0.11, 2026-12-14), so Dock tiles show the programs' own icons.
 
 ## Edge cases to keep a test list for
 

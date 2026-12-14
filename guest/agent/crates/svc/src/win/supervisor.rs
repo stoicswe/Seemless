@@ -9,6 +9,9 @@
 //! session; the next logon starts a new one.
 //!
 //! The pid of the running agent is published so the pipe accepts only it.
+//!
+//! Token: the user's elevated linked token when they are an administrator
+//! (`crate::launch`), so Zen can reach programs run as administrator.
 
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -18,6 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Security::{GetTokenInformation, TokenElevationType, TokenLinkedToken, TOKEN_LINKED_TOKEN};
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::Threading::{
@@ -25,6 +30,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_INFORMATION, STARTUPINFOW,
 };
 
+use crate::launch::{Elevation, LaunchPolicy, TokenChoice};
 use transport::win::wide;
 
 pub struct Supervisor {
@@ -50,12 +56,27 @@ impl Supervisor {
 struct Child {
     process: HANDLE,
     started: Instant,
+    elevated: bool,
+}
+
+/// `HKLM\SOFTWARE\Seemless\Agent` `ElevateSession` (DWORD); absent = on.
+fn elevate_setting() -> bool {
+    let key = wide(r"SOFTWARE\Seemless\Agent");
+    let name = wide("ElevateSession");
+    let mut v = 1u32;
+    let mut len = 4u32;
+    let err = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut v as *mut u32).cast(), &mut len)
+    };
+    err != 0 || v != 0
 }
 
 fn supervise(exe: PathBuf, pipe: String, pid: Arc<AtomicU32>, stop: Arc<AtomicBool>) {
     let mut backoff = Duration::from_secs(1);
     let mut child: Option<Child> = None;
     let mut last_error = String::new();
+    let mut last_note = "";
+    let mut policy = LaunchPolicy::new(elevate_setting());
     loop {
         if stop.load(Ordering::SeqCst) {
             if let Some(c) = child.take() {
@@ -75,6 +96,9 @@ fn supervise(exe: PathBuf, pipe: String, pid: Arc<AtomicU32>, stop: Arc<AtomicBo
                     unsafe { GetExitCodeProcess(c.process, &mut code) };
                     let ran = c.started.elapsed();
                     crate::log(&format!("session agent exited with {code:#x} after {}s", ran.as_secs()));
+                    if let Some(line) = policy.exited(c.elevated, ran) {
+                        crate::log(&line);
+                    }
                     unsafe { CloseHandle(c.process) };
                     child = None;
                     pid.store(0, Ordering::SeqCst);
@@ -88,12 +112,16 @@ fn supervise(exe: PathBuf, pipe: String, pid: Arc<AtomicU32>, stop: Arc<AtomicBo
                 }
             }
         }
-        match start(&exe, &pipe) {
-            Ok((process, id)) => {
-                crate::log(&format!("session agent started (pid {id})"));
+        match start(&exe, &pipe, &policy) {
+            Ok(Started { process, id, elevated, note }) => {
+                if let Some(n) = note.filter(|n| *n != last_note) {
+                    crate::log(&format!("session agent unelevated: {n}"));
+                    last_note = n;
+                }
+                crate::log(&format!("session agent started (pid {id}, {})", if elevated { "elevated" } else { "not elevated" }));
                 last_error.clear();
                 pid.store(id, Ordering::SeqCst);
-                child = Some(Child { process, started: Instant::now() });
+                child = Some(Child { process, started: Instant::now(), elevated });
             }
             Err(e) => {
                 if e != last_error {
@@ -113,8 +141,33 @@ fn sleep_unless_stopped(d: Duration, stop: &AtomicBool) {
     }
 }
 
+struct Started {
+    process: HANDLE,
+    id: u32,
+    elevated: bool,
+    /// Why it runs unelevated (logged when it changes).
+    note: Option<&'static str>,
+}
+
+fn elevation_of(token: HANDLE) -> Elevation {
+    let mut v = 0i32;
+    let mut len = 0u32;
+    let ok = unsafe { GetTokenInformation(token, TokenElevationType, (&mut v as *mut i32).cast(), 4, &mut len) } != 0;
+    if ok { Elevation::from_raw(v) } else { Elevation::Unknown(u32::MAX) }
+}
+
+/// The user's full token (primary: the service holds SeTcbPrivilege).
+fn linked_token(token: HANDLE) -> Result<HANDLE, u32> {
+    let mut linked = TOKEN_LINKED_TOKEN { LinkedToken: null_mut() };
+    let mut len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(token, TokenLinkedToken, (&mut linked as *mut TOKEN_LINKED_TOKEN).cast(), size_of::<TOKEN_LINKED_TOKEN>() as u32, &mut len)
+    } != 0;
+    if ok && !linked.LinkedToken.is_null() { Ok(linked.LinkedToken) } else { Err(unsafe { GetLastError() }) }
+}
+
 /// Starts the agent in the console session as its user.
-fn start(exe: &Path, pipe: &str) -> Result<(HANDLE, u32), String> {
+fn start(exe: &Path, pipe: &str, policy: &LaunchPolicy) -> Result<Started, String> {
     let session = unsafe { WTSGetActiveConsoleSessionId() };
     if session == u32::MAX {
         return Err("no console session".into());
@@ -123,6 +176,30 @@ fn start(exe: &Path, pipe: &str) -> Result<(HANDLE, u32), String> {
     if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
         // ERROR_NO_TOKEN (1008): nobody is logged on yet.
         return Err(format!("no user logged on in session {session} (error {})", unsafe { GetLastError() }));
+    }
+    let elevation = elevation_of(token);
+    let mut choice = policy.choose(elevation);
+    if choice == TokenChoice::Linked {
+        match linked_token(token) {
+            Ok(full) => {
+                unsafe { CloseHandle(token) };
+                token = full;
+            }
+            Err(e) => {
+                crate::log(&format!("TokenLinkedToken failed ({e})"));
+                choice = policy.linked_failed();
+            }
+        }
+    }
+    let elevated = choice == TokenChoice::Linked || elevation == Elevation::Full;
+    let note = match choice {
+        TokenChoice::AsIs(r) if !elevated => Some(r),
+        _ => None,
+    };
+    // Nothing may blank the session (owner, 2026-12-14): the user's screen
+    // saver off, per user, before each start.
+    if let Err(e) = super::power::screen_saver_off(token) {
+        crate::log(&format!("screen saver: {e}"));
     }
     let mut env: *mut core::ffi::c_void = null_mut();
     let have_env = unsafe { CreateEnvironmentBlock(&mut env, token, 0) } != 0;
@@ -159,5 +236,5 @@ fn start(exe: &Path, pipe: &str) -> Result<(HANDLE, u32), String> {
         return Err(format!("CreateProcessAsUser failed (error {err})"));
     }
     unsafe { CloseHandle(pi.hThread) };
-    Ok((pi.hProcess, pi.dwProcessId))
+    Ok(Started { process: pi.hProcess, id: pi.dwProcessId, elevated, note })
 }

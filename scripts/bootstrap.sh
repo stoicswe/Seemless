@@ -1,21 +1,30 @@
 #!/usr/bin/env bash
 # Check that this Mac has the tools Seemless needs.
 #
-# Usage: scripts/bootstrap.sh [--strict]
+# Usage: scripts/bootstrap.sh [--strict] [--fetch-llvm-mingw]
 #
 # Tools are grouped by the milestone that first needs them. By default only
 # tools needed now (M0 scaffolding) are fatal; the rest are reported with the
 # command that fixes them. --strict makes every missing tool fatal.
 #
-# This script only checks. It never installs anything or edits your shell
-# configuration, because some installs need decisions only you can make
-# (for example, xwin downloading Microsoft's SDK requires accepting
-# Microsoft's licence).
+# By default this script only checks. It never installs anything or edits
+# your shell configuration, because installs are the owner's decision.
+# The one exception is asked for by name: --fetch-llvm-mingw downloads the
+# LLVM-MinGW release pinned in scripts/versions.lock (the published guest
+# agent's toolchain, docs/10 Q12), checks its SHA-256 and unpacks it into
+# build/toolchains/. Run it only with the owner's approval.
 
 set -uo pipefail
 
 STRICT=0
-[[ "${1:-}" == "--strict" ]] && STRICT=1
+FETCH_LLVM_MINGW=0
+for arg in "$@"; do
+  case "$arg" in
+    --strict) STRICT=1 ;;
+    --fetch-llvm-mingw) FETCH_LLVM_MINGW=1 ;;
+    *) echo "usage: $0 [--strict] [--fetch-llvm-mingw]" >&2; exit 2 ;;
+  esac
+done
 
 fatal=0
 warn=0
@@ -123,17 +132,49 @@ fi
 
 # ---------------------------------------------------------------- M4: guest agent
 section "Needed for M4 (guest agent for Windows on ARM)"
+# The published agent is built with LLVM-MinGW for aarch64-pc-windows-gnullvm
+# (docs/10 Q12): no Microsoft CRT/SDK. cargo-xwin (MSVC target) is an
+# optional local developer path only.
+source "$ROOT/scripts/lib/llvm-mingw.sh"
+if (( FETCH_LLVM_MINGW )) && (( ! LLVM_MINGW_OK )); then
+  tc="$(dirname "$LLVM_MINGW_DIR")"; dl="$tc/.download"
+  mkdir -p "$dl"
+  printf '  fetch %s\n        from %s\n' "$LLVM_MINGW_ASSET" "$LLVM_MINGW_URL"
+  if curl -fL --progress-bar --retry 3 -o "$dl/$LLVM_MINGW_ASSET.part" "$LLVM_MINGW_URL"; then
+    got="$(shasum -a 256 "$dl/$LLVM_MINGW_ASSET.part" | awk '{print $1}')"
+    if [[ "$got" == "$LLVM_MINGW_SHA256" ]]; then
+      mv "$dl/$LLVM_MINGW_ASSET.part" "$dl/$LLVM_MINGW_ASSET"
+      rm -rf "$LLVM_MINGW_DIR"
+      tar -xJf "$dl/$LLVM_MINGW_ASSET" -C "$tc" && rm -f "$dl/$LLVM_MINGW_ASSET"
+    else
+      rm -f "$dl/$LLVM_MINGW_ASSET.part"
+      printf '  \033[31mSHA-256 mismatch\033[0m: got %s, versions.lock pins %s\n' "$got" "$LLVM_MINGW_SHA256"
+    fi
+  else
+    printf '  \033[31mdownload failed\033[0m\n'
+  fi
+  source "$ROOT/scripts/lib/llvm-mingw.sh"
+fi
 # Ask inside guest/agent: the target belongs to the toolchain pinned there,
 # not to rustup's default toolchain.
-if have rustup && (cd "$ROOT/guest/agent" && rustup target list --installed 2>/dev/null) | grep -qx aarch64-pc-windows-msvc; then
-  ok "rust target" "aarch64-pc-windows-msvc (pinned toolchain)"
+installed_targets="$(have rustup && cd "$ROOT/guest/agent" && rustup target list --installed 2>/dev/null)"
+if grep -qx aarch64-pc-windows-gnullvm <<<"$installed_targets"; then
+  ok "rust target" "aarch64-pc-windows-gnullvm (pinned toolchain)"
 else
-  bad "rust target" "aarch64-pc-windows-msvc not installed" "rustup target add aarch64-pc-windows-msvc" 0
+  bad "rust target" "aarch64-pc-windows-gnullvm not installed" "(cd guest/agent && rustup target add aarch64-pc-windows-gnullvm)" 0
 fi
-if [[ -n "$RUSTUP_BIN" && -x "$RUSTUP_BIN/cargo-xwin" ]] || [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-xwin" ]] || have cargo-xwin; then
-  ok "cargo-xwin" "found"
+if (( LLVM_MINGW_OK )); then
+  ok "llvm-mingw" "$LLVM_MINGW_TAG in $LLVM_MINGW_DIR"
 else
-  bad "cargo-xwin" "not found" "${RUSTUP_CARGO:-cargo} install --locked cargo-xwin  (its first build downloads Microsoft's CRT/SDK and asks you to accept Microsoft's licence)" 0
+  bad "llvm-mingw" "$LLVM_MINGW_TAG not in $LLVM_MINGW_DIR" "scripts/bootstrap.sh --fetch-llvm-mingw  (downloads $LLVM_MINGW_ASSET, ~125 MB, from GitHub; owner's approval)" 0
+fi
+# Optional developer path: the MSVC target with cargo-xwin. Never fatal,
+# not even with --strict.
+if grep -qx aarch64-pc-windows-msvc <<<"$installed_targets" &&
+   { [[ -n "$RUSTUP_BIN" && -x "$RUSTUP_BIN/cargo-xwin" ]] || [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-xwin" ]] || have cargo-xwin; }; then
+  ok "cargo-xwin (optional)" "found, with aarch64-pc-windows-msvc (guest/tools/build-agent.sh --msvc)"
+else
+  printf '  --    %-22s %s\n' "cargo-xwin (optional)" "not set up; only for build-agent.sh --msvc (downloads Microsoft's CRT/SDK, local use only)"
 fi
 
 # ---------------------------------------------------------------- summary

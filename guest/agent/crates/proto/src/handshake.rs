@@ -28,6 +28,8 @@ pub mod capability {
     pub const APPS: &str = "apps.v1";
     pub const CLIPBOARD: &str = "clipboard.v1";
     pub const DRAG_DROP: &str = "dragdrop.v1";
+    /// SetAtlas and AtlasFrame: per-window pixels through the atlas overlay (WP5.4).
+    pub const ATLAS: &str = "atlas.v1";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

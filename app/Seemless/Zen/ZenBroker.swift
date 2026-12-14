@@ -1,0 +1,394 @@
+import AppKit
+import SeemlessKit
+
+/// Zen with one Mac process per Windows program (WP6.8, docs/05 "Per-app
+/// host processes"). The main app keeps the VM's agent channel and Zen's
+/// QMP input monitor, relays both to a `SeemlessAppHost` process per
+/// program (`ZenAgentRelay`, `ZenQMPRelay`), launches and quits those
+/// processes (`AppHostPlan`), asks the guest for the display size, and hands
+/// over to the desktop window when the last program closes. Each host draws
+/// its own windows from its own `DisplayClient`.
+@MainActor
+final class ZenBroker {
+    let vm: String
+    private let run: RunPaths
+    private let layout: StorageLayout
+    private let pointsPerPixel: CGFloat
+    /// The main app holds the atlas lease (the VM's per-window capture setting).
+    private var holdsAtlas = true
+    private var developer = DeveloperSettings()
+    private let display: DisplayClient
+    let agent: AgentClient
+    private let qmp: QMPClient
+    private let agentRelay: ZenAgentRelay
+    private let qmpRelay: ZenQMPRelay
+    private let socketDir: URL
+    private var model: ZenWindowModel
+    private var plan = AppHostPlan()
+    private var lastWindowWatch = ZenLastWindowWatch()
+    private var lastWindowCheck: Task<Void, Never>?
+    private var planCheck: Task<Void, Never>?
+    private var awaitingFirstSnapshot = true
+    private var tasks: [Task<Void, Never>] = []
+    private var observers: [NSObjectProtocol] = []
+    private var stopped = false
+    private var serial = 0
+    private var lastDisplayRequest: (width: Int, height: Int)?
+    /// The relay's events, validated, for growing the display (WP5.4).
+    private var atlas = ZenAtlas()
+    private var atlasGrowth = ZenAtlasGrowth()
+    private let clockStart = ContinuousClock.now
+
+    private struct Host {
+        var identity: AppHostIdentity
+        var agentPort: ZenAgentRelay.PortID
+        var qmpPort: ZenQMPRelay.PortID
+        var app: NSRunningApplication?
+    }
+    private var hosts: [String: Host] = [:]
+    /// Launches in progress, so a quick quit/relaunch doesn't double up.
+    private var launching: Set<String> = []
+
+    /// Called once when Zen ends by itself (agent gone or silent, VM
+    /// stopped), with the reason to show (nil: nothing to report); not after `stop()`.
+    var onEnd: ((ZenBroker, String?) -> Void)?
+    /// Called once, instead of `onEnd`, when the guest closed its last app window.
+    var onLastWindowClosed: ((ZenBroker) -> Void)?
+    /// Finishes once `stop()` has closed the QMP input connection.
+    private(set) var closed: Task<Void, Never>?
+
+    /// `atlas`: the VM's per-window capture setting (`DisplayPreferences.zenAtlas`).
+    /// `developer`: the app's developer settings, passed on to each host.
+    static func start(vm: String, run: RunPaths, agentSocket: URL, pointsPerPixel: CGFloat,
+                      layout: StorageLayout, atlas: Bool, developer: DeveloperSettings) async throws -> ZenBroker {
+        let display = try DisplayClient(run: run)
+        var size: (width: Int, height: Int)?
+        for _ in 0..<50 {
+            if let f = display.latestFrame() { size = (f.width, f.height); break }
+            if let sc = display.scanout(), sc.width > 0, sc.height > 0 { size = (sc.width, sc.height); break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard let size else { display.close(); throw ZenSession.StartError.noFrame }
+        let qmpSocket = FileManager.default.fileExists(atPath: run.inputSocket.path(percentEncoded: false))
+            ? run.inputSocket : run.controlSocket
+        let qmp: QMPClient
+        do { qmp = try await QMPClient.connect(socket: qmpSocket, timeout: .seconds(5)) } catch { display.close(); throw error }
+        let agent: AgentClient
+        do {
+            agent = try await AgentClient.connect(
+                socket: agentSocket,
+                options: AgentClient.Options(capabilities: ZenSession.capabilities),
+                connectTimeout: .seconds(3))
+        } catch {
+            await qmp.close()
+            display.close()
+            throw error
+        }
+        let dir = AppHostSockets.directory(layout: layout)
+        do { try AppHostSockets.prepare(dir) } catch {
+            await qmp.close(); await agent.close(); display.close()
+            throw error
+        }
+        let broker = ZenBroker(vm: vm, run: run, layout: layout, pointsPerPixel: pointsPerPixel, display: display,
+                               agent: agent, qmp: qmp, socketDir: dir, size: size)
+        broker.holdsAtlas = atlas
+        broker.developer = developer
+        await broker.agentRelay.start()
+        broker.begin()
+        return broker
+    }
+
+    private init(vm: String, run: RunPaths, layout: StorageLayout, pointsPerPixel: CGFloat, display: DisplayClient,
+                 agent: AgentClient, qmp: QMPClient, socketDir: URL, size: (width: Int, height: Int)) {
+        self.vm = vm
+        self.run = run
+        self.layout = layout
+        self.pointsPerPixel = pointsPerPixel
+        self.display = display
+        self.agent = agent
+        self.qmp = qmp
+        self.socketDir = socketDir
+        agentRelay = ZenAgentRelay(upstream: agent)
+        qmpRelay = ZenQMPRelay(upstream: qmp)
+        model = ZenWindowModel(bounds: GuestRect(x: 0, y: 0, width: size.width, height: size.height))
+    }
+
+    private func begin() {
+        requestDisplaySize()
+        let relay = agentRelay
+        tasks.append(Task { [weak self] in
+            for await e in relay.events {
+                guard let body = e.body else { continue }
+                self?.handle(body)
+            }
+            self?.end("The connection to the Windows agent closed.")
+        })
+        tasks.append(Task { [weak self] in
+            for await state in relay.states {
+                switch state {
+                case .unresponsive: self?.end("The Windows agent stopped responding.")
+                case .peerRestarted:
+                    self?.atlas.reset()
+                    self?.lastWindowWatch.reset()
+                    self?.lastWindowCheck?.cancel()
+                default: break
+                }
+            }
+        })
+        // The main app holds the atlas lease; the hosts read the AtlasFrames
+        // the relay forwards (tier 1, WP5.4).
+        if holdsAtlas {
+            let agent = agent, vm = vm
+            tasks.append(Task { [weak self] in await ZenSession.holdAtlasLease(agent, vm: vm) { self?.stopped ?? true } })
+        }
+        let qmp = qmp
+        tasks.append(Task { [weak self] in
+            for await _ in qmp.events {}
+            self?.end(nil)          // the VM stopped
+        })
+        tasks.append(Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self else { return }
+                self.checkDisplaySize()
+            }
+        })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.requestDisplaySize() }
+        })
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let pid = app?.processIdentifier
+            MainActor.assumeIsolated { if let pid { self?.hostTerminated(pid: pid) } }
+        })
+    }
+
+    private var now: Double {
+        let d = ContinuousClock.now - clockStart
+        return Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+    }
+
+    // MARK: Window feed
+
+    private func handle(_ body: Seemless_V1_Envelope.OneOf_Body) {
+        guard !stopped else { return }
+        _ = model.apply(body)
+        switch body {
+        case .windowSnapshot, .windowAdded, .windowUpdated, .windowRemoved: break
+        case .atlasFrame(let f):
+            // Hosts draw; the broker only grows the display when windows don't fit.
+            if (try? atlas.apply(f)) != nil, let screen = NSScreen.screens.first {
+                let base = ZenGeometry.guestDisplaySize(forUsableArea: screen.visibleFrame.size, pointsPerPixel: pointsPerPixel)
+                if atlasGrowth.update(atlas, base: base) { requestDisplaySize() }
+            }
+            return
+        default: return
+        }
+        updatePlan()
+        if case .windowSnapshot = body, awaitingFirstSnapshot {
+            awaitingFirstSnapshot = false
+            scheduleLastWindowCheck(lastWindowWatch.firstSnapshot(hasOpenWindows: model.hasOpenAppWindows, now: now))
+            return
+        }
+        scheduleLastWindowCheck(lastWindowWatch.update(hasOpenWindows: model.hasOpenAppWindows, now: now))
+    }
+
+    private func scheduleLastWindowCheck(_ action: ZenLastWindowWatch.Action) {
+        guard case .checkAfter(let delay) = action else { return }
+        lastWindowCheck?.cancel()
+        lastWindowCheck = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, !self.stopped,
+                  self.lastWindowWatch.shouldSwitch(hasOpenWindows: self.model.hasOpenAppWindows, now: self.now)
+            else { return }
+            self.stop()
+            self.onLastWindowClosed?(self)
+        }
+    }
+
+    private func updatePlan() {
+        guard !stopped else { return }
+        let open = AppHostPlan.openApps(model.windows, order: model.order)
+        for action in plan.update(openApps: open.keys, frontApp: open.front, now: now) {
+            switch action {
+            case .launch(let key, let activate): launch(key, activate: activate)
+            case .quit(let key): quit(key)
+            case .checkAfter(let delay):
+                planCheck?.cancel()
+                planCheck = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled else { return }
+                    self?.updatePlan()
+                }
+            }
+        }
+    }
+
+    // MARK: Hosts
+
+    private func launch(_ key: String, activate: Bool) {
+        guard !launching.contains(key), hosts[key] == nil else { return }
+        launching.insert(key)
+        let identity = AppHostIdentity(vm: vm, appKey: key)
+        serial += 1
+        let agentSocket = AppHostSockets.agent(socketDir, identity: identity, serial: serial)
+        let qmpSocket = AppHostSockets.qmp(socketDir, identity: identity, serial: serial)
+        let layout = layout
+        Task {
+            defer { launching.remove(key) }
+            do {
+                guard let exe = Bundle.main.executableURL else { throw AppHostError.badLaunch("no executable") }
+                await prefetchIcon(identity)
+                // Writing and signing touch the disk (codesign runs ~0.1 s): off the main actor.
+                let bundle = try await Task.detached {
+                    let r = try AppHostBundle.ensure(identity, executable: exe, layout: layout)
+                    if r.changed { try AppHostBundle.sign(r.url) }
+                    return r.url
+                }.value
+                guard !stopped, plan.running.contains(key) else { return }
+                let agentPort = try await agentRelay.openPort(socket: agentSocket, appKey: key)
+                let qmpPort: ZenQMPRelay.PortID
+                do { qmpPort = try await qmpRelay.openPort(socket: qmpSocket) } catch {
+                    await agentRelay.closePort(agentPort); throw error
+                }
+                hosts[key] = Host(identity: identity, agentPort: agentPort, qmpPort: qmpPort)
+                let args = AppHostLaunch(vm: vm, appKey: key, runDirectory: run.directory.path(percentEncoded: false),
+                                         agentSocket: agentSocket.path(percentEncoded: false),
+                                         qmpSocket: qmpSocket.path(percentEncoded: false),
+                                         pointsPerPixel: Double(pointsPerPixel), activate: activate, parentPID: getpid(),
+                                         zenStats: developer.zenStats, minimizeTest: developer.minimizeTestDelay)
+                let config = NSWorkspace.OpenConfiguration()
+                config.arguments = args.arguments
+                config.createsNewApplicationInstance = true
+                config.activates = activate
+                config.addsToRecentItems = false
+                // Developer settings reach the hosts in `args`, never through the environment (D17).
+                let app = try await NSWorkspace.shared.openApplication(at: bundle, configuration: config)
+                if hosts[key] != nil { hosts[key]?.app = app } else { app.terminate() }
+                NSLog("Zen %@: launched %@ (pid %d) for %@", vm, identity.displayName, app.processIdentifier, key)
+            } catch {
+                NSLog("Zen %@: couldn't launch the app host for %@: %@", vm, key, String(describing: error))
+                closePorts(key)
+                plan.hostExited(key, now: now)
+                updatePlan()
+            }
+        }
+    }
+
+    /// The program's icon into the bundle's icon cache before its first
+    /// launch (WP6.8b), so the bundle, its Dock tile and Cmd-Tab show the
+    /// real icon from the start instead of the placeholder. Hosts fetch it
+    /// again at launch (the agent caches it) and refresh the cache.
+    private func prefetchIcon(_ identity: AppHostIdentity) async {
+        let cache = AppHostBundle.iconCache(identity, layout: layout)
+        guard !FileManager.default.fileExists(atPath: cache.path(percentEncoded: false)),
+              let iconID = model.windows.values.first(where: { $0.appKey == identity.appKey && $0.iconID != 0 })?.iconID
+        else { return }
+        do {
+            let reply = try await agent.request(.getIcon(.with { $0.iconID = iconID; $0.size = AppHostIcon.requestSize }),
+                                                timeout: .seconds(4))
+            guard case .iconImage(let icon) = reply.body, icon.iconID == iconID else { return }
+            let png = icon.png
+            try FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try await Task.detached { _ = try AppHostIcon.save(png: png, to: cache) }.value
+        } catch {
+            NSLog("Zen %@: no icon for %@: %@", vm, identity.displayName, String(describing: error))
+        }
+    }
+
+    /// The program has no windows left: closing its relay connections ends
+    /// the host's session, and it quits by itself (terminated if it hangs).
+    private func quit(_ key: String) {
+        guard let host = hosts[key] else { return }
+        closePorts(key)
+        let app = host.app
+        Task {
+            try? await Task.sleep(for: .seconds(3))
+            if let app, !app.isTerminated { app.forceTerminate() }
+        }
+    }
+
+    private func closePorts(_ key: String) {
+        guard let host = hosts.removeValue(forKey: key) else { return }
+        let agentRelay = agentRelay, qmpRelay = qmpRelay
+        Task {
+            await agentRelay.closePort(host.agentPort)
+            await qmpRelay.closePort(host.qmpPort)
+        }
+    }
+
+    private func hostTerminated(pid: pid_t) {
+        guard let (key, _) = hosts.first(where: { $0.value.app?.processIdentifier == pid }) else { return }
+        NSLog("Zen %@: the app host for %@ exited", vm, key)
+        closePorts(key)
+        plan.hostExited(key, now: now)
+        updatePlan()
+    }
+
+    // MARK: Display size (as single-process Zen does)
+
+    private func checkDisplaySize() {
+        guard !stopped, let s = display.scanout(), s.width > 0, s.height > 0,
+              s.width != model.bounds.width || s.height != model.bounds.height else { return }
+        _ = model.setBounds(GuestRect(x: 0, y: 0, width: s.width, height: s.height))
+        updatePlan()
+    }
+
+    private func requestDisplaySize() {
+        guard !stopped, let screen = NSScreen.screens.first else { return }
+        let size = atlasGrowth.size(base: ZenGeometry.guestDisplaySize(forUsableArea: screen.visibleFrame.size, pointsPerPixel: pointsPerPixel))
+        if let last = lastDisplayRequest, last == size { return }
+        lastDisplayRequest = size
+        var mm = (width: 0, height: 0)
+        if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
+            let content = CGSize(width: CGFloat(size.width) * pointsPerPixel, height: CGFloat(size.height) * pointsPerPixel)
+            mm = DisplayResize.physicalSize(forContent: content, screenPoints: screen.frame.size, screenMillimetres: CGDisplayScreenSize(id))
+        }
+        do {
+            try display.requestSize(width: size.width, height: size.height, widthMM: mm.width, heightMM: mm.height)
+        } catch {
+            NSLog("Zen %@: display size request failed: %@", vm, String(describing: error))
+        }
+    }
+
+    // MARK: Ending
+
+    /// Ends Zen: every host's relay connection closes, so every host quits.
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        for o in observers {
+            NotificationCenter.default.removeObserver(o)
+            NSWorkspace.shared.notificationCenter.removeObserver(o)
+        }
+        observers.removeAll()
+        lastWindowCheck?.cancel()
+        planCheck?.cancel()
+        for t in tasks { t.cancel() }
+        let apps = hosts.values.compactMap(\.app)
+        hosts.removeAll()
+        let agentRelay = agentRelay, qmpRelay = qmpRelay, agent = agent, qmp = qmp
+        // Relay sockets are unlinked as their ports close; the directory is
+        // shared with other VMs' brokers and stays.
+        closed = Task {
+            await ZenSession.releaseAtlas(agent)     // before the desktop window shows the scanout
+            await qmpRelay.stop()
+            await agentRelay.stop()
+            await qmp.close()
+            await agent.close()
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(3))
+            for app in apps where !app.isTerminated { app.forceTerminate() }
+        }
+        display.close()
+    }
+
+    private func end(_ reason: String?) {
+        guard !stopped else { return }
+        stop()
+        onEnd?(self, reason)
+    }
+}

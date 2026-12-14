@@ -355,6 +355,8 @@ public actor VMManager {
         try await requireStopped(name)
         owned[name] = nil
         try store.delete(name)
+        // Its Zen app host bundles (WP6.8) go with it.
+        try? FileManager.default.removeItem(at: store.layout.appHosts(vm: name))
     }
 
     public func diskInfo(_ name: String) async throws -> DiskTool.ImageInfo {

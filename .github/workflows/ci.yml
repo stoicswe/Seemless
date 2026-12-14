@@ -19,12 +19,14 @@ jobs:
 
       # GitHub's macOS images install rustup with Homebrew (keg-only, no
       # ~/.cargo/bin); scripts/lib/rust-env.sh finds it there.
+      # The published agent's target (LLVM-MinGW, docs/10 Q12). check.sh only
+      # runs `cargo check` for it, so the LLVM-MinGW toolchain is not needed.
       - name: Rust toolchain from guest/agent/rust-toolchain.toml, plus the Windows target
         working-directory: guest/agent
         run: |
           rustup --version
           rustup toolchain install --no-self-update
-          rustup target add aarch64-pc-windows-msvc
+          rustup target add aarch64-pc-windows-gnullvm
           rustup show active-toolchain
 
       - name: Checks

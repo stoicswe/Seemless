@@ -47,8 +47,13 @@ final class ZenWindow: NSWindow {
         collectionBehavior = [.managed, .participatesInCycle, .fullScreenNone]
         isMovable = true                       // only performDrag moves it: there is no title bar to grab
         animationBehavior = .documentWindow
-        minSize = CGSize(width: 160, height: 80)
+        minSize = Self.baseMinSize
     }
+
+    static let baseMinSize = CGSize(width: 160, height: 80)
+
+    /// The app's minimum size as learned from the guest (`ZenMinimumSize`).
+    var appMinimum = ZenMinimumSize()
 
     // A borderless window cannot become key unless it says so.
     override var canBecomeKey: Bool { true }
@@ -132,6 +137,8 @@ protocol ZenInputSink: AnyObject {
     /// What a mouse-down here should do, from the last hit test (synchronous:
     /// the hover hit test ran while the pointer moved here).
     func hitArea(atMac point: CGPoint, in window: ZenWindow) -> ZenHitArea
+    /// Shows the guest's pointer shape as the Mac cursor (`CursorShape`).
+    func applyCursor()
 }
 
 /// Shared Metal state and the current scanout texture. All Zen windows
@@ -207,20 +214,37 @@ final class ZenCropView: NSView {
     private let renderer: ZenRenderer
     private weak var input: ZenInputSink?
     private var lastSerial: UInt64 = 0
+    /// Something was presented since the last size change.
+    var hasDrawn: Bool { lastSerial != 0 }
+    /// Frames drawn so far (Zen diagnostics).
+    private(set) var framesDrawn = 0
     private var lastCrop = (u: 0.0, v: 0.0, width: 0.0, height: 0.0)
     private var tracking: NSTrackingArea?
 
-    var textureRect = (u: 0.0, v: 0.0, width: 0.0, height: 0.0) {
+    typealias Crop = (u: Double, v: Double, width: Double, height: Double)
+    /// The window's desktop rectangle (tier 2), set from the window model.
+    var textureRect: Crop = (u: 0.0, v: 0.0, width: 0.0, height: 0.0) {
         didSet { if textureRect != oldValue { render() } }
     }
+    /// Picks the crop at each draw (the session: the window's atlas slot,
+    /// its desktop rectangle, or nil to keep the last picture, WP5.4).
+    /// Without one, `textureRect`.
+    var cropProvider: (() -> Crop?)?
     /// The guest window's size in Mac points. The crop is drawn at this size
     /// from the top-left, never stretched to the view: during a live resize
     /// the view leads and the guest catches up (the gap is background).
     var contentSize: CGSize = .zero {
         didSet { if contentSize != oldValue { lastSerial = 0; render() } }
     }
-    /// Shown where the guest window has not caught up with a resize yet.
-    private static let gapColor = MTLClearColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1)
+    /// Shown where the guest window has not caught up with a resize yet:
+    /// close to Windows' own window background in the current appearance
+    /// (the guest follows the Mac's light/dark setting), so the growing edge
+    /// does not flash (testing 2026-12-13: light grey against a dark app).
+    private var gapColor: MTLClearColor {
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        return dark ? MTLClearColor(red: 0.125, green: 0.125, blue: 0.125, alpha: 1)
+                    : MTLClearColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1)
+    }
     /// True while macOS drags the window (started from the Windows title bar).
     private(set) var isDragging = false
     var cornerRadius: CGFloat = 0 {
@@ -258,7 +282,7 @@ final class ZenCropView: NSView {
         super.viewDidMoveToWindow()
         guard let window else { return }
         if tracking == nil {  // once: this runs again whenever the view changes window
-            let t = NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+            let t = NSTrackingArea(rect: .zero, options: [.mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
             addTrackingArea(t)
             tracking = t
         }
@@ -288,16 +312,24 @@ final class ZenCropView: NSView {
     @discardableResult
     func encode(into cb: MTLCommandBuffer) -> Bool {
         guard let window, let (texture, serial) = renderer.currentTexture() else { return false }
-        guard serial != lastSerial || textureRect != lastCrop, textureRect.width > 0, textureRect.height > 0 else { return false }
-        let fit = ZenGeometry.fit(crop: textureRect, content: contentSize, view: bounds.size)
+        let rect: Crop
+        if let cropProvider {
+            guard let r = cropProvider() else { return false }
+            rect = r
+        } else {
+            rect = textureRect
+        }
+        guard serial != lastSerial || rect != lastCrop, rect.width > 0, rect.height > 0 else { return false }
+        let fit = ZenGeometry.fit(crop: rect, content: contentSize, view: bounds.size)
         guard fit.size.width > 0, fit.size.height > 0, let drawable = metalLayer.nextDrawable() else { return false }
         lastSerial = serial
-        lastCrop = textureRect
+        lastCrop = rect
+        framesDrawn += 1
         let crop = fit.crop
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = drawable.texture
         rp.colorAttachments[0].loadAction = .clear
-        rp.colorAttachments[0].clearColor = Self.gapColor
+        rp.colorAttachments[0].clearColor = gapColor
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return false }
         let scale = Double(window.backingScaleFactor)
@@ -326,6 +358,10 @@ final class ZenCropView: NSView {
     }
 
     private var zenWindow: ZenWindow? { window as? ZenWindow }
+
+    // The Mac pointer takes the guest's shape (I-beam over text, arrows on
+    // edges), never Windows' bitmap (docs/05 "Pointer").
+    override func cursorUpdate(with event: NSEvent) { input?.applyCursor() }
 
     override func mouseMoved(with e: NSEvent) { if let w = zenWindow { input?.pointer(atMac: macPoint(e), in: w, hover: true) } }
     override func mouseDragged(with e: NSEvent) { drag(e) }

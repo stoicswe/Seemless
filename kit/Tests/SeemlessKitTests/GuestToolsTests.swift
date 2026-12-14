@@ -40,14 +40,14 @@ import Testing
         #expect(!none.hasAgent)
     }
 
-    @Test func locateFindsEnvironmentAndRepositoryFolders() throws {
+    @Test func locateFindsExplicitAndRepositoryFolders() throws {
         let tools = try makeTools(version: "1")
         defer { try? FileManager.default.removeItem(at: tools.root) }
-        #expect(GuestTools.locate(environment: ["SEEMLESS_GUEST_TOOLS": tools.root.path(percentEncoded: false)]) == tools)
+        #expect(GuestTools.locate(explicit: tools.root) == tools)
 
         let empty = try makeTools(version: "1", exes: false)
         defer { try? FileManager.default.removeItem(at: empty.root) }
-        #expect(GuestTools.locate(environment: ["SEEMLESS_GUEST_TOOLS": empty.root.path(percentEncoded: false)]) == nil,
+        #expect(GuestTools.locate(explicit: empty.root) == nil,
                 "a folder without the agent binaries does not count")
 
         // <repo>/build/guest-tools found from a working directory inside the repo.
@@ -60,7 +60,7 @@ import Testing
         }
         let cwd = repo.appending(path: "kit/Sources", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
-        let found = GuestTools.locate(environment: [:], executable: URL(filePath: "/nonexistent/bin/x"), currentDirectory: cwd)
+        let found = GuestTools.locate(executable: URL(filePath: "/nonexistent/bin/x"), currentDirectory: cwd)
         #expect(found?.root.standardizedFileURL.path == inRepo.root.standardizedFileURL.path)
     }
 }

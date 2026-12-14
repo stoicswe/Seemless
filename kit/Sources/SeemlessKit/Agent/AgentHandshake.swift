@@ -20,6 +20,8 @@ public enum AgentHandshake {
         public static let apps = "apps.v1"
         public static let clipboard = "clipboard.v1"
         public static let dragDrop = "dragdrop.v1"
+        /// SetAtlas and AtlasFrame: per-window pixels through the atlas overlay (WP5.4).
+        public static let atlas = "atlas.v1"
     }
 
     public struct Negotiated: Sendable, Equatable {

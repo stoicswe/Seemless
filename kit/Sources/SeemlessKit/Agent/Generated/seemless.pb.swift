@@ -26,6 +26,11 @@
 // - A breaking change bumps protocol_major.
 // - No `map` fields: golden-frame tests need deterministic encoding.
 
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
+import Foundation
+#endif
 import SwiftProtobuf
 
 // If the compiler emits an error on this type, it is because this file
@@ -582,6 +587,22 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     set {_uniqueStorage()._body = .fullscreenState(newValue)}
   }
 
+  public var cursorShape: Seemless_V1_CursorShape {
+    get {
+      if case .cursorShape(let v)? = _storage._body {return v}
+      return Seemless_V1_CursorShape()
+    }
+    set {_uniqueStorage()._body = .cursorShape(newValue)}
+  }
+
+  public var setAtlas: Seemless_V1_SetAtlas {
+    get {
+      if case .setAtlas(let v)? = _storage._body {return v}
+      return Seemless_V1_SetAtlas()
+    }
+    set {_uniqueStorage()._body = .setAtlas(newValue)}
+  }
+
   /// Apps and shell: 70-99
   public var listApps: Seemless_V1_ListApps {
     get {
@@ -679,6 +700,14 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     set {_uniqueStorage()._body = .runCommandResult(newValue)}
   }
 
+  public var iconImage: Seemless_V1_IconImage {
+    get {
+      if case .iconImage(let v)? = _storage._body {return v}
+      return Seemless_V1_IconImage()
+    }
+    set {_uniqueStorage()._body = .iconImage(newValue)}
+  }
+
   /// Clipboard and drag and drop: 100-119
   public var clipboardOffer: Seemless_V1_ClipboardOffer {
     get {
@@ -769,6 +798,8 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     case hitTestResult(Seemless_V1_HitTestResult)
     case cursorState(Seemless_V1_CursorState)
     case fullscreenState(Seemless_V1_FullscreenState)
+    case cursorShape(Seemless_V1_CursorShape)
+    case setAtlas(Seemless_V1_SetAtlas)
     /// Apps and shell: 70-99
     case listApps(Seemless_V1_ListApps)
     case appList(Seemless_V1_AppList)
@@ -782,6 +813,7 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     case trayInvoke(Seemless_V1_TrayInvoke)
     case runCommand(Seemless_V1_RunCommand)
     case runCommandResult(Seemless_V1_RunCommandResult)
+    case iconImage(Seemless_V1_IconImage)
     /// Clipboard and drag and drop: 100-119
     case clipboardOffer(Seemless_V1_ClipboardOffer)
     case clipboardRequest(Seemless_V1_ClipboardRequest)
@@ -1313,6 +1345,9 @@ public nonisolated struct Seemless_V1_WindowRemoved: Sendable {
   public init() {}
 }
 
+/// Where one window's pixels are in the atlas (tier 1, docs/05). The window's
+/// captured content (its frame bounds) is the content_size rectangle at
+/// atlas_rect's origin; atlas_rect is the slot, never smaller than the content.
 public nonisolated struct Seemless_V1_AtlasEntry: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1346,6 +1381,16 @@ public nonisolated struct Seemless_V1_AtlasEntry: Sendable {
   fileprivate var _contentSize: Seemless_V1_Size? = nil
 }
 
+/// The atlas layout (atlas.v1, WP5.4). Sent when the layout or `shown`
+/// changes; `serial` only grows (per agent run). It lists every window whose
+/// pixels are in both swapchain buffers now, at that slot and size (a full
+/// layout, not a delta). A window's pixels stay in its rect until a newer
+/// AtlasFrame: before a present that moves, resizes or clears a listed
+/// window, the agent first sends a frame without it, and it returns once
+/// both buffers hold it again. `shown: false` comes before the overlay goes. `dropped`: windows being captured
+/// that did not fit. `atlas_size`: the overlay, which covers the guest display
+/// from (0, 0). `shown`: the overlay is on screen; while false the scanout
+/// shows the desktop (tier 2) and `entries` is empty.
 public nonisolated struct Seemless_V1_AtlasFrame: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1355,11 +1400,44 @@ public nonisolated struct Seemless_V1_AtlasFrame: Sendable {
 
   public var entries: [Seemless_V1_AtlasEntry] = []
 
+  public var dropped: [UInt64] = []
+
+  public var atlasSize: Seemless_V1_Size {
+    get {_atlasSize ?? Seemless_V1_Size()}
+    set {_atlasSize = newValue}
+  }
+  /// Returns true if `atlasSize` has been explicitly set.
+  public var hasAtlasSize: Bool {self._atlasSize != nil}
+  /// Clears the value of `atlasSize`. Subsequent reads from it will return its default value.
+  public mutating func clearAtlasSize() {self._atlasSize = nil}
+
+  public var shown: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _atlasSize: Seemless_V1_Size? = nil
+}
+
+/// Request (atlas.v1): turn the atlas overlay on or off. On is a lease: the
+/// host repeats SetAtlas{enabled: true} at least every 2 s and the agent takes
+/// the overlay down 6 s after the last one, on a new host Hello, or on
+/// SetAtlas{enabled: false}. Reply: Ack, or Error UNSUPPORTED (no capture on
+/// this guest) / INTERNAL.
+public nonisolated struct Seemless_V1_SetAtlas: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var enabled: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 }
 
+/// The guest's foreground window changed; id 0: not a window the agent reports.
 public nonisolated struct Seemless_V1_ForegroundChanged: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1384,6 +1462,8 @@ public nonisolated struct Seemless_V1_PointerFocus: Sendable {
   public init() {}
 }
 
+/// Request: make the window the guest's foreground window (Mac key window).
+/// Reply: Activated, or Error INTERNAL when Windows kept another window in front.
 public nonisolated struct Seemless_V1_Activate: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1408,6 +1488,8 @@ public nonisolated struct Seemless_V1_Activated: Sendable {
   public init() {}
 }
 
+/// Request: a Mac app took focus; the agent moves the guest foreground to a
+/// hidden window of its own. Reply: Ack.
 public nonisolated struct Seemless_V1_Deactivate: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1565,6 +1647,113 @@ public nonisolated struct Seemless_V1_CursorState: Sendable {
   fileprivate var _clipRect: Seemless_V1_Rect? = nil
 }
 
+/// The guest pointer's shape as a standard kind (docs/05 "Pointer", WP5.3):
+/// the Mac shows the matching native cursor, never Windows' bitmap. Custom
+/// cursors are ARROW.
+public nonisolated struct Seemless_V1_CursorShape: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var kind: Seemless_V1_CursorShape.Kind = .unspecified
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public nonisolated enum Kind: SwiftProtobuf.Enum, Swift.CaseIterable {
+    public typealias RawValue = Int
+    case unspecified // = 0
+    case arrow // = 1
+    case ibeam // = 2
+    case wait // = 3
+    case cross // = 4
+    case upArrow // = 5
+    case sizeNwse // = 6
+    case sizeNesw // = 7
+    case sizeWe // = 8
+    case sizeNs // = 9
+    case sizeAll // = 10
+    case no // = 11
+    case hand // = 12
+    case appStarting // = 13
+    case help // = 14
+
+    /// The guest hides its pointer (an app called ShowCursor(FALSE), typing).
+    case hidden // = 15
+    case UNRECOGNIZED(Int)
+
+    public init() {
+      self = .unspecified
+    }
+
+    public init?(rawValue: Int) {
+      switch rawValue {
+      case 0: self = .unspecified
+      case 1: self = .arrow
+      case 2: self = .ibeam
+      case 3: self = .wait
+      case 4: self = .cross
+      case 5: self = .upArrow
+      case 6: self = .sizeNwse
+      case 7: self = .sizeNesw
+      case 8: self = .sizeWe
+      case 9: self = .sizeNs
+      case 10: self = .sizeAll
+      case 11: self = .no
+      case 12: self = .hand
+      case 13: self = .appStarting
+      case 14: self = .help
+      case 15: self = .hidden
+      default: self = .UNRECOGNIZED(rawValue)
+      }
+    }
+
+    public var rawValue: Int {
+      switch self {
+      case .unspecified: return 0
+      case .arrow: return 1
+      case .ibeam: return 2
+      case .wait: return 3
+      case .cross: return 4
+      case .upArrow: return 5
+      case .sizeNwse: return 6
+      case .sizeNesw: return 7
+      case .sizeWe: return 8
+      case .sizeNs: return 9
+      case .sizeAll: return 10
+      case .no: return 11
+      case .hand: return 12
+      case .appStarting: return 13
+      case .help: return 14
+      case .hidden: return 15
+      case .UNRECOGNIZED(let i): return i
+      }
+    }
+
+    // The compiler won't synthesize support with the UNRECOGNIZED case.
+    public static let allCases: [Seemless_V1_CursorShape.Kind] = [
+      .unspecified,
+      .arrow,
+      .ibeam,
+      .wait,
+      .cross,
+      .upArrow,
+      .sizeNwse,
+      .sizeNesw,
+      .sizeWe,
+      .sizeNs,
+      .sizeAll,
+      .no,
+      .hand,
+      .appStarting,
+      .help,
+      .hidden,
+    ]
+
+  }
+
+  public init() {}
+}
+
 public nonisolated struct Seemless_V1_FullscreenState: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1579,7 +1768,9 @@ public nonisolated struct Seemless_V1_FullscreenState: Sendable {
   public init() {}
 }
 
-/// Request; the reply is AppList.
+/// Request; the reply is AppList: the installed programs, as Start's "All
+/// apps" shows them (the shell's Apps folder: Start menu shortcuts for all
+/// users and the current user, and packaged apps). Agent 0.0.13.
 public nonisolated struct Seemless_V1_ListApps: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1595,6 +1786,9 @@ public nonisolated struct Seemless_V1_App: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
+  /// In AppList: the program's id in the Apps folder (an AUMID for a
+  /// packaged app, else a path the shell resolves). Opaque to the host: it
+  /// only sends it back in Launch.
   public var appKey: String = String()
 
   public var name: String = String()
@@ -1603,6 +1797,7 @@ public nonisolated struct Seemless_V1_App: Sendable {
 
   public var args: [String] = []
 
+  /// GetIcon resolves it while this list is the agent's latest.
   public var iconID: UInt64 = 0
 
   public var source: Seemless_V1_App.Source = .unspecified
@@ -1676,7 +1871,9 @@ public nonisolated struct Seemless_V1_AppsChanged: Sendable {
   public init() {}
 }
 
-/// Request; the reply is BulkOffer, then the PNG arrives on the bulk port.
+/// Request. Sizes up to 256: the reply is IconImage on the control channel
+/// (WP6.8; icons are small). 512: BulkOffer, then the PNG on the bulk port
+/// (once the bulk channel exists).
 public nonisolated struct Seemless_V1_GetIcon: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1686,6 +1883,24 @@ public nonisolated struct Seemless_V1_GetIcon: Sendable {
 
   /// 32, 64, 256 or 512.
   public var size: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Reply to GetIcon (size <= 256): a PNG. The host accepts at most 512 KiB
+/// that decodes to at most 1024x1024 (AppHostIcon).
+public nonisolated struct Seemless_V1_IconImage: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var iconID: UInt64 = 0
+
+  public var size: UInt32 = 0
+
+  public var png: Data = Data()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1711,6 +1926,10 @@ public nonisolated struct Seemless_V1_BulkOffer: Sendable {
   public init() {}
 }
 
+/// Request; the reply is Ack once the program was handed to the shell (its
+/// window follows in the window feed). Agent 0.0.13 accepts only an app_key
+/// from its latest AppList (INVALID_ARGUMENT otherwise), never a path, and no
+/// args, files or verb yet (UNSUPPORTED).
 public nonisolated struct Seemless_V1_Launch: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -2103,7 +2322,7 @@ nonisolated extension Seemless_V1_DataFormat: SwiftProtobuf._ProtoNameProviding 
 
 nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Envelope"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}reply_to\0\u{2}\u{8}hello\0\u{1}ping\0\u{1}pong\0\u{1}error\0\u{1}ack\0\u{4}\u{6}session_state\0\u{3}set_host_info\0\u{3}time_sync\0\u{1}shutdown\0\u{3}get_guest_info\0\u{3}guest_info\0\u{3}update_tools\0\u{4}\u{e}window_snapshot\0\u{3}window_added\0\u{3}window_updated\0\u{3}window_removed\0\u{3}atlas_frame\0\u{3}foreground_changed\0\u{3}pointer_focus\0\u{1}activate\0\u{1}activated\0\u{1}deactivate\0\u{3}set_window_rect\0\u{3}window_command\0\u{3}hit_test\0\u{3}hit_test_result\0\u{3}cursor_state\0\u{3}fullscreen_state\0\u{4}\u{f}list_apps\0\u{3}app_list\0\u{3}apps_changed\0\u{3}get_icon\0\u{3}bulk_offer\0\u{1}launch\0\u{3}open_on_host\0\u{1}notification\0\u{3}tray_items\0\u{3}tray_invoke\0\u{3}run_command\0\u{3}run_command_result\0\u{4}\u{13}clipboard_offer\0\u{3}clipboard_request\0\u{3}drag_enter\0\u{3}drag_move\0\u{3}drag_leave\0\u{1}drop\0\u{3}drag_start\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}reply_to\0\u{2}\u{8}hello\0\u{1}ping\0\u{1}pong\0\u{1}error\0\u{1}ack\0\u{4}\u{6}session_state\0\u{3}set_host_info\0\u{3}time_sync\0\u{1}shutdown\0\u{3}get_guest_info\0\u{3}guest_info\0\u{3}update_tools\0\u{4}\u{e}window_snapshot\0\u{3}window_added\0\u{3}window_updated\0\u{3}window_removed\0\u{3}atlas_frame\0\u{3}foreground_changed\0\u{3}pointer_focus\0\u{1}activate\0\u{1}activated\0\u{1}deactivate\0\u{3}set_window_rect\0\u{3}window_command\0\u{3}hit_test\0\u{3}hit_test_result\0\u{3}cursor_state\0\u{3}fullscreen_state\0\u{3}cursor_shape\0\u{3}set_atlas\0\u{4}\u{d}list_apps\0\u{3}app_list\0\u{3}apps_changed\0\u{3}get_icon\0\u{3}bulk_offer\0\u{1}launch\0\u{3}open_on_host\0\u{1}notification\0\u{3}tray_items\0\u{3}tray_invoke\0\u{3}run_command\0\u{3}run_command_result\0\u{3}icon_image\0\u{4}\u{12}clipboard_offer\0\u{3}clipboard_request\0\u{3}drag_enter\0\u{3}drag_move\0\u{3}drag_leave\0\u{1}drop\0\u{3}drag_start\0")
 
   fileprivate class _StorageClass {
     var _seq: UInt64 = 0
@@ -2506,6 +2725,32 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
             _storage._body = .fullscreenState(v)
           }
         }()
+        case 56: try {
+          var v: Seemless_V1_CursorShape?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .cursorShape(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .cursorShape(v)
+          }
+        }()
+        case 57: try {
+          var v: Seemless_V1_SetAtlas?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .setAtlas(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .setAtlas(v)
+          }
+        }()
         case 70: try {
           var v: Seemless_V1_ListApps?
           var hadOneofValue = false
@@ -2660,6 +2905,19 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
           if let v = v {
             if hadOneofValue {try decoder.handleConflictingOneOf()}
             _storage._body = .runCommandResult(v)
+          }
+        }()
+        case 82: try {
+          var v: Seemless_V1_IconImage?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .iconImage(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .iconImage(v)
           }
         }()
         case 100: try {
@@ -2884,6 +3142,14 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
         guard case .fullscreenState(let v)? = _storage._body else { preconditionFailure() }
         try visitor.visitSingularMessageField(value: v, fieldNumber: 55)
       }()
+      case .cursorShape?: try {
+        guard case .cursorShape(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 56)
+      }()
+      case .setAtlas?: try {
+        guard case .setAtlas(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 57)
+      }()
       case .listApps?: try {
         guard case .listApps(let v)? = _storage._body else { preconditionFailure() }
         try visitor.visitSingularMessageField(value: v, fieldNumber: 70)
@@ -2931,6 +3197,10 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
       case .runCommandResult?: try {
         guard case .runCommandResult(let v)? = _storage._body else { preconditionFailure() }
         try visitor.visitSingularMessageField(value: v, fieldNumber: 81)
+      }()
+      case .iconImage?: try {
+        guard case .iconImage(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 82)
       }()
       case .clipboardOffer?: try {
         guard case .clipboardOffer(let v)? = _storage._body else { preconditionFailure() }
@@ -3920,7 +4190,7 @@ nonisolated extension Seemless_V1_AtlasEntry: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Seemless_V1_AtlasFrame: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AtlasFrame"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}serial\0\u{1}entries\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}serial\0\u{1}entries\0\u{1}dropped\0\u{3}atlas_size\0\u{1}shown\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3930,17 +4200,33 @@ nonisolated extension Seemless_V1_AtlasFrame: SwiftProtobuf.Message, SwiftProtob
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularUInt64Field(value: &self.serial) }()
       case 2: try { try decoder.decodeRepeatedMessageField(value: &self.entries) }()
+      case 3: try { try decoder.decodeRepeatedUInt64Field(value: &self.dropped) }()
+      case 4: try { try decoder.decodeSingularMessageField(value: &self._atlasSize) }()
+      case 5: try { try decoder.decodeSingularBoolField(value: &self.shown) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.serial != 0 {
       try visitor.visitSingularUInt64Field(value: self.serial, fieldNumber: 1)
     }
     if !self.entries.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.entries, fieldNumber: 2)
+    }
+    if !self.dropped.isEmpty {
+      try visitor.visitPackedUInt64Field(value: self.dropped, fieldNumber: 3)
+    }
+    try { if let v = self._atlasSize {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    } }()
+    if self.shown != false {
+      try visitor.visitSingularBoolField(value: self.shown, fieldNumber: 5)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -3948,6 +4234,39 @@ nonisolated extension Seemless_V1_AtlasFrame: SwiftProtobuf.Message, SwiftProtob
   public static func ==(lhs: Seemless_V1_AtlasFrame, rhs: Seemless_V1_AtlasFrame) -> Bool {
     if lhs.serial != rhs.serial {return false}
     if lhs.entries != rhs.entries {return false}
+    if lhs.dropped != rhs.dropped {return false}
+    if lhs._atlasSize != rhs._atlasSize {return false}
+    if lhs.shown != rhs.shown {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_SetAtlas: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SetAtlas"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}enabled\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.enabled) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.enabled != false {
+      try visitor.visitSingularBoolField(value: self.enabled, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_SetAtlas, rhs: Seemless_V1_SetAtlas) -> Bool {
+    if lhs.enabled != rhs.enabled {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4288,6 +4607,40 @@ nonisolated extension Seemless_V1_CursorState: SwiftProtobuf.Message, SwiftProto
   }
 }
 
+nonisolated extension Seemless_V1_CursorShape: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".CursorShape"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}kind\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularEnumField(value: &self.kind) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.kind != .unspecified {
+      try visitor.visitSingularEnumField(value: self.kind, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_CursorShape, rhs: Seemless_V1_CursorShape) -> Bool {
+    if lhs.kind != rhs.kind {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_CursorShape.Kind: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0KIND_UNSPECIFIED\0\u{1}KIND_ARROW\0\u{1}KIND_IBEAM\0\u{1}KIND_WAIT\0\u{1}KIND_CROSS\0\u{1}KIND_UP_ARROW\0\u{1}KIND_SIZE_NWSE\0\u{1}KIND_SIZE_NESW\0\u{1}KIND_SIZE_WE\0\u{1}KIND_SIZE_NS\0\u{1}KIND_SIZE_ALL\0\u{1}KIND_NO\0\u{1}KIND_HAND\0\u{1}KIND_APP_STARTING\0\u{1}KIND_HELP\0\u{1}KIND_HIDDEN\0")
+}
+
 nonisolated extension Seemless_V1_FullscreenState: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".FullscreenState"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}exclusive\0")
@@ -4480,6 +4833,46 @@ nonisolated extension Seemless_V1_GetIcon: SwiftProtobuf.Message, SwiftProtobuf.
   public static func ==(lhs: Seemless_V1_GetIcon, rhs: Seemless_V1_GetIcon) -> Bool {
     if lhs.iconID != rhs.iconID {return false}
     if lhs.size != rhs.size {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_IconImage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".IconImage"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}icon_id\0\u{1}size\0\u{1}png\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.iconID) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.size) }()
+      case 3: try { try decoder.decodeSingularBytesField(value: &self.png) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.iconID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.iconID, fieldNumber: 1)
+    }
+    if self.size != 0 {
+      try visitor.visitSingularUInt32Field(value: self.size, fieldNumber: 2)
+    }
+    if !self.png.isEmpty {
+      try visitor.visitSingularBytesField(value: self.png, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_IconImage, rhs: Seemless_V1_IconImage) -> Bool {
+    if lhs.iconID != rhs.iconID {return false}
+    if lhs.size != rhs.size {return false}
+    if lhs.png != rhs.png {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

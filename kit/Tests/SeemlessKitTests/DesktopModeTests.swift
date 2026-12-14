@@ -168,6 +168,68 @@ import Testing
         try Data(#"{"scaling":"bogus","keyboard":"pc"}"#.utf8).write(to: DisplayPreferences.file(for: files))
         #expect(DisplayPreferences.load(files) == DisplayPreferences(scaling: .standard, keyboard: .pc, resizeGuest: true))
     }
+
+    @Test func perAppHostsAreOnUntilTurnedOffAndSurviveASave() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "seemless-dp-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = VMFiles(directory: dir)
+        #expect(DisplayPreferences().zenAppHosts == true)
+        // A display.json from before the setting existed gets the default (on).
+        try Data(#"{"scaling":"retina","keyboard":"mac","resizeGuest":false}"#.utf8).write(to: DisplayPreferences.file(for: files))
+        #expect(DisplayPreferences.load(files).zenAppHosts == true)
+        var p = DisplayPreferences.load(files)
+        p.zenAppHosts = false
+        try p.save(files)
+        let loaded = DisplayPreferences.load(files)
+        #expect(!loaded.zenAppHosts && loaded.scaling == .retina && !loaded.resizeGuest)
+        // A wrong type falls back to the default instead of failing the whole file.
+        try Data(#"{"zenAppHosts":"yes","keyboard":"pc"}"#.utf8).write(to: DisplayPreferences.file(for: files))
+        #expect(DisplayPreferences.load(files) == DisplayPreferences(keyboard: .pc))
+    }
+
+    @Test func perWindowCaptureIsOnUntilTurnedOff() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "seemless-dp-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = VMFiles(directory: dir)
+        #expect(DisplayPreferences().zenAtlas == true)
+        // A display.json from before the setting existed: on.
+        try Data(#"{"zenAppHosts":false}"#.utf8).write(to: DisplayPreferences.file(for: files))
+        #expect(DisplayPreferences.load(files).zenAtlas == true)
+        var p = DisplayPreferences.load(files)
+        p.zenAtlas = false
+        try p.save(files)
+        #expect(DisplayPreferences.load(files) == DisplayPreferences(zenAppHosts: false, zenAtlas: false))
+        try Data(#"{"zenAtlas":0}"#.utf8).write(to: DisplayPreferences.file(for: files))
+        #expect(DisplayPreferences.load(files).zenAtlas == true)
+    }
+
+    @Test func zenFollowsTheDisplayScaling() {
+        #expect(DisplayScaling.standard.zenPointsPerPixel(backingScale: 2) == 1)
+        #expect(DisplayScaling.retina.zenPointsPerPixel(backingScale: 2) == 0.5)
+        #expect(DisplayScaling.retina.zenPointsPerPixel(backingScale: 1) == 1)
+        // Never larger than one point per pixel, whatever the screen reports.
+        #expect(DisplayScaling.retina.zenPointsPerPixel(backingScale: 0) == 1)
+    }
+
+    @Test func noZenSwitchReadsTheEnvironment() throws {
+        // D17: the old SEEMLESS_ZEN_* / SEEMLESS_APPHOST_* variables are gone.
+        // Scans the kit and app sources (this file's package and its sibling).
+        let kit = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let roots = [kit.appending(path: "Sources"), kit.deletingLastPathComponent().appending(path: "app/Seemless")]
+        var hits: [String] = []
+        for root in roots {
+            guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { continue }
+            for case let url as URL in e where url.pathExtension == "swift" {
+                let text = try String(contentsOf: url, encoding: .utf8)
+                for name in ["SEEMLESS_ZEN_", "SEEMLESS_APPHOST_"] where text.contains("\"" + name) {
+                    hits.append("\(url.lastPathComponent): \(name)")
+                }
+            }
+        }
+        #expect(hits.isEmpty, "environment switches left: \(hits)")
+    }
 }
 
 @Suite struct FirstRunTests {
@@ -182,10 +244,10 @@ import Testing
         return root
     }
 
-    @Test func findsDriversFromTheEnvironment() throws {
+    @Test func findsAnExplicitDriversFolder() throws {
         let root = try tempDrivers(withGraphics: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let d = try #require(GuestDrivers.locate(environment: ["SEEMLESS_GUEST_DRIVERS": root.path],
+        let d = try #require(GuestDrivers.locate(explicit: root,
                                                  executable: URL(filePath: "/nonexistent/x"),
                                                  currentDirectory: URL(filePath: "/nonexistent")))
         #expect(d.hasGraphicsDriver)
@@ -195,7 +257,7 @@ import Testing
     @Test func folderWithoutTheGraphicsDriverDoesNotCount() throws {
         let root = try tempDrivers(withGraphics: false)
         defer { try? FileManager.default.removeItem(at: root) }
-        #expect(GuestDrivers.locate(environment: ["SEEMLESS_GUEST_DRIVERS": root.path]) == nil)
+        #expect(GuestDrivers.locate(explicit: root) == nil)
     }
 
     @Test func findsDriversInTheAppBundle() throws {
@@ -205,7 +267,7 @@ import Testing
         try FileManager.default.createDirectory(at: app.appending(path: "Contents/MacOS"), withIntermediateDirectories: true)
         try Data().write(to: gpu.appending(path: "viogpu3d.inf"))
         defer { try? FileManager.default.removeItem(at: app.deletingLastPathComponent()) }
-        let d = try #require(GuestDrivers.locate(environment: [:], executable: app.appending(path: "Contents/MacOS/X"),
+        let d = try #require(GuestDrivers.locate(executable: app.appending(path: "Contents/MacOS/X"),
                                                  currentDirectory: URL(filePath: "/nonexistent")))
         #expect(d.root.standardizedFileURL.path.hasSuffix("Contents/Resources/guest-drivers"))
     }

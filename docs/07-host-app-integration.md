@@ -20,6 +20,24 @@ and AppKit for everything window- and event-level.
 All non-UI logic belongs in `SeemlessKit` so `seemlessctl` and tests can
 drive it.
 
+### App settings and launch arguments (D17)
+
+The app reads no environment variables. App-wide settings are Seemless ▸
+Settings: **General** (storage folder, screenshot folder) and **Developer**
+(Zen diagnostics and test drivers in `<root>/developer.json`; host stack,
+image assets and guest drivers folders, driver download URL and the
+display size log in the app's user defaults, `AppPreferences`). Folder
+settings apply at the next launch. Per-VM settings stay in the VM's
+Settings and `display.json`.
+
+Checks without UI automation use typed launch arguments the app parses
+itself (`AppLaunchArguments`): one-shot actions (`--open`, `--firstrun-*`,
+`--display-*`), never stored, and per-launch overrides of the settings
+(`--root`, `--prefix`, `--image-assets`, `--guest-drivers`,
+`--drivers-url`, `--screenshot-dir`, `--display-log`). A launch argument
+wins over the setting, the setting over the default
+(`AppLocations.resolve`). Full table: `docs/testing/desktop-mode.md`.
+
 ## User flows
 
 ### First run
@@ -45,15 +63,18 @@ Windows…" on the empty library).
 1. **Requirements** (`FirstRun.requirements`, kit): Apple silicon (not under
    Rosetta), macOS 26+, 25 GB free on the storage volume, the bundled
    components (QEMU stack, `image/` assets), the 3D guest driver (a warning
-   only: without it Windows installs with basic graphics), and the user's
+   only: without it Windows installs with basic graphics; since Q13 the
+   step downloads UTM's signed release with a progress bar, or shows the
+   offline error with Try Again, and Install waits for a running download),
+   and the user's
    own ISO with a link to Microsoft's download page. Seemless never ships or
    downloads Windows.
 2. **ISO and profile:** drop or choose the ISO (inspected; Pro or the first
    supported edition), a required profile, the local account name. CPU,
    memory and disk use the defaults (changed later in Settings).
 3. **Install:** `ImageBuilder` with the guest drivers (`GuestDrivers.locate`:
-   `$SEEMLESS_GUEST_DRIVERS`, the bundle's `Resources/guest-drivers`, or
-   `build/guest-drivers`) and an exported display (no QEMU window; "Watch
+   an explicit folder (Settings ▸ Developer, `--guest-drivers`), the bundle's `Resources/guest-drivers`, the
+   downloaded `<root>/guest-drivers`, or `build/guest-drivers`) and an exported display (no QEMU window; "Watch
    the Install" opens it). Four stages from `ImageBuilder.Phase`, elapsed
    time and bytes written, a collapsible log, and plain-language errors with
    "Delete and Start Over".

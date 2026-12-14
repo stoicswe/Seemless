@@ -22,7 +22,8 @@ Testing with real Windows media: `docs/testing/first-iso.md`.
 The owner's goal: "a starting point where other users can start trying to
 use it", as a **public GitHub release**. Users get **desktop mode** and an
 **experimental Zen mode**. D3D11 is the supported graphics API; D3D12 is
-experimental (WP7.5: DXBC only so far). Users bring their own Windows 11 ARM
+experimental (WP7.5; DXIL works since 2026-12-13 only with host
+overrides, see `docs/spikes/WP7.6-d3d12-metal4.md`). Users bring their own Windows 11 ARM
 ISO and licence.
 
 This list pulls work from the milestones below. It sets their order until
@@ -33,7 +34,7 @@ Preview 1 ships.
 | P1 ◐ | **Self-contained, signed app**: QEMU, the graphics stack, swtpm and firmware inside `Seemless.app` (no `build/prefix`), Developer ID signing, hardened runtime with the hypervisor entitlement, notarization, a release zip/dmg, and GPL source offers plus third-party notices in the app | WP8.1, WP8.2, WP8.5 | Scripts done (2026-11-24, `docs/release.md`): the relocated app boots firmware with no `build/prefix` or Homebrew; every library is built from pinned source for macOS 26 (audit clean). Signing: self-signed, not notarized for Preview 1 (owner); the owner creates the identity with `scripts/release/make-signing-cert.sh` |
 | P2 ✅ | **First run without Terminal**: pick an ISO, build the VM, the user accepts the Windows licence in the VM window, progress and errors in the app; desktop mode complete (typing, resize changes the guest resolution, HiDPI); audio out | WP3.4, WP3.2, WP3.5 (audio, scaling) | Done 2026-11-24 (`docs/testing/desktop-mode.md`). Open: the guest pointer shape is received but not drawn; the welcome flow, drag-resize and menus not clicked by a person; Retina waits for DPI in `SetHostInfo` |
 | P3 ✅ | **Agent in every VM**: WP4.2, then tools install and update (WP4.3), then host info, time sync and graceful shutdown (WP4.4) | WP4.2–4.4 | Done 2026-11-24 on VM wp42. Open: bundling `build/guest-tools` into the app (P1), an update button in the app, DPI/locale/time zone in `SetHostInfo` |
-| P4 | **Zen, experimental, on the real agent**: real windows (Z2: WP5.2 with WP5.1's model), input and focus with native cursor shapes (Z3: WP5.3), the clipboard both ways (WP4.5). Tier 2 (crop) only, labelled experimental | WP5.2, WP5.3, WP4.5 | After P3's WP4.2 |
+| P4 | **Zen, experimental, on the real agent**: real windows (Z2: WP5.2 with WP5.1's model), input and focus with native cursor shapes (Z3: WP5.3), the clipboard both ways (WP4.5). Tier 2 (crop) only, labelled experimental | WP5.2, WP5.3, WP4.5 | ◐ WP5.2 done 2026-12-13 (real windows, Mac-only title-bar drags; resize fixes await a viogpu3d VM retry). WP5.3 done 2026-12-13 (activation handshake, cursor shapes; docs/testing/seamless.md round 4). Next WP4.5 |
 | P5 | **Supportable**: a diagnostics export for bug reports (logs, configs, no disk contents or personal data), crash reporting, an updater | WP8.6, WP8.3 | After P1 |
 | P6 | **User docs**: README for testers (requirements: Apple silicon, macOS 26+, own ISO; install; known issues), GitHub release notes | WP8.7 (minimal) | Last before release. `README.md` already has requirements, the self-signed first-launch steps and limits; it needs a downloadable-release install section, known issues and release notes |
 | P8 | **CI channels** (owner, 2026-11-24): PR builds, nightly, beta and release builds like Endfield FineWine's, with nothing announced outside GitHub. Spec: `docs/ci-plan.md` | WP8.2/8.3 tie-ins | Once Preview 1 is ready for testing; needs the owner's signing and Sparkle secrets. First fix the existing `ci.yml`: every run on GitHub so far failed in `bootstrap.sh` (rustup not found on the runner; see STATUS) |
@@ -54,7 +55,7 @@ Goal: prove the three risky pillars on this machine before writing product code.
 | S2 ◐ | Manual Windows bring-up: install Windows 11 ARM64 by hand with `-display cocoa,gl=es`, install UTM's pre-built Neptune/Triton drivers, run `dxdiag` and 3DMark Fire Strike on DXMT | 04 | Fire Strike completes; note records scores, driver signing method (answers D12), Secure Boot/test-signing requirements, instabilities seen |
 | S3 ✅ | Display export: prototype `ui/seemless` far enough to show scanout 0 in a standalone Swift/Metal test app via IOSurface, with input going back | 04 | Test app shows the Windows desktop at display refresh and can click the Start button; note records IOSurface hand-off method and measured added latency vs `cocoa` |
 | S4 ✅ | Unattended apply-time install: `autounattend.xml` + `apply.cmd` on stock 24H2/25H2 ARM64 media, no debloat yet | 03 | From a blank qcow2 to a logged-on desktop with zero keystrokes; note says whether `windowsPE` `RunSynchronous` works or the `boot.wim`/`winpeshl.ini` fallback was needed |
-| S5 | Atlas feasibility: second scanout + a minimal Rust program in the guest that WGC-captures two overlapping windows into a fullscreen swapchain on display 2 | 05 | Screenshot of scanout 1 shows both windows complete and unoccluded with alpha; note records max scanout size, per-window copy cost, border/consent behaviour |
+| S5 ✅ | Atlas feasibility: second scanout + a minimal Rust program in the guest that WGC-captures two overlapping windows into a fullscreen swapchain on display 2 | 05 | Screenshot of scanout 1 shows both windows complete and unoccluded with alpha; note records max scanout size, per-window copy cost, border/consent behaviour. **Done 2026-12-13, changed design** (`docs/spikes/S5-atlas.md`): no second scanout with viogpu3d (single-head); the atlas runs as a click-through overlay on scanout 0, where four overlapping windows showed complete and live; no alpha through the scanout; borderless, no prompt; guest sizes up to 8192×8192; ~0.4 ms GPU per window copy |
 | S6 ◐ | Fast resume options: test QMP `stop/cont`, `savevm/loadvm`, migrate-to-file, and guest hibernate with the 3D driver loaded | 02 | Table of what works and time-to-interactive for each; decision recorded |
 | S7 | Shared folder options on macOS host with Windows ARM guest: virtiofs, 9p, loopback SMB | 07 | Throughput table and a recommendation |
 | S8 ✅ | D3D12-on-MoltenVK feasibility, host only (no VM needed): build vkd3d-proton natively for macOS arm64 against MoltenVK; run its test suite and a few D3D12 demos; list every Vulkan feature/extension vkd3d-proton requires that MoltenVK lacks; repeat with KosmicKrisp | 04 | Findings note with the gap list, pass/fail counts, and a go / patch-MoltenVK / no-go recommendation |
@@ -94,7 +95,7 @@ fall back to SPICE/CocoaSpice for display and accept the latency.
 | WP3.2 ✅ | `DisplayRenderer` + `DesktopWindow` in a minimal app target; keyboard and absolute pointer (P2, 2026-11-24: `KeyboardTranslator` Mac/PC style, resize → guest resolution, full screen, Send Keys menu; guest pointer shape not drawn) | Desktop mode usable: type in Notepad, resize window changes guest resolution |
 | WP3.3 | XPC `SeemlessVMHelper`, entitlements, signing for local runs | App launches the VM through the helper |
 | WP3.4 ✅ | Onboarding UI wired to M2: first-run welcome flow (requirements, own ISO, profile, staged install with the guest drivers, Windows started for the person to accept the licence) (P2, 2026-11-24; driven by developer switches, not by a person's clicks) | Fresh user account → working desktop mode without Terminal |
-| WP3.5 ◐ | Audio out, HiDPI scaling, `seemlessctl screenshot`, first `bench` tests (boot, idle, desktop gfx). Done in P2: audio (usb-audio on CoreAudio, on by default), Standard/Retina scaling; `screenshot` in WP3.1. Bench not started | Bench JSON produced; T1 targets checked |
+| WP3.5 ◐ | Audio out, HiDPI scaling, `seemlessctl screenshot`, first `bench` tests (boot, idle, desktop gfx). Done in P2: audio (usb-audio on CoreAudio, on by default), Standard/Retina scaling; `screenshot` in WP3.1. Bench: only `bench d3d12` exists (WP7.10c, 2026-12-14; report format and `bench compare` reusable); boot, idle and desktop-graphics benches not started | Bench JSON produced; T1 targets checked |
 
 ## M4 — Guest agent and protocol
 
@@ -115,9 +116,9 @@ order").
 | ID | Work | Acceptance |
 |----|------|------------|
 | WP5.1 ✅ | Guest `windows-model`: enumeration, events, classification, `rules.toml`, recorded-dump tests | Dumps from 10 common apps classify as expected (unit tests). Passed 2026-11-24 with hand-written dumps; replace them with real captures once the enumerator exists (WP5.2) |
-| WP5.2 | Host `WindowModel` + `WindowBridge` with **tier 2 (crop)** pixels, driven first by the mock agent, then real | Notepad, Explorer and a dialog appear as separate Mac windows; desktop hidden |
-| WP5.3 | Input model: pointer focus raise, activation handshake, deactivate, cursor shapes, stuck-key handling | Click-through and wrong-window clicks do not occur in the test script |
-| WP5.4 | **Tier 1 (atlas)**: capture crate, allocator, `AtlasFrame`, host sub-rect layers, per-window tier fallback | Two overlapping guest windows separated on the Mac with a Mac window between them, both live |
+| WP5.2 ✅ | Host `WindowModel` + `WindowBridge` with **tier 2 (crop)** pixels, driven first by the mock agent, then real | Notepad, Explorer and a dialog appear as separate Mac windows; desktop hidden. Passed 2026-12-13 on wp42 (agent 0.0.6; STATUS) |
+| WP5.3 ✅ | Input model: pointer focus raise, activation handshake, deactivate, cursor shapes, stuck-key handling | Click-through and wrong-window clicks do not occur in the test script |
+| WP5.4 ◐ | **Tier 1 (atlas)**: capture crate, allocator, `AtlasFrame`, host sub-rect layers, per-window tier fallback. Per S5 the atlas is an overlay on scanout 0, not scanout 1 (docs/05). Built 2026-12-13/14 (agent 0.0.10; `SetAtlas` lease, display grows when windows don't fit, windows withdrawn before a present moves them). Left: the owner's check with a Mac window between (docs/STATUS.md) | Two overlapping guest windows separated on the Mac with a Mac window between them, both live |
 | WP5.5 | Move/resize/minimise/maximise/close mapping; owned dialogs; transients (menus, tooltips, dropdowns) | Edge-case list in 05 walked and results recorded in `docs/testing/seamless.md` |
 | WP5.6 | Launcher (app catalogue, icons, launch), Dock menu, mode switching, agent-lost fallback | Launch any Start-menu app from the Mac launcher |
 | WP5.7 | Latency bench + host-driven move (v2) | Move lag under 2 frames (G2) |
@@ -133,6 +134,11 @@ default-browser bridge · WP6.8 per-app host processes for separate Dock tiles
 showing each Windows app's icon (large; required by the owner, 2026-11-24,
 see docs/05 "App identity on the Mac side").
 
+| WP | Scope | Acceptance |
+|----|-------|------------|
+| WP6.8 ◐ | Per-app host processes (owner, 2026-12-13: each program in Cmd-Tab, named after its .exe, own Dock tile and icon, minimisable like a Mac app). Design: docs/05 "Per-app host processes", D14. Host side built 2026-12-13 | Two Windows programs appear as two separate Cmd-Tab entries named after their `.exe`, each with its own Dock tile showing the program's icon, and minimise/restore works from both sides. Met with the mock agent on `fw` (docs/testing/seamless.md "Per-app hosts"); re-checked on the 'Windows 11' VM (agent 0.0.10) on 2026-12-14: two separate apps, minimise/restore from both sides. Icons: WP6.8b. Open: the owner's hands-on input check |
+| WP6.8b ✅ | Agent `GetIcon`: the icon for an `icon_id` (the shell's image factory: the exe's icon, the package logo for Store apps) as a 256 px PNG in `IconImage`; Store apps named after their own exe instead of `ApplicationFrameHost.exe` | A Windows VM's Notepad and Explorer hosts show their own icons in the Dock. Met 2026-12-14 on 'Windows 11' (agent 0.0.11) for the bundles' icons, plus Calculator and Terminal (docs/testing/seamless.md "Icons and names"); the Dock itself not seen (no Screen Recording) |
+
 ## M7 — Gaming
 
 WP7.1 game-mode presentation + auto-enter · WP7.2 relative mouse with cursor
@@ -144,12 +150,36 @@ native macOS dylib for `NPT_D3D12_LIBRARY_PATH`, on KosmicKrisp or MoltenVK, wir
 host with shared textures/fences (per S8), tested with a host-side D3D12
 replay harness (◐ 2026-11-24: built on patched MoltenVK and wired in; host
 test for ladder rungs 1–3, not a replay harness; guest rungs 1–3 pass with
-DXBC, DXIL blocked by Triton's caps, shared textures not started;
+DXBC, DXIL passes in the guest since 2026-12-13 with host overrides (WP7.6 note), shared textures not started;
 `docs/spikes/WP7.5-d3d12-host-backend.md`) · WP7.5b optional D3DMetal opt-in UI and Rosetta render
 server · WP7.6 vCPU QoS, idle
 CPU, balloon, disk tuning · WP7.7 present-path copy removal and frame pacing
 · WP7.8 D3D9 path, Venus-for-Windows evaluation ·
 WP7.9 shader cache persistence, games disk.
+
+### WP7.10 — Native D3D12 → Metal 4 backend (D3c, owner 2026-12-13)
+
+Base: DXMT's D3D12 from upstream `3Shain/dxmt` (pinned `dxmt-upstream`),
+merged into UTM's fork (`utmapp/dxmt`, pinned `dxmt`), which has the native
+umbrella; `patches/dxmt-d3d12/` + `scripts/wp76/build-dxmt-d3d12.sh`.
+UTM's own early D3D12 does not compile natively. DXIL through Apple's Metal
+Shader Converter. Decision note: `docs/spikes/WP7.6-d3d12-metal4.md`.
+Builds go to `build/wp76/` until the backend replaces vkd3d-proton.
+No Rosetta 2 anywhere: runtime, build tools or comparisons (owner,
+2026-12-13); the build is all arm64 (DXMT, LLVM 15, ninja, Metal
+Toolchain run as arm64). Order: WP7.10c (bench) ran first, before b, so
+the vkd3d-proton/MoltenVK baseline exists before the backend changes
+(done 2026-12-14). WP7.10b part 1 done 2026-12-14; part 2 waits for the
+owner's install of Apple's converter and licence decision.
+
+| ID | Work | Acceptance |
+|----|------|------------|
+| WP7.10a | Bring-up: DXMT's D3D12 built natively for macOS in its own prefix; host ladder (`d3d12hosttest`) against the umbrella | Rungs 1–3 with DXBC on the host, or a written gap list. ✅ 2026-12-13: rungs 1–3 pass (DXBC and DXIL via DXMT's own airconv), D3D11 suite unchanged; gap list in the WP7.6 note §7 |
+| WP7.10b ◐ | DXIL: Apple's converter loaded at runtime (owner installs Apple's package, reads its licence); Neptune capset DXIL bit for the DXMT umbrella (`patches/virglrenderer/`) | Rung 3 with DXIL on the host and in the guest = host reference. **Part 1 ✅ 2026-12-14:** DXMT runs in the guest (wave caps, no aborts on guest calls, PSOs without an input layout); Neptune claims DXIL from the library's `npt_d3d12_dxil_shader_model` export (`patches/virglrenderer/0002`); runtime minimum bisected to SM 6.1, which airconv meets honestly; guest rungs 1–3 DXBC + DXIL = host reference with no overrides; converter loader with airconv fallback + tests (`scripts/wp76/test-shader-frontend.sh`). WP7.6 note §8. **Part 2:** the converter's compile path, SM 6.6, 16-bit ops, a > 6.1 DXIL test (after the owner's install and licence decision) |
+| WP7.10c ✅ | `seemlessctl bench d3d12` (spec in the WP7.6 note) with vkd3d-proton as the baseline | Bench JSON for both backends. ✅ 2026-12-14: guest (wp75) and host baselines for vkd3d-proton + MoltenVK, host run of the DXMT umbrella (it is not in Neptune yet, so no guest run); `bench compare`; reports in `docs/bench/`, runbook `docs/testing/d3d12-bench.md` |
+| WP7.10d ✅ | Metal 4 core: MTL4 command buffers/allocators, argument tables for root signatures, residency sets, stage barriers | Ladder + bench before/after. **Done 2026-12-14** (`patches/dxmt-d3d12/0003`; Metal 4 is the default, owner; the per-VM setting "Direct3D 12 submission" switches to Metal 3; no environment switches, patch 0004): ladder passes on host and guest, images = references; slower than the Metal 3 path on draw-heavy lists (10k-draw batch +6% DXIL, +39% DXBC on the host) until WP7.10e's `MTL4Compiler` pipelines. A residency-set experiment panicked macOS once; see WP7.6 note §9 |
+| WP7.10e | Placement sparse → tiled tier 2; `MTL4Compiler` async PSOs and pipeline cache; then close the Metal 4 path's gap to Metal 3 (WP7.10d) | Tiled tests; PSO create times in bench; Metal 4 batch_time ≤ Metal 3 |
+| WP7.10f | Guest: rung 4 (present through DXGI/DWM), FL 12_x feature work, first titles | Swapchain present in the guest; per-title log |
 
 ## M7b — Guest D3D12 driver (only if the trigger in 04 fires)
 

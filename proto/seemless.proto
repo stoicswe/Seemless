@@ -62,6 +62,8 @@ message Envelope {
     HitTestResult hit_test_result = 53;
     CursorState cursor_state = 54;
     FullscreenState fullscreen_state = 55;
+    CursorShape cursor_shape = 56;
+    SetAtlas set_atlas = 57;
 
     // Apps and shell: 70-99
     ListApps list_apps = 70;
@@ -76,6 +78,7 @@ message Envelope {
     TrayInvoke tray_invoke = 79;
     RunCommand run_command = 80;
     RunCommandResult run_command_result = 81;
+    IconImage icon_image = 82;
 
     // Clipboard and drag and drop: 100-119
     ClipboardOffer clipboard_offer = 100;
@@ -300,17 +303,43 @@ message WindowRemoved {
   uint64 id = 1;
 }
 
+// Where one window's pixels are in the atlas (tier 1, docs/05). The window's
+// captured content (its frame bounds) is the content_size rectangle at
+// atlas_rect's origin; atlas_rect is the slot, never smaller than the content.
 message AtlasEntry {
   uint64 id = 1;
   Rect atlas_rect = 2;
   Size content_size = 3;
 }
 
+// The atlas layout (atlas.v1, WP5.4). Sent when the layout or `shown`
+// changes; `serial` only grows (per agent run). It lists every window whose
+// pixels are in both swapchain buffers now, at that slot and size (a full
+// layout, not a delta). A window's pixels stay in its rect until a newer
+// AtlasFrame: before a present that moves, resizes or clears a listed
+// window, the agent first sends a frame without it, and it returns once
+// both buffers hold it again. `shown: false` comes before the overlay goes. `dropped`: windows being captured
+// that did not fit. `atlas_size`: the overlay, which covers the guest display
+// from (0, 0). `shown`: the overlay is on screen; while false the scanout
+// shows the desktop (tier 2) and `entries` is empty.
 message AtlasFrame {
   uint64 serial = 1;
   repeated AtlasEntry entries = 2;
+  repeated uint64 dropped = 3;
+  Size atlas_size = 4;
+  bool shown = 5;
 }
 
+// Request (atlas.v1): turn the atlas overlay on or off. On is a lease: the
+// host repeats SetAtlas{enabled: true} at least every 2 s and the agent takes
+// the overlay down 6 s after the last one, on a new host Hello, or on
+// SetAtlas{enabled: false}. Reply: Ack, or Error UNSUPPORTED (no capture on
+// this guest) / INTERNAL.
+message SetAtlas {
+  bool enabled = 1;
+}
+
+// The guest's foreground window changed; id 0: not a window the agent reports.
 message ForegroundChanged {
   uint64 id = 1;
 }
@@ -319,6 +348,8 @@ message PointerFocus {
   uint64 id = 1;
 }
 
+// Request: make the window the guest's foreground window (Mac key window).
+// Reply: Activated, or Error INTERNAL when Windows kept another window in front.
 message Activate {
   uint64 id = 1;
 }
@@ -327,6 +358,8 @@ message Activated {
   uint64 id = 1;
 }
 
+// Request: a Mac app took focus; the agent moves the guest foreground to a
+// hidden window of its own. Reply: Ack.
 message Deactivate {}
 
 message SetWindowRect {
@@ -364,6 +397,32 @@ message CursorState {
   Rect clip_rect = 3;
 }
 
+// The guest pointer's shape as a standard kind (docs/05 "Pointer", WP5.3):
+// the Mac shows the matching native cursor, never Windows' bitmap. Custom
+// cursors are ARROW.
+message CursorShape {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_ARROW = 1;
+    KIND_IBEAM = 2;
+    KIND_WAIT = 3;
+    KIND_CROSS = 4;
+    KIND_UP_ARROW = 5;
+    KIND_SIZE_NWSE = 6;
+    KIND_SIZE_NESW = 7;
+    KIND_SIZE_WE = 8;
+    KIND_SIZE_NS = 9;
+    KIND_SIZE_ALL = 10;
+    KIND_NO = 11;
+    KIND_HAND = 12;
+    KIND_APP_STARTING = 13;
+    KIND_HELP = 14;
+    // The guest hides its pointer (an app called ShowCursor(FALSE), typing).
+    KIND_HIDDEN = 15;
+  }
+  Kind kind = 1;
+}
+
 message FullscreenState {
   uint64 id = 1;
   bool exclusive = 2;
@@ -372,7 +431,9 @@ message FullscreenState {
 // ---------------------------------------------------------------------------
 // Apps and shell
 
-// Request; the reply is AppList.
+// Request; the reply is AppList: the installed programs, as Start's "All
+// apps" shows them (the shell's Apps folder: Start menu shortcuts for all
+// users and the current user, and packaged apps). Agent 0.0.13.
 message ListApps {}
 
 message App {
@@ -382,10 +443,14 @@ message App {
     SOURCE_UWP = 2;
     SOURCE_RUNNING = 3;
   }
+  // In AppList: the program's id in the Apps folder (an AUMID for a
+  // packaged app, else a path the shell resolves). Opaque to the host: it
+  // only sends it back in Launch.
   string app_key = 1;
   string name = 2;
   string exe = 3;
   repeated string args = 4;
+  // GetIcon resolves it while this list is the agent's latest.
   uint64 icon_id = 5;
   Source source = 6;
 }
@@ -396,11 +461,21 @@ message AppList {
 
 message AppsChanged {}
 
-// Request; the reply is BulkOffer, then the PNG arrives on the bulk port.
+// Request. Sizes up to 256: the reply is IconImage on the control channel
+// (WP6.8; icons are small). 512: BulkOffer, then the PNG on the bulk port
+// (once the bulk channel exists).
 message GetIcon {
   uint64 icon_id = 1;
   // 32, 64, 256 or 512.
   uint32 size = 2;
+}
+
+// Reply to GetIcon (size <= 256): a PNG. The host accepts at most 512 KiB
+// that decodes to at most 1024x1024 (AppHostIcon).
+message IconImage {
+  uint64 icon_id = 1;
+  uint32 size = 2;
+  bytes png = 3;
 }
 
 // Announces a bulk transfer before any raw chunk is sent, so the receiver
@@ -412,6 +487,10 @@ message BulkOffer {
   string content_type = 3;
 }
 
+// Request; the reply is Ack once the program was handed to the shell (its
+// window follows in the window feed). Agent 0.0.13 accepts only an app_key
+// from its latest AppList (INVALID_ARGUMENT otherwise), never a path, and no
+// args, files or verb yet (UNSUPPORTED).
 message Launch {
   oneof target {
     string app_key = 1;

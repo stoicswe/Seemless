@@ -6,3 +6,8 @@ ExitProcess
 CreateEventA
 WaitForSingleObject
 CloseHandle
+SetEvent
+Sleep
+CreateFileMappingA
+MapViewOfFile
+CreateThread

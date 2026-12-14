@@ -45,6 +45,14 @@ neptune-protocol  https://github.com/osy/neptune-protocol.git             main  
 # 7ecda13 → SPIRV-Cross 4b7bcb7, SPIRV-Tools 199cb20, spirv-headers c63848e,
 # dxbc-spirv d5b0643 → spirv_headers c8ad050; SPIRV-Headers f88a2d7).
 vkd3d-proton-npt  https://github.com/osy/vkd3d-proton.git             neptune         a8b7cd423d85ff2759a395fd12aae9f0bf123dcc
+# --- D3D12 Metal backend (WP7.10, D3c, owner 2026-12-13) ---
+# Upstream DXMT, whose D3D12 is merged into the `dxmt` pin above by
+# patches/dxmt-d3d12/ (provenance; scripts/wp76/build-dxmt-d3d12.sh applies
+# the patch to the `dxmt` pin and does not fetch this).
+dxmt-upstream     https://github.com/3Shain/dxmt.git                  main            ca4f7fb1865e8b5bf4e09026ed1763898b2e6709
+# D3D12 headers for DXMT's native build (MIT; build time only, nothing
+# bundled), adapted by scripts/wp76/gen-d3d12-headers.py.
+directx-headers   https://github.com/microsoft/DirectX-Headers.git    v1.621.0        4f308ef5a88aa602c512e5a1bf47801db851d79c
 # Meson wrap of vkd3d-proton-npt (subprojects/directx-native.wrap names this
 # SHA); build-deps.sh fetches it into subprojects/ so meson never downloads.
 directx-native    https://github.com/osy/directx-native.git           main            7258be1c56cdbf1e55c56b1bc4a866169c8ca0da
@@ -85,6 +93,16 @@ swift-argument-parser https://github.com/apple/swift-argument-parser.git 1.8.2  
 swift-protobuf    https://github.com/apple/swift-protobuf.git             1.41.0          fed2f76413026cb0ae90999a8c9116949dfe6aa6
 # crates.io: prost 0.14.6, prost-types 0.14.6, prost-build 0.14.6, protox 0.10.0
 
+# --- Guest agent toolchain (Q12, owner 2026-12-14) ---
+# LLVM-MinGW builds the published Windows agent (aarch64-pc-windows-gnullvm):
+# open-source runtime (mingw-w64, LLVM libunwind/compiler-rt), no Microsoft
+# CRT/SDK. A prebuilt release, not built from source: `sha` is the release
+# tag's commit; scripts/bootstrap.sh --fetch-llvm-mingw downloads the asset
+# below into build/toolchains/ and checks its SHA-256 (the `#@asset` line is
+# read by bootstrap.sh: name, file, sha256). build-deps.sh never fetches it.
+llvm-mingw        https://github.com/mstorsjo/llvm-mingw.git              20261202        10242c0ae0aa9b25d29b26065d04165da17d1f90
+#@asset llvm-mingw llvm-mingw-20261202-ucrt-macos-universal.tar.xz cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa
+
 # --- Guest downloads, never fetched, built or bundled by Seemless ---
 # WacOS (EXPERIMENTAL VM setup option, owner 2026-11-24): source-available,
 # no redistribution. Windows downloads the official release asset itself
@@ -92,3 +110,12 @@ swift-protobuf    https://github.com/apple/swift-protobuf.git             1.41.0
 # 70bdbb9778e80e81189e797e4b25180c6d186bc6f12b4cf35df26ed3cc89dbcf).
 # build-deps.sh never fetches this line. Bump both together.
 wacos             https://github.com/renzyxx/WacOS.git                    build-46        629c7985b319435d5140deb6d16f3989ba3e398b
+
+# Neptune guest drivers (owner Q13, 2026-12-14): UTM's signed release, which
+# the app downloads on the user's Mac (kit GuestDriverRelease.pinned) and
+# never bundles. For this line `url` is the release asset, `ref` the tag and
+# the last field the asset's SHA-256 (GitHub's published digest, 2,784,710
+# bytes), not a commit: the tag points at d25bb08c, the `win-kmd` pin above.
+# build-deps.sh never fetches it. Bump the Swift pin and this line together
+# (a kit test checks they match).
+neptune-drivers   https://github.com/utmapp/viogpu-wddm/releases/download/v0.6/viogpu3d-arm64x-signed.zip v0.6 723131a1d0a8b7f01037b7efe3b6ac7b90f034734460885fba0edd7d8c75425f

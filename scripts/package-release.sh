@@ -22,6 +22,10 @@
 # fails the build), sign inside-out (sign-app.sh), make the dmg, notarize and
 # staple when a notary profile is set, then the zip and SHA256SUMS.
 #
+# Guest drivers: none are bundled. The app downloads UTM's signed Neptune
+# driver on the user's Mac, pinned and SHA-256-checked (owner decision Q13,
+# kit GuestDriverInstaller); the audit fails if a driver file gets in.
+#
 # Secrets: none are read or stored here. The identity is a certificate name
 # in the login keychain; the notary profile is a name created once with
 # `xcrun notarytool store-credentials` (credentials stay in the keychain).
@@ -64,6 +68,8 @@ codesign --remove-signature "$app" 2>/dev/null || true
 python3 -I "$rel/bundle_stack.py" "$prefix" "$app" --seemlessctl "$ctl"
 mkdir -p "$app/Contents/Resources/image"
 rsync -a --exclude 'recipes/inventory' --exclude '.DS_Store' "$repo/image/" "$app/Contents/Resources/image/"
+# Q13: no guest drivers in the app, even if a developer build carried some.
+rm -rf "$app/Contents/Resources/guest-drivers"
 python3 -I "$rel/gen_notices.py" "$repo" "$app" "$version"
 
 step "audit"

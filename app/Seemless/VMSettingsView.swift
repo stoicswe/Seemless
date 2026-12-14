@@ -46,6 +46,14 @@ struct VMSettingsView: View {
                     Picker("Direct3D backend", selection: $config.graphicsBackend) {
                         ForEach(VMConfig.GraphicsBackend.allCases, id: \.self) { Text(Format.graphics($0)) }
                     }
+                    if config.graphicsBackend == .dxmt {
+                        Picker(selection: $config.d3d12Submission) {
+                            ForEach(VMConfig.D3D12Submission.allCases, id: \.self) { Text(Format.d3d12Submission($0)) }
+                        } label: {
+                            Text("Direct3D 12 submission")
+                            Text("Metal 4 is the default. Metal 3 is faster in scenes with many draws for now.")
+                        }
+                    }
                     if config.quarantine?.network == false {
                         Label("Quarantine has the network off: the VM gets no network card.", systemImage: "shield.lefthalf.filled")
                             .font(.caption).foregroundStyle(.secondary)

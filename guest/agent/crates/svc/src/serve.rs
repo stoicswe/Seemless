@@ -35,9 +35,14 @@ where
 {
     thread::Builder::new().name("host-link".into()).spawn(move || {
         let mut last_error = String::new();
+        let mut failing_since: Option<std::time::Instant> = None;
+        let mut last_report = std::time::Instant::now();
         loop {
             match open() {
                 Ok(d) => {
+                    if let Some(since) = failing_since.take() {
+                        crate::log(&format!("host port open after {} s", since.elapsed().as_secs()));
+                    }
                     last_error.clear();
                     let failed = tx.clone();
                     let Ok(writer) = Writer::spawn("host", d.writer, move |e| {
@@ -55,10 +60,15 @@ where
                     (d.close)();
                 }
                 Err(e) => {
+                    // Repeated every minute, so a port that never opens (e.g.
+                    // held by a previous service process that has not exited,
+                    // "Access is denied") is visible in the log.
                     let text = e.to_string();
-                    if text != last_error {
-                        crate::log(&format!("cannot open the host port: {text} (retrying)"));
+                    let since = *failing_since.get_or_insert_with(std::time::Instant::now);
+                    if text != last_error || last_report.elapsed() >= Duration::from_secs(60) {
+                        crate::log(&format!("cannot open the host port: {text} (retrying, {} s so far)", since.elapsed().as_secs()));
                         last_error = text;
+                        last_report = std::time::Instant::now();
                     }
                 }
             }

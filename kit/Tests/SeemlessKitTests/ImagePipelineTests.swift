@@ -295,3 +295,19 @@ func settings(_ mutate: (inout SetupPayload.Settings) -> Void = { _ in }) -> Set
         }
     }
 }
+
+/// `ImageAssets.locate`: an explicit folder (`seemlessctl --image-assets`)
+/// wins; otherwise `image/` in the repository is found from the working
+/// directory. No environment variable is read (docs/01 D17).
+@Suite struct ImageAssetsLocateTests {
+    @Test func explicitFolderWinsAndRepositoryIsFound() throws {
+        let explicit = URL(filePath: "/elsewhere/image", directoryHint: .isDirectory)
+        #expect(ImageAssets.locate(explicit: explicit)?.root == explicit)
+
+        let cwd = repoAssets.root.deletingLastPathComponent().appending(path: "kit/Sources", directoryHint: .isDirectory)
+        let found = try #require(ImageAssets.locate(executable: URL(filePath: "/nonexistent/bin/x"), currentDirectory: cwd))
+        #expect(found.root.standardizedFileURL.path == repoAssets.root.standardizedFileURL.path)
+        #expect(ImageAssets.locate(executable: URL(filePath: "/nonexistent/bin/x"),
+                                   currentDirectory: URL(filePath: "/nonexistent", directoryHint: .isDirectory)) == nil)
+    }
+}

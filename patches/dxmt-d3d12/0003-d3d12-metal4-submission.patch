@@ -1,0 +1,1559 @@
+d3d12: submit through a Metal 4 command queue
+
+Seemless WP7.10d, on top of 0002 (docs/spikes/WP7.6-d3d12-metal4.md §9).
+
+The D3D12 command lists still record DXMT's wmtcmd_* chains. At
+ExecuteCommandLists a new native-only layer (src/nativemetal/dxmt_mtl4.m,
+ARC) replays them into an MTL4CommandBuffer instead of Metal 3 encoders:
+
+- MTL4CommandQueue per D3D12 queue, with the device's global residency
+  set attached; one MTL4CommandAllocator, one residency set and one 1 MiB
+  scratch buffer per in-flight slot.
+- Argument tables (vertex, fragment, object, mesh, compute) replace
+  setBuffer/setTexture; setBytes data goes to the slot's scratch buffer.
+  Metal snapshots a table at each draw or dispatch.
+- Every allocation a command names directly (argument-buffer heaps, ICBs,
+  copy temporaries, index/indirect buffers, attachments, visibility
+  buffers) goes into the slot's residency set. The set holds exactly the
+  allocations of the slot's last submission: it is rebuilt (emptied,
+  refilled, committed) only when they differ. A version that removed
+  single allocations from a long-lived set panicked the kernel
+  (IOGPUGroupMemory::remove_memory_object, 2026-12-14). Resources reached
+  by GPU address are already in the global set.
+- Shadow bindings: slots are written to a table just before a draw or
+  dispatch that reads the stage, and only when changed. Object and mesh
+  tables are bound at a render encoder's first mesh draw.
+- Stage barriers: each encoder starts with a queue barrier (after every
+  producer stage, before its first stages), which is what the old
+  wait/update pairs on one MTLFence expressed. MTL4 compute encoders are
+  concurrent, so consecutive dispatches and copies get encoder barriers,
+  matching the serial Metal 3 encoders.
+- Copies go through MTL4 compute encoders (MTL4 has no blit encoder).
+- Fence Signal/Wait become queue-level signalEvent/waitForEvent.
+- Present still uses the Metal 3 queue and its presenter; a shared event
+  orders it after the Metal 4 queue's earlier work and before its later
+  work.
+
+On by default on a GPU with MTLGPUFamilyMetal4 (owner, 2026-12-14);
+DXMT_D3D12_METAL4=0 switches to the Metal 3 path. It is slower than Metal 3
+on draw-heavy lists today (a 10000-draw list +6% DXIL, +39% DXBC on an
+M3): the extra cost is the driver's per-draw work with Metal 3-compiled
+pipelines. MTL4Compiler pipelines are WP7.10e. The log says which path a
+queue took.
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index d8ea7c3..ae44f7b 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -25,6 +25,9 @@
+ #include "log/log.hpp"
+ #include "util_env.hpp"
+ #include <atomic>
++#ifdef DXMT_NATIVE
++#include "dxmt_mtl4.h"
++#endif
+ #include "d3d10_1.h"
+ #include "d3d11_4.h"
+ 
+@@ -45,6 +48,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+ 
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
+ 
++#ifdef DXMT_NATIVE
++  /* Metal 4 submission (Seemless WP7.10d); null = the Metal 3 path. Present
++   * still goes through queue_, ordered against mtl4_ with bridge_. */
++  dxmt_mtl4_queue *mtl4_ = nullptr;
++  WMT::Reference<WMT::SharedEvent> bridge_;
++  uint64_t bridge_value_ = 0;
++#endif
++
+   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
+   std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
+   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
+@@ -53,6 +64,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+     small_vector<WMT::Reference<WMT::Buffer>, 1> visibility_buffers;
+     HANDLE semaphore{};
++    uint64_t mtl4_seq = 0; /* a Metal 4 submission instead of cmdbuf */
+   };
+ 
+   std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
+@@ -72,10 +84,18 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+         break;
+       auto &inflight = inflight_cmdbuf_pool_[internal_seq % kCommandQueueSize];
+ 
+-      if (inflight.cmdbuf.status() <= WMTCommandBufferStatusScheduled)
+-        inflight.cmdbuf.waitUntilCompleted();
+-      if (inflight.cmdbuf.status() == WMTCommandBufferStatusError)
+-        ERR("Device error: ", inflight.cmdbuf.error().description().getUTF8String());
++#ifdef DXMT_NATIVE
++      if (inflight.mtl4_seq) {
++        if (!dxmt_mtl4_wait_completed(mtl4_, inflight.mtl4_seq))
++          ERR("Device error in Metal 4 submission ", inflight.mtl4_seq);
++      } else
++#endif
++      {
++        if (inflight.cmdbuf.status() <= WMTCommandBufferStatusScheduled)
++          inflight.cmdbuf.waitUntilCompleted();
++        if (inflight.cmdbuf.status() == WMTCommandBufferStatusError)
++          ERR("Device error: ", inflight.cmdbuf.error().description().getUTF8String());
++      }
+ 
+       if (inflight.semaphore)
+         ReleaseSemaphore(inflight.semaphore, 1, nullptr);
+@@ -96,17 +116,28 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     InflightCommandBuffer &inflight;
+     WMT::Reference<WMT::Object> pool;
+ 
+-    CommittingScope(MTLD3D12CommandQueueImpl *queue) :
++    CommittingScope(MTLD3D12CommandQueueImpl *queue, bool metal4 = false) :
+         queue(queue),
+         lock(queue->mutex_commit_),
+         seq(queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed)),
+         inflight(queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize]),
+         pool(WMT::MakeAutoreleasePool()) {
++#ifdef DXMT_NATIVE
++      if (metal4) {
++        inflight.mtl4_seq = dxmt_mtl4_begin(queue->mtl4_);
++        return;
++      }
++#endif
+       inflight.cmdbuf = queue->queue_.commandBuffer();
+     };
+ 
+     ~CommittingScope() {
+-      inflight.cmdbuf.commit();
++#ifdef DXMT_NATIVE
++      if (inflight.mtl4_seq)
++        dxmt_mtl4_commit(queue->mtl4_);
++      else
++#endif
++        inflight.cmdbuf.commit();
+       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
+       queue->inflight_cmdbuf_seq_.notify_one();
+       queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
+@@ -114,21 +145,30 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   };
+ 
+   CommittingScope
+-  StartCommitting() {
++  StartCommitting(bool metal4 = false) {
+     inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
+-    return CommittingScope(this);
++    return CommittingScope(this, metal4);
+   }
+ 
++#ifdef DXMT_NATIVE
++  void ExecuteCommandListsMetal4(UINT Count, ID3D12CommandList *const *ppCommandLists);
++#endif
++
+ public:
+   MTLD3D12CommandQueueImpl(MTLD3D12Device *pDevice) :
+       MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory>(pDevice),
+       inflight_cmdbuf_wait_thread_([this]() { this->CommandBufferWaitingThread(); }) {}
+ 
+   ~MTLD3D12CommandQueueImpl() {
+-    std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+-    inflight_cmdbuf_stop_.store(inflight_cmdbuf_seq_.fetch_add(1));
+-    inflight_cmdbuf_seq_.notify_one();
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_commit_);
++      inflight_cmdbuf_stop_.store(inflight_cmdbuf_seq_.fetch_add(1));
++      inflight_cmdbuf_seq_.notify_one();
++    }
+     inflight_cmdbuf_wait_thread_.join();
++#ifdef DXMT_NATIVE
++    dxmt_mtl4_queue_destroy(mtl4_);
++#endif
+   }
+ 
+   HRESULT
+@@ -152,6 +192,29 @@ public:
+     if (err || !pso_occlusion_query_resolve_)
+       return E_FAIL;
+ 
++#ifdef DXMT_NATIVE
++    /* Metal 4 by default (owner, 2026-12-14); DXMT_D3D12_METAL4=0 switches
++     * a queue to the Metal 3 path. Metal 4 is slower on draw-heavy lists
++     * with Metal 3-compiled pipelines today (WP7.6 note §9; MTL4Compiler
++     * pipelines are WP7.10e). */
++    auto metal4_env = env::getEnvVar("DXMT_D3D12_METAL4");
++    bool want_metal4 = metal4_env != "0";
++    if (want_metal4 && dxmt_mtl4_device_supported(metal_device.handle)) {
++      mtl4_ = dxmt_mtl4_queue_create(metal_device.handle, device_->GetGlobalResidencySet().handle, kCommandQueueSize);
++      if (mtl4_)
++        bridge_ = metal_device.newSharedEvent();
++      else
++        ERR("D3D12 queue: Metal 4 queue creation failed, using Metal 3");
++    }
++    static std::once_flag logged;
++    std::call_once(logged, [&] {
++      Logger::info(str::format(
++          "D3D12 queue: ", mtl4_ ? "Metal 4 (MTL4CommandQueue, argument tables, residency sets)" : "Metal 3",
++          want_metal4 ? "" : " (DXMT_D3D12_METAL4=0)"
++      ));
++    });
++#endif
++
+     return S_OK;
+   }
+ 
+@@ -210,6 +273,10 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
++#ifdef DXMT_NATIVE
++    if (mtl4_)
++      return ExecuteCommandListsMetal4(Count, ppCommandLists);
++#endif
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+     for (unsigned i = 0; i < Count; i++) {
+@@ -420,6 +487,15 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   Signal(ID3D12Fence *pFence, UINT64 Value) {
++#ifdef DXMT_NATIVE
++    if (mtl4_) {
++      std::lock_guard<dxmt::mutex> lock(mutex_commit_);
++      auto &fence = static_cast<MTLD3D12Fence *>(pFence)->fence;
++      if (fence->prepareSignal(Value))
++        dxmt_mtl4_signal_event(mtl4_, fence->sharedEvent().handle, Value);
++      return S_OK;
++    }
++#endif
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+     static_cast<MTLD3D12Fence *>(pFence)->fence->signal(cmdbuf, Value);
+@@ -428,6 +504,13 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   Wait(ID3D12Fence *pFence, UINT64 Value) {
++#ifdef DXMT_NATIVE
++    if (mtl4_) {
++      std::lock_guard<dxmt::mutex> lock(mutex_commit_);
++      dxmt_mtl4_wait_event(mtl4_, static_cast<MTLD3D12Fence *>(pFence)->fence->sharedEvent().handle, Value);
++      return S_OK;
++    }
++#endif
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+     static_cast<MTLD3D12Fence *>(pFence)->fence->wait(cmdbuf, Value);
+@@ -469,6 +552,14 @@ public:
+     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);
+     auto &view = g->texture->view(g->texture->fullView);
+ 
++#ifdef DXMT_NATIVE
++    /* The Metal 4 queue's work so far happens before the present, and its
++     * later work after it. */
++    if (mtl4_) {
++      dxmt_mtl4_signal_event(mtl4_, bridge_.handle, ++bridge_value_);
++      cmdbuf.encodeWaitForEvent(bridge_, bridge_value_);
++    }
++#endif
+     auto state = presenter->synchronizeLayerProperties();
+     auto drawable = presenter->encodeCommands(
+         cmdbuf, view.texture, state.metadata,
+@@ -481,11 +572,178 @@ public:
+     else
+       cmdbuf.presentDrawable(drawable);
+     scope.inflight.semaphore = hLantecyWaitable;
++#ifdef DXMT_NATIVE
++    if (mtl4_) {
++      cmdbuf.encodeSignalEvent(bridge_, ++bridge_value_);
++      dxmt_mtl4_wait_event(mtl4_, bridge_.handle, bridge_value_);
++    }
++#endif
+ 
+     return S_OK;
+   }
+ };
+ 
++#ifdef DXMT_NATIVE
++/* The Metal 4 twin of ExecuteCommandLists (Seemless WP7.10d): the same
++ * recorded encoders, replayed by dxmt_mtl4 into one MTL4 command buffer. */
++void
++MTLD3D12CommandQueueImpl::ExecuteCommandListsMetal4(UINT Count, ID3D12CommandList *const *ppCommandLists) {
++  auto scope = StartCommitting(true);
++  for (unsigned i = 0; i < Count; i++) {
++    auto pCommandList = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
++    WMT::Reference<WMT::Buffer> visibility_buffer;
++    if (pCommandList->visibility_result_count) {
++      WMTBufferInfo info;
++      info.length = pCommandList->visibility_result_count * sizeof(uint64_t);
++      info.memory.set(nullptr);
++      info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
++      visibility_buffer = device_->GetMTLDevice().newBuffer(info);
++      dxmt_mtl4_keep(mtl4_, visibility_buffer.handle);
++    }
++    for (EncoderData *current = pCommandList->entry; current; current = current->next) {
++      switch (current->type) {
++      case EncoderType::Null:
++        break;
++      case EncoderType::Clear: {
++        auto data = static_cast<ClearEncoderData *>(current);
++        WMTRenderPassInfo info;
++        WMT::InitializeRenderPassInfo(info);
++        if (data->clear_dsv) {
++          if (data->clear_dsv & 1) {
++            info.depth.clear_depth = data->depth_stencil.first;
++            info.depth.texture = data->attachment.texture();
++            info.depth.load_action = WMTLoadActionClear;
++            info.depth.store_action = WMTStoreActionStore;
++            info.depth.depth_plane = data->depth_plane;
++          }
++          if (data->clear_dsv & 2) {
++            info.stencil.clear_stencil = data->depth_stencil.second;
++            info.stencil.texture = data->attachment.texture();
++            info.stencil.load_action = WMTLoadActionClear;
++            info.stencil.store_action = WMTStoreActionStore;
++            info.stencil.depth_plane = data->depth_plane;
++          }
++          info.render_target_width = data->width;
++          info.render_target_height = data->height;
++        } else {
++          info.colors[0].clear_color = data->color;
++          info.colors[0].texture = data->attachment.texture();
++          info.colors[0].load_action = WMTLoadActionClear;
++          info.colors[0].store_action = WMTStoreActionStore;
++          info.colors[0].depth_plane = data->depth_plane;
++        }
++        info.render_target_array_length = data->array_length;
++        dxmt_mtl4_render_pass(mtl4_, &info, nullptr, nullptr);
++        break;
++      }
++      case EncoderType::Render: {
++        auto data = static_cast<RenderEncoderData *>(current);
++        WMTRenderPassInfo info;
++        WMT::InitializeRenderPassInfo(info);
++        for (unsigned i = 0; i < std::size(info.colors); i++) {
++          auto &color_data = data->colors[i];
++          if (!color_data.attachment)
++            continue;
++          auto &color_info = info.colors[i];
++          color_info.texture = color_data.attachment.texture();
++          color_info.load_action = color_data.load_action;
++          color_info.store_action = color_data.store_action;
++          color_info.level = color_data.level;
++          color_info.slice = color_data.slice;
++          color_info.depth_plane = color_data.depth_plane;
++          color_info.clear_color = color_data.clear_color;
++          color_info.resolve_texture = color_data.resolve_attachment.texture();
++          color_info.resolve_level = color_data.resolve_level;
++          color_info.resolve_slice = color_data.resolve_slice;
++          color_info.resolve_depth_plane = color_data.resolve_depth_plane;
++        }
++        if (data->depth.attachment) {
++          auto &d = info.depth;
++          d.texture = data->depth.attachment.texture();
++          d.load_action = data->depth.load_action;
++          d.store_action = data->depth.store_action;
++          d.level = data->depth.level;
++          d.slice = data->depth.slice;
++          d.depth_plane = data->depth.depth_plane;
++          d.clear_depth = data->depth.clear_depth;
++        }
++        if (data->stencil.attachment) {
++          auto &st = info.stencil;
++          st.texture = data->stencil.attachment.texture();
++          st.load_action = data->stencil.load_action;
++          st.store_action = data->stencil.store_action;
++          st.level = data->stencil.level;
++          st.slice = data->stencil.slice;
++          st.depth_plane = data->stencil.depth_plane;
++          st.clear_stencil = data->stencil.clear_stencil;
++        }
++        info.default_raster_sample_count = data->default_raster_sample_count;
++        info.render_target_array_length = data->render_target_array_length;
++        info.render_target_width = data->render_target_width;
++        info.render_target_height = data->render_target_height;
++        if (data->use_visibility_result)
++          info.visibility_buffer = visibility_buffer;
++        const wmtcmd_base *prepass = data->cmd_prepass_tail->type != WMTComputeCommandNop
++                                         ? reinterpret_cast<const wmtcmd_base *>(&data->cmd_prepass_head)
++                                         : nullptr;
++        dxmt_mtl4_render_pass(mtl4_, &info, prepass, reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
++        break;
++      }
++      case EncoderType::Blit: {
++        auto data = static_cast<BlitEncoderData *>(current);
++        dxmt_mtl4_blit_pass(mtl4_, reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
++        break;
++      }
++      case EncoderType::Compute: {
++        auto data = static_cast<ComputeEncoderData *>(current);
++        dxmt_mtl4_compute_pass(mtl4_, reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
++        break;
++      }
++      case EncoderType::Resolve: {
++        auto data = static_cast<ResolveEncoderData *>(current);
++        WMTRenderPassInfo info;
++        WMT::InitializeRenderPassInfo(info);
++        info.colors[0].texture = data->src.texture();
++        info.colors[0].load_action = WMTLoadActionLoad;
++        info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
++        info.colors[0].resolve_texture = data->dst.texture();
++        dxmt_mtl4_render_pass(mtl4_, &info, nullptr, nullptr);
++        break;
++      }
++      case EncoderType::OcclusionQueryResolve: {
++        auto data = static_cast<OcclusionQueryResolveEncoderData *>(current);
++        wmtcmd_compute_setbytes cmd_setbytes;
++        cmd_setbytes.index = 0;
++        cmd_setbytes.bytes.set(data->info.data());
++        cmd_setbytes.length = data->info.size() * sizeof(OcclusionQueryResolveInfo);
++        cmd_setbytes.type = WMTComputeCommandSetBytes;
++        wmtcmd_compute_setbuffer cmd_setbuffer;
++        cmd_setbytes.next.set(&cmd_setbuffer);
++        cmd_setbuffer.type = WMTComputeCommandSetBuffer;
++        cmd_setbuffer.index = 1;
++        cmd_setbuffer.buffer = visibility_buffer;
++        cmd_setbuffer.offset = 0;
++        wmtcmd_compute_setpso cmd_setpso;
++        cmd_setbuffer.next.set(&cmd_setpso);
++        cmd_setpso.type = WMTComputeCommandSetPSO;
++        cmd_setpso.threadgroup_size = {1, 1, 1};
++        cmd_setpso.pso = pso_occlusion_query_resolve_;
++        wmtcmd_compute_dispatch cmd_dispatch;
++        cmd_setpso.next.set(&cmd_dispatch);
++        cmd_dispatch.type = WMTComputeCommandDispatch;
++        cmd_dispatch.size = {data->info.size(), 1, 1};
++        cmd_dispatch.next.set(nullptr);
++        dxmt_mtl4_compute_pass(mtl4_, reinterpret_cast<const wmtcmd_base *>(&cmd_setbytes));
++        break;
++      }
++      }
++    }
++    if (visibility_buffer)
++      scope.inflight.visibility_buffers.push_back(std::move(visibility_buffer));
++  }
++}
++#endif
++
+ HRESULT
+ CreateCommandQueue(MTLD3D12Device *pDevice, const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID riid, void **ppCommandQueue) {
+   auto command_queue = Com(new MTLD3D12CommandQueueImpl(pDevice));
+diff --git a/src/dxmt/dxmt_fence.hpp b/src/dxmt/dxmt_fence.hpp
+index 652b202..b735132 100644
+--- a/src/dxmt/dxmt_fence.hpp
++++ b/src/dxmt/dxmt_fence.hpp
+@@ -60,6 +60,18 @@ public:
+     last_signaled_ = value;
+   }
+ 
++  /* For a signal the caller encodes itself (a Metal 4 queue-level signal,
++   * Seemless WP7.10d): false if `value` is already signaled. */
++  bool
++  prepareSignal(uint64_t value) {
++    if (value < last_signaled_)
++      reset();
++    else if (value == last_signaled_)
++      return false;
++    last_signaled_ = value;
++    return true;
++  }
++
+   void
+   wait(uint64_t value, uint64_t timeout = ~0ULL) {
+     event_.waitUntilSignaledValue(value, timeout);
+diff --git a/src/nativemetal/meson.build b/src/nativemetal/meson.build
+index 7d76c19..190cd11 100644
+--- a/src/nativemetal/meson.build
++++ b/src/nativemetal/meson.build
+@@ -29,10 +29,18 @@ winemetal_lib = static_library('winemetal', winemetal_src,
+   c_args              : ['-ObjC'],
+ )
+ 
++# Metal 4 submission for the D3D12 queue (Seemless WP7.10d), ARC.
++add_languages('objc', native : false, required : true)
++dxmt_mtl4_lib = static_library('dxmt_mtl4', 'dxmt_mtl4.m',
++  dependencies        : [ directx_native_dep ],
++  include_directories : [ dxmt_include_path, include_directories('.', '../winemetal') ],
++  objc_args           : ['-fobjc-arc', '-Wno-unguarded-availability-new'],
++)
++
+ # The frameworks ride along to whatever links this, i.e. the single dylib.
+ winemetal_dep = declare_dependency(
+-  link_with           : [ winemetal_lib ],
++  link_with           : [ winemetal_lib, dxmt_mtl4_lib ],
+   dependencies        : [ directx_native_dep ],
+-  include_directories : [ include_directories('../winemetal') ],
++  include_directories : [ include_directories('../winemetal', '.') ],
+   link_args           : winemetal_ld_args,
+ )
+diff --git a/src/nativemetal/dxmt_mtl4.h b/src/nativemetal/dxmt_mtl4.h
+new file mode 100644
+index 0000000..7e4e720
+--- /dev/null
++++ b/src/nativemetal/dxmt_mtl4.h
+@@ -0,0 +1,69 @@
++/*
++ * Metal 4 submission for DXMT's D3D12 queue (native builds only).
++ *
++ * Seemless WP7.10d. The D3D12 command lists record the same wmtcmd_* chains
++ * as before; this layer replays them into MTL4 command buffers:
++ *
++ *   - one MTL4CommandQueue per D3D12 queue, with the device's global
++ *     residency set attached;
++ *   - one MTL4CommandAllocator and one scratch buffer per in-flight slot;
++ *   - argument tables (vertex, fragment, object, mesh, compute) instead of
++ *     setBuffer/setTexture, scratch memory instead of setBytes;
++ *   - a per-slot residency set holding every allocation a command names
++ *     directly (argument-buffer heaps, ICBs, copy temporaries, index and
++ *     indirect buffers), committed before each submission;
++ *   - stage barriers between encoders, matching the old fence pairs
++ *     (wait before the first stage, update after the last), and between
++ *     dispatches and copies inside an encoder (MTL4 compute encoders are
++ *     concurrent, the Metal 3 ones DXMT used were serial).
++ *
++ * Copyright 2026 Seemless contributors. LGPL-2.1-or-later, like DXMT.
++ */
++#pragma once
++
++#include "winemetal.h"
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct dxmt_mtl4_queue dxmt_mtl4_queue;
++
++/* The device's GPU family supports Metal 4 and the OS has the API.
++ * Does not look at the environment. */
++bool dxmt_mtl4_device_supported(obj_handle_t device);
++
++dxmt_mtl4_queue *dxmt_mtl4_queue_create(obj_handle_t device, obj_handle_t global_residency_set, unsigned slots);
++void dxmt_mtl4_queue_destroy(dxmt_mtl4_queue *q);
++
++/* Starts a command buffer. Blocks until its slot's previous use has
++ * completed. Returns the submission's sequence number (1, 2, ...). */
++uint64_t dxmt_mtl4_begin(dxmt_mtl4_queue *q);
++
++/* Encoders, in submission order. `prepass` may be NULL. */
++void dxmt_mtl4_render_pass(
++    dxmt_mtl4_queue *q, const struct WMTRenderPassInfo *info, const struct wmtcmd_base *prepass,
++    const struct wmtcmd_base *cmds
++);
++void dxmt_mtl4_compute_pass(dxmt_mtl4_queue *q, const struct wmtcmd_base *cmds);
++void dxmt_mtl4_blit_pass(dxmt_mtl4_queue *q, const struct wmtcmd_base *cmds);
++
++/* Keeps `obj` alive and resident until the current submission completes. */
++void dxmt_mtl4_keep(dxmt_mtl4_queue *q, obj_handle_t obj);
++
++/* Ends, commits and signals the current submission. */
++void dxmt_mtl4_commit(dxmt_mtl4_queue *q);
++
++/* Queue-level event operations, ordered after everything committed so far. */
++void dxmt_mtl4_signal_event(dxmt_mtl4_queue *q, obj_handle_t event, uint64_t value);
++void dxmt_mtl4_wait_event(dxmt_mtl4_queue *q, obj_handle_t event, uint64_t value);
++
++/* Blocks until submission `seq` has completed. Returns false if it (or a
++ * submission before it) reported a GPU error, which is logged. */
++bool dxmt_mtl4_wait_completed(dxmt_mtl4_queue *q, uint64_t seq);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/nativemetal/dxmt_mtl4.m b/src/nativemetal/dxmt_mtl4.m
+new file mode 100644
+index 0000000..59f5b62
+--- /dev/null
++++ b/src/nativemetal/dxmt_mtl4.m
+@@ -0,0 +1,996 @@
++/*
++ * Metal 4 submission for DXMT's D3D12 queue (native builds only).
++ * See dxmt_mtl4.h. Compiled with ARC.
++ *
++ * Copyright 2026 Seemless contributors. LGPL-2.1-or-later, like DXMT.
++ */
++#import <Metal/Metal.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "dxmt_mtl4.h"
++
++/* Metal snapshots a whole table at every draw or dispatch, so tables are
++ * only as large as DXMT's D3D12 bindings need: render stages use buffer
++ * slots 0-7 (airconv's SM50_BINDING_INDEX_*) and no direct textures;
++ * compute helpers use up to slot 30 and a few textures. */
++#define MTL4_TABLE_BUFFERS 31 /* array size */
++#define MTL4_RENDER_BUFFERS 8
++#define MTL4_COMPUTE_BUFFERS 31
++#define MTL4_COMPUTE_TEXTURES 31
++#define MTL4_SCRATCH_SIZE (1u << 20)
++#define MTL4_SCRATCH_ALIGN 256u
++
++static void
++mtl4_log(const char *what) {
++  fprintf(stderr, "err:   mtl4: %s\n", what);
++}
++
++/* One stage's bindings: the table plus the buffer behind each index, so the
++ * *BufferOffset commands can rebase. */
++typedef struct {
++  id<MTL4ArgumentTable> table;
++  unsigned max_buffers, max_textures;
++  /* The buffer behind each slot in the current submission (referenced
++   * once), and its GPU address. */
++  __unsafe_unretained id<MTLBuffer> buffers[MTL4_TABLE_BUFFERS];
++  MTLGPUAddress base[MTL4_TABLE_BUFFERS];
++  /* Shadow bindings: `addr` is what the commands asked for, `written` what
++   * the table holds. Slots are written just before a draw or dispatch that
++   * reads the stage, and only when they changed. */
++  MTLGPUAddress addr[MTL4_TABLE_BUFFERS];
++  MTLGPUAddress written[MTL4_TABLE_BUFFERS];
++  uint32_t dirty;
++} mtl4_stage;
++
++static void
++stage_forget(mtl4_stage *st) {
++  memset(st->buffers, 0, sizeof(st->buffers));
++  memset(st->base, 0, sizeof(st->base));
++}
++
++static inline void
++stage_set(mtl4_stage *st, unsigned index, MTLGPUAddress a) {
++  st->addr[index] = a;
++  st->dirty |= 1u << index;
++}
++
++static inline void
++stage_flush(mtl4_stage *st) {
++  uint32_t dirty = st->dirty;
++  st->dirty = 0;
++  while (dirty) {
++    unsigned i = __builtin_ctz(dirty);
++    dirty &= dirty - 1;
++    if (st->addr[i] != st->written[i]) {
++      [st->table setAddress:st->addr[i] atIndex:i];
++      st->written[i] = st->addr[i];
++    }
++  }
++}
++
++@interface DXMTMTL4Slot : NSObject {
++@public
++  id<MTL4CommandAllocator> allocator;
++  id<MTLResidencySet> residency;
++  NSMutableSet *refs;     /* named by this submission; kept alive until reuse */
++  NSMutableSet *resident; /* in `residency` (committed) */
++  NSMutableArray<id<MTLBuffer>> *scratch; /* [0] is the slot's own buffer */
++  size_t scratch_offset;
++}
++@end
++@implementation DXMTMTL4Slot
++@end
++
++@interface DXMTMTL4Queue : NSObject {
++@public
++  id<MTLDevice> device;
++  id<MTL4CommandQueue> queue;
++  id<MTLSharedEvent> done;
++  NSArray<DXMTMTL4Slot *> *slots;
++  unsigned slot_count;
++  uint64_t seq;               /* current or last submission */
++  id<MTL4CommandBuffer> cmdbuf; /* nil between begin and commit */
++  DXMTMTL4Slot *slot;
++  mtl4_stage vertex, fragment, object, mesh, compute;
++  _Atomic uint64_t error_seq;
++  _Atomic uint64_t error_reported;
++}
++@end
++@implementation DXMTMTL4Queue
++@end
++
++static bool
++mtl4_new_table(mtl4_stage *st, id<MTLDevice> device, NSString *label, unsigned buffers, unsigned textures) {
++  st->max_buffers = buffers;
++  st->max_textures = textures;
++  MTL4ArgumentTableDescriptor *desc = [MTL4ArgumentTableDescriptor new];
++  desc.maxBufferBindCount = buffers;
++  desc.maxTextureBindCount = textures;
++  desc.maxSamplerStateBindCount = 0;
++  desc.initializeBindings = YES;
++  desc.label = label;
++  NSError *err = nil;
++  st->table = [device newArgumentTableWithDescriptor:desc error:&err];
++  if (!st->table)
++    mtl4_log(err ? err.localizedDescription.UTF8String : "newArgumentTableWithDescriptor failed");
++  return st->table != nil;
++}
++
++bool
++dxmt_mtl4_device_supported(obj_handle_t handle) {
++  if (@available(macOS 26.0, *)) {
++    id<MTLDevice> device = (__bridge id<MTLDevice>)(void *)handle;
++    return device && [device supportsFamily:MTLGPUFamilyMetal4];
++  }
++  return false;
++}
++
++static inline DXMTMTL4Queue *
++Q(dxmt_mtl4_queue *q) {
++  return (__bridge DXMTMTL4Queue *)(void *)q;
++}
++
++static inline id
++OBJ(obj_handle_t h) {
++  return (__bridge id)(void *)h;
++}
++
++dxmt_mtl4_queue *
++dxmt_mtl4_queue_create(obj_handle_t device_handle, obj_handle_t global_residency_set, unsigned slot_count) {
++  @autoreleasepool {
++    DXMTMTL4Queue *q = [DXMTMTL4Queue new];
++    q->device = OBJ(device_handle);
++    q->queue = [q->device newMTL4CommandQueue];
++    q->done = [q->device newSharedEvent];
++    if (!q->queue || !q->done) {
++      mtl4_log("newMTL4CommandQueue failed");
++      return NULL;
++    }
++    if (global_residency_set)
++      [q->queue addResidencySet:OBJ(global_residency_set)];
++
++    q->slot_count = slot_count ? slot_count : 1;
++    NSMutableArray *slots = [NSMutableArray arrayWithCapacity:q->slot_count];
++    for (unsigned i = 0; i < q->slot_count; i++) {
++      DXMTMTL4Slot *s = [DXMTMTL4Slot new];
++      s->allocator = [q->device newCommandAllocator];
++      MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
++      rd.initialCapacity = 64;
++      NSError *err = nil;
++      s->residency = [q->device newResidencySetWithDescriptor:rd error:&err];
++      id<MTLBuffer> scratch = [q->device newBufferWithLength:MTL4_SCRATCH_SIZE
++                                                     options:MTLResourceStorageModeShared |
++                                                             MTLResourceHazardTrackingModeUntracked];
++      if (!s->allocator || !s->residency || !scratch) {
++        mtl4_log("slot allocation failed");
++        return NULL;
++      }
++      s->refs = [NSMutableSet set];
++      s->resident = [NSMutableSet set];
++      s->scratch = [NSMutableArray arrayWithObject:scratch];
++      [slots addObject:s];
++    }
++    q->slots = slots;
++
++    if (!mtl4_new_table(&q->vertex, q->device, @"dxmt-vertex", MTL4_RENDER_BUFFERS, 0) ||
++        !mtl4_new_table(&q->fragment, q->device, @"dxmt-fragment", MTL4_RENDER_BUFFERS, 0) ||
++        !mtl4_new_table(&q->object, q->device, @"dxmt-object", MTL4_RENDER_BUFFERS, 0) ||
++        !mtl4_new_table(&q->mesh, q->device, @"dxmt-mesh", MTL4_RENDER_BUFFERS, 0) ||
++        !mtl4_new_table(&q->compute, q->device, @"dxmt-compute", MTL4_COMPUTE_BUFFERS, MTL4_COMPUTE_TEXTURES))
++      return NULL;
++    return (dxmt_mtl4_queue *)(__bridge_retained void *)q;
++  }
++}
++
++void
++dxmt_mtl4_queue_destroy(dxmt_mtl4_queue *handle) {
++  if (!handle)
++    return;
++  DXMTMTL4Queue *q = (__bridge_transfer DXMTMTL4Queue *)(void *)handle;
++  if (q->seq)
++    dxmt_mtl4_wait_completed(handle, q->seq);
++  q = nil;
++}
++
++static void
++wait_value(DXMTMTL4Queue *q, uint64_t value) {
++  while (q->done.signaledValue < value)
++    [q->done waitUntilSignaledValue:value timeoutMS:1000];
++}
++
++uint64_t
++dxmt_mtl4_begin(dxmt_mtl4_queue *handle) {
++  DXMTMTL4Queue *q = Q(handle);
++  uint64_t seq = ++q->seq;
++  if (seq > q->slot_count)
++    wait_value(q, seq - q->slot_count);
++  DXMTMTL4Slot *s = q->slots[seq % q->slot_count];
++  [s->allocator reset];
++  [s->refs removeAllObjects];
++  if (s->scratch.count > 1)
++    [s->scratch removeObjectsInRange:NSMakeRange(1, s->scratch.count - 1)];
++  s->scratch_offset = 0;
++  q->slot = s;
++  stage_forget(&q->vertex);
++  stage_forget(&q->fragment);
++  stage_forget(&q->object);
++  stage_forget(&q->mesh);
++  stage_forget(&q->compute);
++  q->cmdbuf = [q->device newCommandBuffer];
++  [q->cmdbuf beginCommandBufferWithAllocator:s->allocator];
++  return seq;
++}
++
++static inline void
++ref(DXMTMTL4Queue *q, obj_handle_t h) {
++  if (h)
++    [q->slot->refs addObject:OBJ(h)];
++}
++
++/* Copies `length` bytes into the slot's scratch memory; returns its GPU
++ * address. */
++static MTLGPUAddress
++scratch_copy(DXMTMTL4Queue *q, const void *bytes, size_t length) {
++  DXMTMTL4Slot *s = q->slot;
++  size_t offset = (s->scratch_offset + MTL4_SCRATCH_ALIGN - 1) & ~(size_t)(MTL4_SCRATCH_ALIGN - 1);
++  id<MTLBuffer> buffer = s->scratch.lastObject;
++  if (offset + length > buffer.length) {
++    size_t size = length > MTL4_SCRATCH_SIZE ? length : MTL4_SCRATCH_SIZE;
++    buffer = [q->device newBufferWithLength:size
++                                    options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
++    if (!buffer) {
++      mtl4_log("scratch allocation failed");
++      return 0;
++    }
++    [s->scratch addObject:buffer];
++    offset = 0;
++  }
++  memcpy((char *)buffer.contents + offset, bytes, length);
++  s->scratch_offset = offset + length;
++  return buffer.gpuAddress + offset;
++}
++
++static void
++unbound(const char *what, unsigned index) {
++  static _Atomic int logged;
++  if (!atomic_exchange(&logged, 1))
++    fprintf(stderr, "err:   mtl4: %s slot %u is outside its argument table (logged once)\n", what, index);
++}
++
++static void
++bind_buffer(DXMTMTL4Queue *q, mtl4_stage *st, obj_handle_t h, uint64_t offset, unsigned index) {
++  if (index >= st->max_buffers)
++    return unbound("buffer", index);
++  id<MTLBuffer> buffer = OBJ(h);
++  if (buffer != st->buffers[index]) {
++    ref(q, h); /* the slot's refs keep it alive for the submission */
++    st->buffers[index] = buffer;
++    st->base[index] = buffer ? buffer.gpuAddress : 0;
++  }
++  stage_set(st, index, buffer ? st->base[index] + offset : 0);
++}
++
++static void
++bind_offset(mtl4_stage *st, uint64_t offset, unsigned index) {
++  if (index >= st->max_buffers || !st->buffers[index])
++    return;
++  stage_set(st, index, st->base[index] + offset);
++}
++
++static void
++bind_bytes(DXMTMTL4Queue *q, mtl4_stage *st, const void *bytes, size_t length, unsigned index) {
++  if (index >= st->max_buffers)
++    return unbound("bytes", index);
++  st->buffers[index] = nil;
++  st->base[index] = 0;
++  stage_set(st, index, scratch_copy(q, bytes, length));
++}
++
++static void
++bind_texture(DXMTMTL4Queue *q, mtl4_stage *st, obj_handle_t h, unsigned index) {
++  if (index >= st->max_textures)
++    return unbound("texture", index);
++  id<MTLTexture> texture = OBJ(h);
++  ref(q, h);
++  MTLResourceID none = {0};
++  [st->table setTexture:texture ? texture.gpuResourceID : none atIndex:index];
++}
++
++static inline MTLGPUAddress
++address(DXMTMTL4Queue *q, obj_handle_t h, uint64_t offset) {
++  ref(q, h);
++  return h ? ((id<MTLBuffer>)OBJ(h)).gpuAddress + offset : 0;
++}
++
++#define ALL_PRODUCER_STAGES                                                                                       \
++  (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh | MTLStageDispatch | MTLStageBlit)
++#define COMPUTE_STAGES (MTLStageDispatch | MTLStageBlit)
++
++/* ---- compute (also blit: MTL4 copies are compute-encoder commands) ---- */
++
++static void
++encode_compute(DXMTMTL4Queue *q, id<MTL4ComputeCommandEncoder> enc, const struct wmtcmd_base *next) {
++  MTLSize tg = {0, 0, 0};
++  bool pending = false; /* a dispatch or copy since the last barrier */
++#define BEFORE_WORK()                                                                                             \
++  do {                                                                                                            \
++    if (pending)                                                                                                  \
++      [enc barrierAfterEncoderStages:COMPUTE_STAGES                                                               \
++                 beforeEncoderStages:COMPUTE_STAGES                                                               \
++                   visibilityOptions:MTL4VisibilityOptionDevice];                                                 \
++    pending = true;                                                                                               \
++    stage_flush(&q->compute);                                                                                     \
++  } while (0)
++  for (; next; next = next->next.ptr) {
++    switch (next->type) {
++    case WMTComputeCommandNop:
++      break;
++    case WMTComputeCommandSetPSO: {
++      const struct wmtcmd_compute_setpso *b = (const void *)next;
++      if (!b->pso)
++        break;
++      [enc setComputePipelineState:OBJ(b->pso)];
++      tg = MTLSizeMake(b->threadgroup_size.width, b->threadgroup_size.height, b->threadgroup_size.depth);
++      break;
++    }
++    case WMTComputeCommandSetBuffer: {
++      const struct wmtcmd_compute_setbuffer *b = (const void *)next;
++      bind_buffer(q, &q->compute, b->buffer, b->offset, b->index);
++      break;
++    }
++    case WMTComputeCommandSetBufferOffset: {
++      const struct wmtcmd_compute_setbufferoffset *b = (const void *)next;
++      bind_offset(&q->compute, b->offset, b->index);
++      break;
++    }
++    case WMTComputeCommandSetBytes: {
++      const struct wmtcmd_compute_setbytes *b = (const void *)next;
++      bind_bytes(q, &q->compute, b->bytes.ptr, b->length, b->index);
++      break;
++    }
++    case WMTComputeCommandSetTexture: {
++      const struct wmtcmd_compute_settexture *b = (const void *)next;
++      bind_texture(q, &q->compute, b->texture, b->index);
++      break;
++    }
++    case WMTComputeCommandUseResource: {
++      const struct wmtcmd_compute_useresource *b = (const void *)next;
++      ref(q, b->resource);
++      break;
++    }
++    case WMTComputeCommandDispatch: {
++      const struct wmtcmd_compute_dispatch *b = (const void *)next;
++      BEFORE_WORK();
++      [enc dispatchThreadgroups:MTLSizeMake(b->size.width, b->size.height, b->size.depth) threadsPerThreadgroup:tg];
++      break;
++    }
++    case WMTComputeCommandDispatchThreads: {
++      const struct wmtcmd_compute_dispatch *b = (const void *)next;
++      BEFORE_WORK();
++      [enc dispatchThreads:MTLSizeMake(b->size.width, b->size.height, b->size.depth) threadsPerThreadgroup:tg];
++      break;
++    }
++    case WMTComputeCommandDispatchIndirect: {
++      const struct wmtcmd_compute_dispatch_indirect *b = (const void *)next;
++      BEFORE_WORK();
++      [enc dispatchThreadgroupsWithIndirectBuffer:address(q, b->indirect_args_buffer, b->indirect_args_offset)
++                            threadsPerThreadgroup:tg];
++      break;
++    }
++    case WMTComputeCommandExecuteCommandsInBuffer: {
++      const struct wmtcmd_compute_executecommands *b = (const void *)next;
++      BEFORE_WORK();
++      ref(q, b->indirect_command_buffer);
++      [enc executeCommandsInBuffer:OBJ(b->indirect_command_buffer) withRange:NSMakeRange(b->location, b->length)];
++      break;
++    }
++    case WMTComputeCommandMemoryBarrier:
++      [enc barrierAfterEncoderStages:COMPUTE_STAGES
++                 beforeEncoderStages:COMPUTE_STAGES
++                   visibilityOptions:MTL4VisibilityOptionDevice];
++      pending = false;
++      break;
++    case WMTComputeCommandWaitForFence:
++    case WMTComputeCommandUpdateFence:
++      /* Ordering between encoders is the queue barrier at each encoder's
++       * start; the recorded fence pairs only ever expressed that. */
++      break;
++    default:
++      mtl4_log("unhandled compute command");
++      break;
++    }
++  }
++#undef BEFORE_WORK
++}
++
++static void
++encode_blit(DXMTMTL4Queue *q, id<MTL4ComputeCommandEncoder> enc, const struct wmtcmd_base *next) {
++  bool pending = false;
++#define BEFORE_COPY()                                                                                             \
++  do {                                                                                                            \
++    if (pending)                                                                                                  \
++      [enc barrierAfterEncoderStages:MTLStageBlit                                                                 \
++                 beforeEncoderStages:MTLStageBlit                                                                 \
++                   visibilityOptions:MTL4VisibilityOptionDevice];                                                 \
++    pending = true;                                                                                               \
++  } while (0)
++  for (; next; next = next->next.ptr) {
++    switch (next->type) {
++    case WMTBlitCommandNop:
++      break;
++    case WMTBlitCommandCopyFromBufferToBuffer: {
++      const struct wmtcmd_blit_copy_from_buffer_to_buffer *b = (const void *)next;
++      BEFORE_COPY();
++      ref(q, b->src);
++      ref(q, b->dst);
++      [enc copyFromBuffer:OBJ(b->src)
++               sourceOffset:b->src_offset
++                   toBuffer:OBJ(b->dst)
++          destinationOffset:b->dst_offset
++                       size:b->copy_length];
++      break;
++    }
++    case WMTBlitCommandCopyFromBufferToTexture: {
++      const struct wmtcmd_blit_copy_from_buffer_to_texture *b = (const void *)next;
++      BEFORE_COPY();
++      ref(q, b->src);
++      ref(q, b->dst);
++      [enc copyFromBuffer:OBJ(b->src)
++                 sourceOffset:b->src_offset
++            sourceBytesPerRow:b->bytes_per_row
++          sourceBytesPerImage:b->bytes_per_image
++                   sourceSize:MTLSizeMake(b->size.width, b->size.height, b->size.depth)
++                    toTexture:OBJ(b->dst)
++             destinationSlice:b->slice
++             destinationLevel:b->level
++            destinationOrigin:MTLOriginMake(b->origin.x, b->origin.y, b->origin.z)];
++      break;
++    }
++    case WMTBlitCommandCopyFromBufferToTextureWithBlitOption: {
++      const struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *b = (const void *)next;
++      BEFORE_COPY();
++      ref(q, b->src);
++      ref(q, b->dst);
++      [enc copyFromBuffer:OBJ(b->src)
++                 sourceOffset:b->src_offset
++            sourceBytesPerRow:b->bytes_per_row
++          sourceBytesPerImage:b->bytes_per_image
++                   sourceSize:MTLSizeMake(b->size.width, b->size.height, b->size.depth)
++                    toTexture:OBJ(b->dst)
++             destinationSlice:b->slice
++             destinationLevel:b->level
++            destinationOrigin:MTLOriginMake(b->origin.x, b->origin.y, b->origin.z)
++                      options:(MTLBlitOption)b->options];
++      break;
++    }
++    case WMTBlitCommandCopyFromTextureToBuffer: {
++      const struct wmtcmd_blit_copy_from_texture_to_buffer *b = (const void *)next;
++      BEFORE_COPY();
++      ref(q, b->src);
++      ref(q, b->dst);
++      [enc copyFromTexture:OBJ(b->src)
++                       sourceSlice:b->slice
++                       sourceLevel:b->level
++                      sourceOrigin:MTLOriginMake(b->origin.x, b->origin.y, b->origin.z)
++                        sourceSize:MTLSizeMake(b->size.width, b->size.height, b->size.depth)
++                          toBuffer:OBJ(b->dst)
++                 destinationOffset:b->offset
++            destinationBytesPerRow:b->bytes_per_row
++          destinationBytesPerImage:b->bytes_per_image];
++      break;
++    }
++    case WMTBlitCommandCopyFromTextureToBufferWithBlitOption: {
++      const struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *b = (const void *)next;
++      BEFORE_COPY();
++      ref(q, b->src);
++      ref(q, b->dst);
++      [enc copyFromTexture:OBJ(b->src)
++                       sourceSlice:b->slice
++                       sourceLevel:b->level
++                      sourceOrigin:MTLOriginMake(b->origin.x, b->origin.y, b->origin.z)
++                        sourceSize:MTLSizeMake(b->size.width, b->size.height, b->size.depth)
++                          toBuffer:OBJ(b->dst)
++                 destinationOffset:b->offset
++            destinationBytesPerRow:b->bytes_per_row
++          destinationBytesPerImage:b->bytes_per_image
++                           options:(MTLBlitOption)b->options];
++      break;
++    }
++    case WMTBlitCommandCopyFromTextureToTexture: {
++      const struct wmtcmd_blit_copy_from_texture_to_texture *b = (const void *)next;
++      BEFORE_COPY();
++      ref(q, b->src);
++      ref(q, b->dst);
++      [enc copyFromTexture:OBJ(b->src)
++                 sourceSlice:b->src_slice
++                 sourceLevel:b->src_level
++                sourceOrigin:MTLOriginMake(b->src_origin.x, b->src_origin.y, b->src_origin.z)
++                  sourceSize:MTLSizeMake(b->src_size.width, b->src_size.height, b->src_size.depth)
++                   toTexture:OBJ(b->dst)
++            destinationSlice:b->dst_slice
++            destinationLevel:b->dst_level
++           destinationOrigin:MTLOriginMake(b->dst_origin.x, b->dst_origin.y, b->dst_origin.z)];
++      break;
++    }
++    case WMTBlitCommandCopyTexture: {
++      const struct wmtcmd_blit_copy_texture *b = (const void *)next;
++      BEFORE_COPY();
++      ref(q, b->src);
++      ref(q, b->dst);
++      [enc copyFromTexture:OBJ(b->src) toTexture:OBJ(b->dst)];
++      break;
++    }
++    case WMTBlitCommandGenerateMipmaps: {
++      const struct wmtcmd_blit_generate_mipmaps *b = (const void *)next;
++      BEFORE_COPY();
++      ref(q, b->texture);
++      [enc generateMipmapsForTexture:OBJ(b->texture)];
++      break;
++    }
++    case WMTBlitCommandFillBuffer: {
++      const struct wmtcmd_blit_fillbuffer *b = (const void *)next;
++      BEFORE_COPY();
++      ref(q, b->buffer);
++      [enc fillBuffer:OBJ(b->buffer) range:NSMakeRange(b->offset, b->length) value:b->value];
++      break;
++    }
++    case WMTBlitCommandResetCommandsInBuffer: {
++      const struct wmtcmd_blit_resetcommands *b = (const void *)next;
++      BEFORE_COPY();
++      ref(q, b->indirect_command_buffer);
++      [enc resetCommandsInBuffer:OBJ(b->indirect_command_buffer) withRange:NSMakeRange(b->location, b->length)];
++      break;
++    }
++    case WMTBlitCommandWaitForFence:
++    case WMTBlitCommandUpdateFence:
++      break;
++    default:
++      mtl4_log("unhandled blit command");
++      break;
++    }
++  }
++#undef BEFORE_COPY
++}
++
++void
++dxmt_mtl4_compute_pass(dxmt_mtl4_queue *handle, const struct wmtcmd_base *cmds) {
++  DXMTMTL4Queue *q = Q(handle);
++  id<MTL4ComputeCommandEncoder> enc = [q->cmdbuf computeCommandEncoder];
++  [enc barrierAfterQueueStages:ALL_PRODUCER_STAGES beforeStages:COMPUTE_STAGES visibilityOptions:MTL4VisibilityOptionDevice];
++  [enc setArgumentTable:q->compute.table];
++  encode_compute(q, enc, cmds);
++  [enc endEncoding];
++}
++
++void
++dxmt_mtl4_blit_pass(dxmt_mtl4_queue *handle, const struct wmtcmd_base *cmds) {
++  DXMTMTL4Queue *q = Q(handle);
++  id<MTL4ComputeCommandEncoder> enc = [q->cmdbuf computeCommandEncoder];
++  [enc barrierAfterQueueStages:ALL_PRODUCER_STAGES beforeStages:COMPUTE_STAGES visibilityOptions:MTL4VisibilityOptionDevice];
++  encode_blit(q, enc, cmds);
++  [enc endEncoding];
++}
++
++/* ---- render ---- */
++
++static void
++encode_render(DXMTMTL4Queue *q, id<MTL4RenderCommandEncoder> enc, const struct wmtcmd_base *next) {
++  bool mesh_bound = false; /* object/mesh tables bound to this encoder */
++#define BEFORE_DRAW()                                                                                             \
++  do {                                                                                                            \
++    stage_flush(&q->vertex);                                                                                      \
++    stage_flush(&q->fragment);                                                                                    \
++  } while (0)
++#define BEFORE_MESH_DRAW()                                                                                        \
++  do {                                                                                                            \
++    if (!mesh_bound) {                                                                                            \
++      [enc setArgumentTable:q->object.table atStages:MTLRenderStageObject];                                       \
++      [enc setArgumentTable:q->mesh.table atStages:MTLRenderStageMesh];                                           \
++      mesh_bound = true;                                                                                          \
++    }                                                                                                             \
++    stage_flush(&q->object);                                                                                      \
++    stage_flush(&q->mesh);                                                                                        \
++    stage_flush(&q->fragment);                                                                                    \
++  } while (0)
++  for (; next; next = next->next.ptr) {
++    switch (next->type) {
++    case WMTRenderCommandNop:
++      break;
++    case WMTRenderCommandUseResource: {
++      const struct wmtcmd_render_useresource *b = (const void *)next;
++      ref(q, b->resource);
++      break;
++    }
++    case WMTRenderCommandSetVertexBuffer: {
++      const struct wmtcmd_render_setbuffer *b = (const void *)next;
++      bind_buffer(q, &q->vertex, b->buffer, b->offset, b->index);
++      break;
++    }
++    case WMTRenderCommandSetVertexBufferOffset: {
++      const struct wmtcmd_render_setbufferoffset *b = (const void *)next;
++      bind_offset(&q->vertex, b->offset, b->index);
++      break;
++    }
++    case WMTRenderCommandSetFragmentBuffer: {
++      const struct wmtcmd_render_setbuffer *b = (const void *)next;
++      bind_buffer(q, &q->fragment, b->buffer, b->offset, b->index);
++      break;
++    }
++    case WMTRenderCommandSetFragmentBufferOffset: {
++      const struct wmtcmd_render_setbufferoffset *b = (const void *)next;
++      bind_offset(&q->fragment, b->offset, b->index);
++      break;
++    }
++    case WMTRenderCommandSetMeshBuffer: {
++      const struct wmtcmd_render_setbuffer *b = (const void *)next;
++      bind_buffer(q, &q->mesh, b->buffer, b->offset, b->index);
++      break;
++    }
++    case WMTRenderCommandSetMeshBufferOffset: {
++      const struct wmtcmd_render_setbufferoffset *b = (const void *)next;
++      bind_offset(&q->mesh, b->offset, b->index);
++      break;
++    }
++    case WMTRenderCommandSetObjectBuffer: {
++      const struct wmtcmd_render_setbuffer *b = (const void *)next;
++      bind_buffer(q, &q->object, b->buffer, b->offset, b->index);
++      break;
++    }
++    case WMTRenderCommandSetObjectBufferOffset: {
++      const struct wmtcmd_render_setbufferoffset *b = (const void *)next;
++      bind_offset(&q->object, b->offset, b->index);
++      break;
++    }
++    case WMTRenderCommandSetFragmentBytes: {
++      const struct wmtcmd_render_setbytes *b = (const void *)next;
++      bind_bytes(q, &q->fragment, b->bytes.ptr, b->length, b->index);
++      break;
++    }
++    case WMTRenderCommandSetFragmentTexture: {
++      const struct wmtcmd_render_settexture *b = (const void *)next;
++      bind_texture(q, &q->fragment, b->texture, b->index);
++      break;
++    }
++    case WMTRenderCommandSetRasterizerState: {
++      const struct wmtcmd_render_setrasterizerstate *b = (const void *)next;
++      [enc setTriangleFillMode:(MTLTriangleFillMode)b->fill_mode];
++      [enc setCullMode:(MTLCullMode)b->cull_mode];
++      [enc setDepthClipMode:(MTLDepthClipMode)b->depth_clip_mode];
++      [enc setDepthBias:b->depth_bias slopeScale:b->scole_scale clamp:b->depth_bias_clamp];
++      [enc setFrontFacingWinding:(MTLWinding)b->winding];
++      break;
++    }
++    case WMTRenderCommandSetViewports: {
++      const struct wmtcmd_render_setviewports *b = (const void *)next;
++      [enc setViewports:(const MTLViewport *)b->viewports.ptr count:b->viewport_count];
++      break;
++    }
++    case WMTRenderCommandSetScissorRects: {
++      const struct wmtcmd_render_setscissorrects *b = (const void *)next;
++      [enc setScissorRects:(const MTLScissorRect *)b->scissor_rects.ptr count:b->rect_count];
++      break;
++    }
++    case WMTRenderCommandSetViewport: {
++      const struct wmtcmd_render_setviewport *b = (const void *)next;
++      union {
++        struct WMTViewport src;
++        MTLViewport dst;
++      } u = {.src = b->viewport};
++      [enc setViewport:u.dst];
++      break;
++    }
++    case WMTRenderCommandSetScissorRect: {
++      const struct wmtcmd_render_setscissorrect *b = (const void *)next;
++      union {
++        struct WMTScissorRect src;
++        MTLScissorRect dst;
++      } u = {.src = b->scissor_rect};
++      [enc setScissorRect:u.dst];
++      break;
++    }
++    case WMTRenderCommandSetPSO: {
++      const struct wmtcmd_render_setpso *b = (const void *)next;
++      if (b->pso)
++        [enc setRenderPipelineState:OBJ(b->pso)];
++      break;
++    }
++    case WMTRenderCommandSetDSSO: {
++      const struct wmtcmd_render_setdsso *b = (const void *)next;
++      [enc setDepthStencilState:OBJ(b->dsso)];
++      [enc setStencilReferenceValue:b->stencil_ref];
++      break;
++    }
++    case WMTRenderCommandSetDepthStencilState: {
++      const struct wmtcmd_render_setdepthstencilstate *b = (const void *)next;
++      [enc setDepthStencilState:OBJ(b->depth_stencil_state)];
++      break;
++    }
++    case WMTRenderCommandSetBlendFactorAndStencilRef: {
++      const struct wmtcmd_render_setblendcolor *b = (const void *)next;
++      [enc setBlendColorRed:b->red green:b->green blue:b->blue alpha:b->alpha];
++      [enc setStencilReferenceValue:b->stencil_ref];
++      break;
++    }
++    case WMTRenderCommandSetBlendFactor: {
++      const struct wmtcmd_render_setblendcolor *b = (const void *)next;
++      [enc setBlendColorRed:b->red green:b->green blue:b->blue alpha:b->alpha];
++      break;
++    }
++    case WMTRenderCommandSetStencilRef: {
++      const struct wmtcmd_render_setstencilref *b = (const void *)next;
++      [enc setStencilReferenceValue:b->stencil_ref];
++      break;
++    }
++    case WMTRenderCommandSetVisibilityMode: {
++      const struct wmtcmd_render_setvisibilitymode *b = (const void *)next;
++      [enc setVisibilityResultMode:(MTLVisibilityResultMode)b->mode offset:b->offset];
++      break;
++    }
++    case WMTRenderCommandDraw: {
++      BEFORE_DRAW();
++      const struct wmtcmd_render_draw *b = (const void *)next;
++      [enc drawPrimitives:(MTLPrimitiveType)b->primitive_type
++              vertexStart:b->vertex_start
++              vertexCount:b->vertex_count
++            instanceCount:b->instance_count
++             baseInstance:b->base_instance];
++      break;
++    }
++    case WMTRenderCommandDrawIndexed: {
++      BEFORE_DRAW();
++      const struct wmtcmd_render_draw_indexed *b = (const void *)next;
++      id<MTLBuffer> ib = OBJ(b->index_buffer);
++      if (!ib)
++        break;
++      [enc drawIndexedPrimitives:(MTLPrimitiveType)b->primitive_type
++                      indexCount:b->index_count
++                       indexType:(MTLIndexType)b->index_type
++                     indexBuffer:address(q, b->index_buffer, b->index_buffer_offset)
++               indexBufferLength:ib.length - b->index_buffer_offset
++                   instanceCount:b->instance_count
++                      baseVertex:b->base_vertex
++                    baseInstance:b->base_instance];
++      break;
++    }
++    case WMTRenderCommandDrawIndirect: {
++      BEFORE_DRAW();
++      const struct wmtcmd_render_draw_indirect *b = (const void *)next;
++      [enc drawPrimitives:(MTLPrimitiveType)b->primitive_type
++           indirectBuffer:address(q, b->indirect_args_buffer, b->indirect_args_offset)];
++      break;
++    }
++    case WMTRenderCommandDrawIndexedIndirect: {
++      BEFORE_DRAW();
++      const struct wmtcmd_render_draw_indexed_indirect *b = (const void *)next;
++      id<MTLBuffer> ib = OBJ(b->index_buffer);
++      if (!ib)
++        break;
++      [enc drawIndexedPrimitives:(MTLPrimitiveType)b->primitive_type
++                       indexType:(MTLIndexType)b->index_type
++                     indexBuffer:address(q, b->index_buffer, b->index_buffer_offset)
++               indexBufferLength:ib.length - b->index_buffer_offset
++                  indirectBuffer:address(q, b->indirect_args_buffer, b->indirect_args_offset)];
++      break;
++    }
++    case WMTRenderCommandDrawMeshThreadgroups: {
++      BEFORE_MESH_DRAW();
++      const struct wmtcmd_render_draw_meshthreadgroups *b = (const void *)next;
++      [enc drawMeshThreadgroups:MTLSizeMake(
++                                    b->threadgroup_per_grid.width, b->threadgroup_per_grid.height,
++                                    b->threadgroup_per_grid.depth
++                                )
++          threadsPerObjectThreadgroup:MTLSizeMake(
++                                          b->object_threadgroup_size.width, b->object_threadgroup_size.height,
++                                          b->object_threadgroup_size.depth
++                                      )
++            threadsPerMeshThreadgroup:MTLSizeMake(
++                                          b->mesh_threadgroup_size.width, b->mesh_threadgroup_size.height,
++                                          b->mesh_threadgroup_size.depth
++                                      )];
++      break;
++    }
++    case WMTRenderCommandDrawMeshThreadgroupsIndirect: {
++      BEFORE_MESH_DRAW();
++      const struct wmtcmd_render_draw_meshthreadgroups_indirect *b = (const void *)next;
++      [enc drawMeshThreadgroupsWithIndirectBuffer:address(q, b->indirect_args_buffer, b->indirect_args_offset)
++                      threadsPerObjectThreadgroup:MTLSizeMake(
++                                                      b->object_threadgroup_size.width,
++                                                      b->object_threadgroup_size.height,
++                                                      b->object_threadgroup_size.depth
++                                                  )
++                        threadsPerMeshThreadgroup:MTLSizeMake(
++                                                      b->mesh_threadgroup_size.width,
++                                                      b->mesh_threadgroup_size.height,
++                                                      b->mesh_threadgroup_size.depth
++                                                  )];
++      break;
++    }
++    case WMTRenderCommandExecuteCommandsInBuffer: {
++      const struct wmtcmd_render_executecommands *b = (const void *)next;
++      BEFORE_DRAW();
++      BEFORE_MESH_DRAW();
++      ref(q, b->indirect_command_buffer);
++      [enc executeCommandsInBuffer:OBJ(b->indirect_command_buffer) withRange:NSMakeRange(b->location, b->length)];
++      break;
++    }
++    case WMTRenderCommandMemoryBarrier: {
++      const struct wmtcmd_render_memory_barrier *b = (const void *)next;
++      MTLStages after = 0, before = 0;
++      if (b->stages_after & WMTRenderStageVertex) after |= MTLStageVertex;
++      if (b->stages_after & WMTRenderStageFragment) after |= MTLStageFragment;
++      if (b->stages_after & WMTRenderStageObject) after |= MTLStageObject;
++      if (b->stages_after & WMTRenderStageMesh) after |= MTLStageMesh;
++      if (b->stages_before & WMTRenderStageVertex) before |= MTLStageVertex;
++      if (b->stages_before & WMTRenderStageFragment) before |= MTLStageFragment;
++      if (b->stages_before & WMTRenderStageObject) before |= MTLStageObject;
++      if (b->stages_before & WMTRenderStageMesh) before |= MTLStageMesh;
++      if (after && before)
++        [enc barrierAfterEncoderStages:after beforeEncoderStages:before visibilityOptions:MTL4VisibilityOptionDevice];
++      break;
++    }
++    case WMTRenderCommandWaitForFence:
++    case WMTRenderCommandUpdateFence:
++      break;
++    default:
++      mtl4_log("unhandled render command");
++      break;
++    }
++  }
++#undef BEFORE_DRAW
++#undef BEFORE_MESH_DRAW
++}
++
++static void
++ref_attachment(DXMTMTL4Queue *q, obj_handle_t h) {
++  ref(q, h);
++}
++
++void
++dxmt_mtl4_render_pass(
++    dxmt_mtl4_queue *handle, const struct WMTRenderPassInfo *info, const struct wmtcmd_base *prepass,
++    const struct wmtcmd_base *cmds
++) {
++  DXMTMTL4Queue *q = Q(handle);
++  if (prepass)
++    dxmt_mtl4_compute_pass(handle, prepass);
++
++  MTL4RenderPassDescriptor *d = [MTL4RenderPassDescriptor new];
++  for (unsigned i = 0; i < 8; i++) {
++    const struct WMTColorAttachmentInfo *c = &info->colors[i];
++    if (!c->texture)
++      continue;
++    ref_attachment(q, c->texture);
++    ref_attachment(q, c->resolve_texture);
++    MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[i];
++    a.clearColor = MTLClearColorMake(c->clear_color.r, c->clear_color.g, c->clear_color.b, c->clear_color.a);
++    a.level = c->level;
++    a.slice = c->slice;
++    a.depthPlane = c->depth_plane;
++    a.texture = OBJ(c->texture);
++    a.loadAction = (MTLLoadAction)c->load_action;
++    a.storeAction = (MTLStoreAction)c->store_action;
++    a.resolveTexture = OBJ(c->resolve_texture);
++    a.resolveLevel = c->resolve_level;
++    a.resolveSlice = c->resolve_slice;
++    a.resolveDepthPlane = c->resolve_depth_plane;
++  }
++  if (info->depth.texture) {
++    ref_attachment(q, info->depth.texture);
++    d.depthAttachment.clearDepth = info->depth.clear_depth;
++    d.depthAttachment.depthPlane = info->depth.depth_plane;
++    d.depthAttachment.level = info->depth.level;
++    d.depthAttachment.slice = info->depth.slice;
++    d.depthAttachment.texture = OBJ(info->depth.texture);
++    d.depthAttachment.loadAction = (MTLLoadAction)info->depth.load_action;
++    d.depthAttachment.storeAction = (MTLStoreAction)info->depth.store_action;
++  }
++  if (info->stencil.texture) {
++    ref_attachment(q, info->stencil.texture);
++    d.stencilAttachment.clearStencil = info->stencil.clear_stencil;
++    d.stencilAttachment.depthPlane = info->stencil.depth_plane;
++    d.stencilAttachment.level = info->stencil.level;
++    d.stencilAttachment.slice = info->stencil.slice;
++    d.stencilAttachment.texture = OBJ(info->stencil.texture);
++    d.stencilAttachment.loadAction = (MTLLoadAction)info->stencil.load_action;
++    d.stencilAttachment.storeAction = (MTLStoreAction)info->stencil.store_action;
++  }
++  d.defaultRasterSampleCount = info->default_raster_sample_count;
++  d.renderTargetArrayLength = info->render_target_array_length;
++  d.renderTargetHeight = info->render_target_height;
++  d.renderTargetWidth = info->render_target_width;
++  if (info->visibility_buffer) {
++    ref(q, info->visibility_buffer);
++    d.visibilityResultBuffer = OBJ(info->visibility_buffer);
++  }
++  if (info->tile_height && info->tile_width) {
++    d.tileWidth = info->tile_width;
++    d.tileHeight = info->tile_height;
++  }
++
++  id<MTL4RenderCommandEncoder> enc = [q->cmdbuf renderCommandEncoderWithDescriptor:d];
++  if (!enc) {
++    mtl4_log("renderCommandEncoderWithDescriptor failed");
++    return;
++  }
++  [enc barrierAfterQueueStages:ALL_PRODUCER_STAGES
++                  beforeStages:MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment
++             visibilityOptions:MTL4VisibilityOptionDevice];
++  [enc setArgumentTable:q->vertex.table atStages:MTLRenderStageVertex];
++  [enc setArgumentTable:q->fragment.table atStages:MTLRenderStageFragment];
++  /* object/mesh tables: bound at the first mesh draw (encode_render) */
++  encode_render(q, enc, cmds);
++  [enc endEncoding];
++}
++
++void
++dxmt_mtl4_keep(dxmt_mtl4_queue *handle, obj_handle_t obj) {
++  ref(Q(handle), obj);
++}
++
++void
++dxmt_mtl4_commit(dxmt_mtl4_queue *handle) {
++  DXMTMTL4Queue *q = Q(handle);
++  DXMTMTL4Slot *s = q->slot;
++  /* The slot's residency set holds exactly the allocations of the
++   * submission that last used the slot, as in the first version. If this
++   * submission names the same set, nothing is re-committed; otherwise the
++   * set is emptied and rebuilt. Never remove single allocations or keep
++   * ones a submission no longer names: a version that did
++   * (removeAllocation + a long-lived set) panicked the kernel in
++   * IOGPUGroupMemory::remove_memory_object (2026-12-14, see the WP7.6
++   * note §9). */
++  for (id<MTLBuffer> b in s->scratch)
++    [s->refs addObject:b];
++  NSMutableSet *named = [NSMutableSet setWithCapacity:s->refs.count];
++  for (id obj in s->refs)
++    if ([obj conformsToProtocol:@protocol(MTLAllocation)])
++      [named addObject:obj];
++  if (![named isEqualToSet:s->resident]) {
++    [s->residency removeAllAllocations];
++    for (id obj in named)
++      [s->residency addAllocation:obj];
++    [s->residency commit];
++    s->resident = named;
++  }
++  [q->cmdbuf useResidencySet:s->residency];
++  [q->cmdbuf endCommandBuffer];
++
++  uint64_t seq = q->seq;
++  MTL4CommitOptions *options = [MTL4CommitOptions new];
++  __unsafe_unretained DXMTMTL4Queue *weak_q = q; /* the queue outlives its submissions (destroy waits) */
++  [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
++    if (!feedback.error)
++      return;
++    uint64_t expected = 0;
++    atomic_compare_exchange_strong(&weak_q->error_seq, &expected, seq);
++    fprintf(stderr, "err:   mtl4: submission %llu failed: %s\n", (unsigned long long)seq,
++            feedback.error.localizedDescription.UTF8String);
++  }];
++  id<MTL4CommandBuffer> buffers[1] = {q->cmdbuf};
++  [q->queue commit:buffers count:1 options:options];
++  [q->queue signalEvent:q->done value:seq];
++  q->cmdbuf = nil;
++  q->slot = nil;
++}
++
++void
++dxmt_mtl4_signal_event(dxmt_mtl4_queue *handle, obj_handle_t event, uint64_t value) {
++  [Q(handle)->queue signalEvent:OBJ(event) value:value];
++}
++
++void
++dxmt_mtl4_wait_event(dxmt_mtl4_queue *handle, obj_handle_t event, uint64_t value) {
++  [Q(handle)->queue waitForEvent:OBJ(event) value:value];
++}
++
++bool
++dxmt_mtl4_wait_completed(dxmt_mtl4_queue *handle, uint64_t seq) {
++  @autoreleasepool {
++    DXMTMTL4Queue *q = Q(handle);
++    wait_value(q, seq);
++    uint64_t err = atomic_load(&q->error_seq);
++    return !err || err > seq;
++  }
++}

@@ -5,8 +5,9 @@ import Foundation
 /// present, `netkvm` (network) and `vioserial` (agent channel). One
 /// subfolder per driver holding its `.inf`.
 ///
-/// Nothing here downloads drivers or decides where a release gets them
-/// (owner question Q13); this only finds a folder that is already there.
+/// This only finds a folder that is already there. Releases get the 3D
+/// driver by downloading UTM's signed release on the user's Mac (owner
+/// decision Q13; `GuestDriverInstaller` into `GuestDriverStore`).
 public struct GuestDrivers: Sendable, Equatable {
     public var root: URL
 
@@ -31,16 +32,20 @@ public struct GuestDrivers: Sendable, Equatable {
     /// Driver names for display ("viogpu3d", "netkvm", …).
     public var driverNames: [String] { infFiles.map { String($0.dropLast(4)) } }
 
-    /// `$SEEMLESS_GUEST_DRIVERS`, else `Contents/Resources/guest-drivers` of
-    /// the app bundle running this code, else `build/guest-drivers` in the
+    /// `explicit` (`seemlessctl --guest-drivers`, the app's Developer
+    /// settings), else `Contents/Resources/guest-drivers` of
+    /// the app bundle running this code (releases leave it empty since Q13),
+    /// else `supportDirectory` (the downloaded drivers,
+    /// `GuestDriverStore.directory`), else `build/guest-drivers` in the
     /// repository containing the executable or the current directory. Only
-    /// folders holding the 3D driver count.
-    public static func locate(environment: [String: String] = ProcessInfo.processInfo.environment,
+    /// folders holding the 3D driver count. Never reads the environment (D17).
+    public static func locate(explicit: URL? = nil,
+                              supportDirectory: URL? = nil,
                               executable: URL = URL(filePath: CommandLine.arguments.first ?? ""),
                               currentDirectory: URL = URL(filePath: FileManager.default.currentDirectoryPath,
                                                           directoryHint: .isDirectory)) -> GuestDrivers? {
-        if let explicit = environment["SEEMLESS_GUEST_DRIVERS"], !explicit.isEmpty {
-            let d = GuestDrivers(root: URL(filePath: explicit, directoryHint: .isDirectory))
+        if let explicit {
+            let d = GuestDrivers(root: explicit)
             return d.hasGraphicsDriver ? d : nil
         }
         let exeDir = executable.resolvingSymlinksInPath().deletingLastPathComponent()
@@ -48,6 +53,10 @@ public struct GuestDrivers: Sendable, Equatable {
         if contents.lastPathComponent == "Contents" {
             let bundled = GuestDrivers(root: contents.appending(path: "Resources/guest-drivers", directoryHint: .isDirectory))
             if bundled.hasGraphicsDriver { return bundled }
+        }
+        if let supportDirectory {
+            let downloaded = GuestDrivers(root: supportDirectory)
+            if downloaded.hasGraphicsDriver { return downloaded }
         }
         for start in [exeDir, currentDirectory] {
             var dir = start

@@ -167,7 +167,8 @@ public actor VMProcess {
         let p = Process()
         p.executableURL = stack.qemu
         p.arguments = cmd.arguments
-        p.environment = ProcessInfo.processInfo.environment.merging(cmd.environment) { $1 }
+        p.environment = QEMUCommand.processEnvironment(inherited: ProcessInfo.processInfo.environment,
+                                                      additions: cmd.environment)
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = log
         p.standardError = log

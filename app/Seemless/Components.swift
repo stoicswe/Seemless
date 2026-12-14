@@ -215,6 +215,13 @@ enum Format {
         }
     }
 
+    static func d3d12Submission(_ s: VMConfig.D3D12Submission) -> String {
+        switch s {
+        case .metal4: return "Metal 4"
+        case .metal3: return "Metal 3"
+        }
+    }
+
     static func bootOrder(_ o: VMConfig.BootSettings.Order) -> String {
         switch o {
         case .diskFirst: return "System Disk First"

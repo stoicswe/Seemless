@@ -57,16 +57,16 @@ public struct GuestTools: Sendable, Equatable {
         return String(build[build.index(after: space)...]).trimmingCharacters(in: .whitespaces)
     }
 
-    /// `$SEEMLESS_GUEST_TOOLS`, else `Contents/Resources/guest-tools` of the
+    /// `explicit` (`seemlessctl tools --tools`), else `Contents/Resources/guest-tools` of the
     /// app bundle running this code, else `build/guest-tools` in the
     /// repository containing the executable or the current directory. Only
-    /// folders holding a built agent count.
-    public static func locate(environment: [String: String] = ProcessInfo.processInfo.environment,
+    /// folders holding a built agent count. Never reads the environment (D17).
+    public static func locate(explicit: URL? = nil,
                               executable: URL = URL(filePath: CommandLine.arguments.first ?? ""),
                               currentDirectory: URL = URL(filePath: FileManager.default.currentDirectoryPath,
                                                           directoryHint: .isDirectory)) -> GuestTools? {
-        if let explicit = environment["SEEMLESS_GUEST_TOOLS"], !explicit.isEmpty {
-            let t = GuestTools(root: URL(filePath: explicit, directoryHint: .isDirectory))
+        if let explicit {
+            let t = GuestTools(root: explicit)
             return t.hasAgent ? t : nil
         }
         let exeDir = executable.resolvingSymlinksInPath().deletingLastPathComponent()

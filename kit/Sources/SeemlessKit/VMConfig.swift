@@ -11,6 +11,11 @@ public struct VMConfig: Codable, Sendable, Equatable {
     public var memoryMiB: Int
     public var diskSizeGiB: Int
     public var graphicsBackend: GraphicsBackend
+    /// How DXMT's Direct3D 12 submits to the GPU (WP7.10d): Metal 4 by
+    /// default (owner, 2026-12-14), Metal 3 as the user's alternative. Only
+    /// matters with the `dxmt` backend; passed to the renderer by
+    /// `QEMUCommand` (there are no environment switches, owner 2026-12-14).
+    public var d3d12Submission: D3D12Submission
     public var network: NetworkMode
     public var portForwards: [PortForward]
     /// Stable MAC so Windows does not see a new NIC on every boot.
@@ -43,6 +48,7 @@ public struct VMConfig: Codable, Sendable, Equatable {
         memoryMiB: Int = HostInfo.current.defaultMemoryMiB,
         diskSizeGiB: Int = 64,
         graphicsBackend: GraphicsBackend = .dxmt,
+        d3d12Submission: D3D12Submission = .metal4,
         network: NetworkMode = .user,
         portForwards: [PortForward] = [],
         macAddress: String = VMConfig.randomMAC(),
@@ -57,6 +63,7 @@ public struct VMConfig: Codable, Sendable, Equatable {
         self.memoryMiB = memoryMiB
         self.diskSizeGiB = diskSizeGiB
         self.graphicsBackend = graphicsBackend
+        self.d3d12Submission = d3d12Submission
         self.network = network
         self.portForwards = portForwards
         self.macAddress = macAddress
@@ -68,7 +75,8 @@ public struct VMConfig: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case name, cpuCount, memoryMiB, diskSizeGiB, graphicsBackend, network, portForwards, macAddress, boot, media,
+        case name, cpuCount, memoryMiB, diskSizeGiB, graphicsBackend, d3d12Submission, network, portForwards, macAddress,
+             boot, media,
              offlineUntilSetupDone, quarantine, wacos
     }
 
@@ -81,6 +89,7 @@ public struct VMConfig: Codable, Sendable, Equatable {
         memoryMiB = try c.decode(Int.self, forKey: .memoryMiB)
         diskSizeGiB = try c.decode(Int.self, forKey: .diskSizeGiB)
         graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .dxmt
+        d3d12Submission = try c.decodeIfPresent(D3D12Submission.self, forKey: .d3d12Submission) ?? .metal4
         network = try c.decodeIfPresent(NetworkMode.self, forKey: .network) ?? .user
         portForwards = try c.decodeIfPresent([PortForward].self, forKey: .portForwards) ?? []
         macAddress = try c.decode(String.self, forKey: .macAddress)
@@ -155,6 +164,14 @@ public struct VMConfig: Codable, Sendable, Equatable {
         /// Apple's D3DMetal: optional, user-supplied, x86_64 under Rosetta.
         /// Needs a universal render server (not built by default, S1).
         case d3dmetal
+    }
+
+    /// The Metal API DXMT's Direct3D 12 submits through (WP7.10d).
+    public enum D3D12Submission: String, Codable, Sendable, CaseIterable {
+        /// MTL4 command queues, argument tables, residency sets. Default.
+        case metal4
+        /// The Metal 3 path. Faster on draw-heavy scenes until WP7.10e.
+        case metal3
     }
 
     public enum NetworkMode: String, Codable, Sendable {

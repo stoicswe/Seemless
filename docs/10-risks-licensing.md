@@ -34,12 +34,12 @@ Severity × likelihood, highest first.
 | Q5 | Shared folder mechanism | S7 |
 | Q6 | Does macOS Game Mode benefit child processes of the fullscreen app? | M7 |
 | Q7 | Can WebView2 Evergreen and the VC++/DirectX redistributables be bundled in our tools ISO, or must they be downloaded in-guest? | M2 (read each licence) |
-| Q8 | (Owner, 2026-11-24: Q8, Q10 and Q11 are answered last, after the other work) Which Windows edition do we recommend (Home vs Pro)? Pro adds Group Policy for update/driver control | M2 |
+| Q8 | ~~Which Windows edition do we recommend (Home vs Pro)?~~ **Answered (owner, 2026-12-14): Pro.** Group Policy gives update/driver control; Home still works with less control | Done |
 | Q9 | Should the app be sandboxed at release? | M8 |
 | Q10 | ~~Project licence: stay MIT for our own code?~~ **Answered (owner, 2026-11-24): MIT** for our own code. Upstream projects keep their own licences (QEMU GPL-2.0, swtpm, Mesa, vkd3d-proton LGPL, MoltenVK Apache-2.0, and so on). No Windows ISOs or images are distributed; users bring their own | Done |
-| Q11 | Product name spelling: repo is "Seemless" | Owner's call; code uses `Seemless`/`seemless` consistently |
-| Q12 | Can the agent binaries we publish be built with the CRT/SDK that cargo-xwin downloads, under Microsoft's licence terms (static CRT; which redistribution terms apply)? | Before Preview 1 (public release) |
-| Q13 | How do preview users get the Neptune guest drivers: bundle UTM's signed v0.6 release (see Q1), have the app download it from UTM's release on the user's Mac, or ship our own WP4.6 builds (signing, D12)? | Before Preview 1 (public release) |
+| Q11 | ~~Product name spelling~~ **Answered (owner, 2026-12-14): "Seemless"**, as the repo, code and bundle id already spell it | Done |
+| Q12 | ~~Can the published agent use the CRT/SDK cargo-xwin downloads?~~ **Answered (owner, 2026-12-14): switch published agent builds to LLVM-MinGW** (`aarch64-pc-windows-gnullvm`, open-source runtime), so no Microsoft CRT/SDK and no Microsoft redistribution terms. cargo-xwin stays a local developer option (`build-agent.sh --msvc`), never published. **Switched 2026-12-14:** `guest/tools/build-agent.sh` builds with LLVM-MinGW 20261202 (pinned in `versions.lock`, `bootstrap.sh --fetch-llvm-mingw`); the exes statically link the mingw-w64 runtime and LLVM libunwind/compiler-rt (THIRD_PARTY.md) and import only Windows' own DLLs | Done |
+| Q13 | ~~How do preview users get the Neptune guest drivers?~~ **Answered (owner, 2026-12-14): the app downloads UTM's signed release on the user's Mac** (pinned version and SHA-256, verified before use), so we never redistribute it. Needs the network at setup | Decided; built 2026-12-14: kit `GuestDriverInstaller` (resume, size + SHA-256 check, install into `<root>/guest-drivers`), welcome-flow download step with an offline error, `audit-bundle.sh` fails on bundled drivers (docs/release.md); download from GitHub checked. NetKVM/vioserial are not in UTM's zip: their source is still open |
 
 ## Licensing and legal constraints
 
@@ -59,7 +59,7 @@ packaging reviewed.
 | swtpm / libtpms | BSD-3 | Child process | Notice |
 | glib, libslirp, pixman, libusb | LGPL / BSD / MIT | Dynamically linked by QEMU | LGPL: keep them as replaceable dylibs |
 | Libraries QEMU and swtpm link (GLib, gvdb, proxy-libintl, JSON-GLib, PCRE2, OpenSSL 3.5, libslirp, pixman, libpng, libjpeg-turbo) | LGPL-2.1+ (GLib, gvdb, JSON-GLib), LGPL-2.0+ (proxy-libintl), BSD / MIT / Apache-2.0 / IJG / libpng (the rest) | Built from pinned source by `build-deps.sh` (P1, 2026-11-24); dylibs in `Contents/Frameworks` | Notices; source in the source offer; LGPL ones are replaceable dylibs (re-signing needed) |
-| Windows guest drivers (kvm-guest-drivers-windows forks) | BSD-2-Clause as reported for `osy/kvm-guest-drivers-windows` (2026-11-23) | In tools ISO | Notice; check fork additions |
+| Windows guest drivers (kvm-guest-drivers-windows forks) | BSD-2-Clause as reported for `osy/kvm-guest-drivers-windows` (2026-11-23) | UTM's signed `viogpu3d` release is downloaded by the app on the user's Mac (Q13), never shipped; our own builds (WP4.6) would go in the tools ISO | Downloaded: none for us (row in THIRD_PARTY.md); own builds: notice, check fork additions |
 | Mesa-derived UMD (Triton/Neptune guest) | MIT | In tools ISO | Notice |
 | UTM (app), CocoaSpice, QEMUKit | Apache-2.0 | Reference; optional dependency | Notice if any code is used |
 | Tiny11 Builder | **None stated** | Reference only | Do not copy code or bundle binaries |

@@ -26,10 +26,19 @@ final class AppModel {
     let assets: ImageAssets?
     /// Guest drivers injected by automatic installs (3D display, network,
     /// agent channel). Nil: Windows installs with basic graphics only.
-    let drivers: GuestDrivers?
+    /// Releases download the 3D driver on first run (owner Q13).
+    private(set) var drivers: GuestDrivers?
+    /// The first-run download of UTM's signed graphics driver (Q13).
+    enum DriverDownload: Equatable {
+        case idle
+        case running(GuestDriverProgress?)
+        case failed(String)
+        case done
+    }
+    private(set) var driverDownload: DriverDownload = .idle
     let host = HostInfo.current
     /// First run (WP3.4): the welcome flow fills the window while it is set.
-    /// Set when the library is empty at launch (or SEEMLESS_OPEN=welcome);
+    /// Set when the library is empty at launch (or `--open welcome`);
     /// cleared when the person goes to the library.
     var showingWelcome = false
     private var welcomeDecided = false
@@ -48,9 +57,23 @@ final class AppModel {
     var screenshot: ScreenshotResult?
     /// VMs currently in Zen mode (docs/05; Z1 preview).
     private(set) var zenSessions: [String: ZenSession] = [:]
-    func isInZen(_ name: String) -> Bool { zenSessions[name] != nil }
+    /// VMs in Zen with one Mac process per Windows program (WP6.8, opt-in per
+    /// VM: VM ▸ Show Programs as Separate Mac Apps, `DisplayPreferences.zenAppHosts`;
+    /// off: single-process `zenSessions`).
+    private(set) var zenBrokers: [String: ZenBroker] = [:]
+    func isInZen(_ name: String) -> Bool { zenSessions[name] != nil || zenBrokers[name] != nil }
     /// VMs whose Zen session is connecting (so a second Enter does not start another).
     private var zenStarting: Set<String> = []
+    /// VMs the user put in Zen and hasn't taken out (Exit Zen, Show Display):
+    /// a handover to the desktop window keeps it, and a program opening
+    /// there brings Zen back (owner, 2026-12-13).
+    private var zenWanted: Set<String> = []
+    private(set) var returnWatchers: [String: ZenReturnWatcher] = [:]
+    /// The Programs grid per VM (ProgramsModel.swift).
+    var programs: [String: ProgramsState] = [:]
+    /// One agent conversation per VM at a time for the grid (the channel
+    /// serves one client): loads and launches queue behind each other.
+    @ObservationIgnored var programWork: [String: Task<Void, Never>] = [:]
     /// Desktop windows (whole guest screen) for VMs with an exported display (WP3.2).
     private var desktopSessions: [String: DesktopSession] = [:]
     private var desktopStarting: Set<String> = []
@@ -65,7 +88,7 @@ final class AppModel {
 
     private var pollTask: Task<Void, Never>?
     private var launchSwitchesDone = false
-    /// Set by `SEEMLESS_OPEN=select:<vm>`; applied by a later refresh, after
+    /// Set by `--open select:<vm>`; applied by a later refresh, after
     /// the sidebar list has settled its initial selection.
     private var pendingSelection: String?
     private var lastDiskRefresh: [String: Date] = [:]
@@ -76,66 +99,62 @@ final class AppModel {
         var message: String
     }
 
-    /// `SEEMLESS_ROOT` points the app at another storage root (experiments,
-    /// screenshots), like `seemlessctl --root`.
-    init(layout: StorageLayout = AppModel.defaultLayout()) {
+    /// This launch's typed arguments (`AppLaunchArguments`: `--open`,
+    /// `--root`, `--firstrun-*`, `--display-*`, …). Never the environment (D17).
+    let launch: AppLaunchArguments
+    /// Paths this launch uses: launch argument, else Settings, else default.
+    let locations: AppLocations
+
+    init(launch: AppLaunchArguments = .current, preferences: AppPreferences = .load()) {
+        self.launch = launch
+        for problem in launch.problems { NSLog("Seemless: ignored launch argument: %@", problem) }
+        let locations = AppLocations.resolve(preferences: preferences, launch: launch)
+        self.locations = locations
+        let layout = locations.layout
         self.layout = layout
-        self.assets = ImageAssets.locate()
-        self.drivers = GuestDrivers.locate()
-        if ProcessInfo.processInfo.environment["SEEMLESS_OPEN"]?.hasPrefix("welcome") == true {
+        self.assets = ImageAssets.locate(explicit: locations.imageAssets)
+        self.drivers = GuestDrivers.locate(explicit: locations.guestDrivers,
+                                           supportDirectory: GuestDriverStore(layout: layout).directory)
+        // Checks without UI automation: --open welcome / new-vm / select:<vm>.
+        if launch.open?.isWelcome == true {
             showingWelcome = true
             welcomeDecided = true
         }
-        // Developer switch for screenshot checks (no UI automation needed):
-        // SEEMLESS_OPEN=new-vm opens the New VM sheet at launch.
-        showingNewVM = ProcessInfo.processInfo.environment["SEEMLESS_OPEN"]?.hasPrefix("new-vm") == true
-        // SEEMLESS_OPEN=select:<vm> starts with that VM selected.
-        if let open = ProcessInfo.processInfo.environment["SEEMLESS_OPEN"], open.hasPrefix("select:") {
-            let vm = String(open.dropFirst("select:".count))
+        showingNewVM = launch.open?.isNewVM == true
+        if case .select(let vm) = launch.open {
             pendingSelection = vm
             selection = vm
         }
-        if let stack = HostStack.locate(), stack.missingFiles().isEmpty {
+        let stack = HostStack.locate(explicit: locations.hostStackPrefix)
+        if let stack, stack.missingFiles().isEmpty {
             environment = .ready(VMManager(layout: layout, stack: stack))
         } else {
-            environment = .stackMissing(HostStack.locate()?.missingFiles() ?? ["build/prefix (run scripts/build-deps.sh all)"])
+            environment = .stackMissing(stack?.missingFiles() ?? ["build/prefix (run scripts/build-deps.sh all)"])
         }
     }
 
-    /// Developer switches, run once from ContentView (checks without UI automation):
-    /// SEEMLESS_OPEN=screenshot:<vm> selects a running VM and takes a screenshot;
-    /// SEEMLESS_OPEN=select:<vm> only selects it.
+    /// `--open` actions that need the VM list, run once from ContentView:
+    /// `screenshot:<vm>`, `display:<vm>`, `zen:<vm>` (`select:` is handled
+    /// in init and refresh).
     func runLaunchSwitches() async {
         guard !launchSwitchesDone else { return }
         launchSwitchesDone = true
-        guard let open = ProcessInfo.processInfo.environment["SEEMLESS_OPEN"] else { return }
-        if open.hasPrefix("select:") { return }  // handled in init and refresh
-        if open.hasPrefix("display:") {
-            let vm = String(open.dropFirst("display:".count))
+        switch launch.open {
+        case .display(let vm):
             await refresh()
             selection = vm
             showDisplay(vm)
-            return
-        }
-        if open.hasPrefix("zen:") {
-            let vm = String(open.dropFirst("zen:".count))
+        case .zen(let vm):
             await refresh()
             selection = vm
             enterZen(vm)
-            return
+        case .screenshot(let vm):
+            await refresh()
+            selection = vm
+            takeScreenshot(vm)
+        default:
+            break
         }
-        guard open.hasPrefix("screenshot:") else { return }
-        let vm = String(open.dropFirst("screenshot:".count))
-        await refresh()
-        selection = vm
-        takeScreenshot(vm)
-    }
-
-    nonisolated static func defaultLayout() -> StorageLayout {
-        if let root = ProcessInfo.processInfo.environment["SEEMLESS_ROOT"], !root.isEmpty {
-            return StorageLayout(root: URL(filePath: root, directoryHint: .isDirectory))
-        }
-        return .default
     }
 
     var manager: VMManager? {
@@ -241,9 +260,8 @@ final class AppModel {
         Task {
             do {
                 let shot = try await manager.screenshot(name)
-                // SEEMLESS_SCREENSHOT_DIR: developer override (checks without touching the Desktop).
-                let dir = ProcessInfo.processInfo.environment["SEEMLESS_SCREENSHOT_DIR"]
-                    .map { URL(filePath: $0, directoryHint: .isDirectory) } ?? VMScreenshot.defaultDirectory()
+                // Settings ▸ General ▸ Screenshots, or --screenshot-dir (checks without touching the Desktop).
+                let dir = locations.screenshotDirectory ?? VMScreenshot.defaultDirectory()
                 let file = dir.appending(path: VMScreenshot.fileName(vm: name))
                 try shot.png.write(to: file)
                 guard let image = NSImage(data: shot.png) else { return }
@@ -328,16 +346,19 @@ final class AppModel {
     /// Shows the VM's Windows windows as chrome-less Mac windows (Z1 preview).
     /// Needs a VM started with an exported display ("Start without Window").
     /// The window list comes from the VM's agent channel, or from the socket
-    /// in SEEMLESS_ZEN_AGENT (a `seemlessctl mock-agent`) until the Windows
-    /// agent exists (WP4.2). SEEMLESS_ZEN_SCALE sets Mac points per guest pixel.
+    /// in Settings ▸ Developer ▸ Agent socket (a `seemlessctl mock-agent`).
+    /// Zen draws guest pixels at the VM's display scaling (VM ▸ Display
+    /// Scaling: standard 1 point, Retina 1 screen pixel), and per-window
+    /// capture follows the VM's `DisplayPreferences.zenAtlas`.
     func enterZen(_ name: String) {
-        guard zenSessions[name] == nil, !zenStarting.contains(name), let manager else { return }
+        guard !isInZen(name), !zenStarting.contains(name), let manager else { return }
         guard let remote = VMRemote.attach(manager.store.files(for: name)) else {
             error = AppError(title: "Zen mode needs a running VM", message: "Start “\(name)” first.")
             return
         }
-        let env = ProcessInfo.processInfo.environment
-        if item(name)?.config.allows(.agent) == false, env["SEEMLESS_ZEN_AGENT"] == nil {
+        let developer = developerSettings()
+        ZenDiagnostics.stats = developer.zenStats
+        if item(name)?.config.allows(.agent) == false, developer.agentSocketOverride == nil {
             error = AppError(title: "Zen mode needs the guest agent",
                              message: "“\(name)” is quarantined with its guest agent off. Turn it on in Settings ▸ Quarantine, then restart the VM.")
             return
@@ -350,19 +371,48 @@ final class AppModel {
                              message: "“\(name)” runs the experimental WacOS shell. Use the desktop window for now; Zen mode with WacOS comes later.")
             return
         }
-        let agentSocket = env["SEEMLESS_ZEN_AGENT"].map { URL(filePath: $0) } ?? remote.record.run.agentSocket
-        let scale = env["SEEMLESS_ZEN_SCALE"].flatMap(Double.init).map { CGFloat($0) } ?? 1
+        let agentSocket = developer.agentSocketOverride ?? remote.record.run.agentSocket
+        let prefs = displayPreferences(name)
+        let scale = prefs.scaling.zenPointsPerPixel(backingScale: NSScreen.main?.backingScaleFactor ?? 2)
         // Zen and the desktop window are two views of one screen and share
         // the input monitor: entering Zen closes the desktop window first.
         let desktop = desktopSessions.removeValue(forKey: name)
         desktop?.stop()
+        // The return watcher holds the agent channel (one client at a time).
+        let watcher = returnWatchers.removeValue(forKey: name)
+        watcher?.stop()
+        zenWanted.insert(name)
         zenStarting.insert(name)
         Task {
             defer { zenStarting.remove(name) }
             await desktop?.closed?.value
+            await watcher?.closed?.value
+            if prefs.zenAppHosts {
+                do {
+                    let broker = try await ZenBroker.start(vm: name, run: remote.record.run, agentSocket: agentSocket,
+                                                           pointsPerPixel: scale, layout: manager.store.layout,
+                                                           atlas: prefs.zenAtlas, developer: developer)
+                    broker.onEnd = { ended, reason in
+                        guard self.zenBrokers[ended.vm] === ended else { return }
+                        self.zenBrokers[ended.vm] = nil
+                        if let reason { self.error = AppError(title: "Zen mode ended for “\(ended.vm)”", message: reason) }
+                    }
+                    broker.onLastWindowClosed = { ended in
+                        guard self.zenBrokers[ended.vm] === ended else { return }
+                        self.zenBrokers[ended.vm] = nil
+                        self.showDisplay(ended.vm, after: nil, endedBroker: ended)
+                    }
+                    zenBrokers[name] = broker
+                } catch {
+                    self.error = AppError(title: "Couldn’t enter Zen mode", message: String(describing: error))
+                }
+                return
+            }
             do {
+                var options = ZenSession.Options()
+                options.atlas = prefs.zenAtlas
                 let session = try await ZenSession.start(vm: name, run: remote.record.run, agentSocket: agentSocket,
-                                                         pointsPerPixel: scale)
+                                                         pointsPerPixel: scale, options: options)
                 // The model lives as long as the app, so a strong capture is fine.
                 // Only this session's own end clears the entry: after Exit and
                 // a quick re-enter the entry belongs to the new session.
@@ -379,6 +429,7 @@ final class AppModel {
                     self.showDisplay(ended.vm, after: ended)
                 }
                 zenSessions[name] = session
+                if let script = developer.testScript { Task { await session.runTestScript(script) } }
             } catch {
                 self.error = AppError(title: "Couldn’t enter Zen mode", message: String(describing: error))
             }
@@ -386,27 +437,57 @@ final class AppModel {
     }
 
     func exitZen(_ name: String) {
+        zenWanted.remove(name)
+        returnWatchers.removeValue(forKey: name)?.stop()
         zenSessions.removeValue(forKey: name)?.stop()
+        zenBrokers.removeValue(forKey: name)?.stop()
+    }
+
+    /// Watches the agent's window list while the desktop window stands in
+    /// for Zen; a program opening there goes back to Zen.
+    private func startReturnWatcher(_ name: String, agentSocket: URL) {
+        guard zenWanted.contains(name), returnWatchers[name] == nil else { return }
+        Task {
+            do {
+                let watcher = try await ZenReturnWatcher.start(vm: name, agentSocket: agentSocket)
+                // Zen may have been left (or re-entered) while connecting.
+                guard self.zenWanted.contains(name), !self.isInZen(name), self.returnWatchers[name] == nil,
+                      self.desktopSessions[name] != nil else { watcher.stop(); return }
+                watcher.onProgramOpened = { w in
+                    guard self.returnWatchers[w.vm] === w else { return }
+                    self.enterZen(w.vm)
+                }
+                self.returnWatchers[name] = watcher
+            } catch {
+                NSLog("Seemless %@: can't watch for programs to return to Zen: %@", name, String(describing: error))
+            }
+        }
     }
 
     /// Shows the VM's screen. A VM started with an exported display ("Start
     /// without Window") gets the app's own desktop window (opened, or brought
     /// forward); one with QEMU's window has that window brought to the front.
     /// Leaves Zen mode first: the two are views of the same screen.
-    /// SEEMLESS_DISPLAY_SCALE sets Mac points per guest pixel (default 1).
-    func showDisplay(_ name: String) { showDisplay(name, after: nil) }
+    /// `--display-scale` sets Mac points per guest pixel for this launch.
+    func showDisplay(_ name: String) {
+        // Asked for by the user: the desktop is what they want, not Zen.
+        zenWanted.remove(name)
+        returnWatchers.removeValue(forKey: name)?.stop()
+        showDisplay(name, after: nil)
+    }
 
     /// `endedZen`: a Zen session that already stopped itself; its input
     /// connection must close before the desktop window opens its own.
-    private func showDisplay(_ name: String, after endedZen: ZenSession?) {
+    private func showDisplay(_ name: String, after endedZen: ZenSession?, endedBroker: ZenBroker? = nil) {
         if let session = desktopSessions[name] { session.show(); return }
         guard !desktopStarting.contains(name), let manager else { return }
+        let agentSocket = developerSettings().agentSocketOverride
         guard let remote = VMRemote.attach(manager.store.files(for: name)) else {
             activateQEMUWindow(name)
             return
         }
-        let env = ProcessInfo.processInfo.environment
-        let scale = env["SEEMLESS_DISPLAY_SCALE"].flatMap(Double.init).map { CGFloat($0) }
+        let scale = launch.displayScale.map { CGFloat($0) }
+        let logSizes = locations.logDisplaySizeRequests
         let files = manager.store.files(for: name)
         desktopStarting.insert(name)
         Task {
@@ -415,20 +496,27 @@ final class AppModel {
             let zen = zenSessions.removeValue(forKey: name) ?? endedZen
             zen?.stop()
             await zen?.closed?.value
+            let broker = zenBrokers.removeValue(forKey: name) ?? endedBroker
+            broker?.stop()
+            await broker?.closed?.value
             do {
                 let session = try await DesktopSession.start(vm: name, run: remote.record.run, files: files,
-                                                             scaleOverride: scale)
+                                                             scaleOverride: scale, logSizeRequests: logSizes)
                 session.onEnd = { ended in
                     guard self.desktopSessions[ended.vm] === ended else { return }
                     self.desktopSessions[ended.vm] = nil
+                    // The user closed the desktop window: Zen is not coming back by itself.
+                    self.zenWanted.remove(ended.vm)
+                    self.returnWatchers.removeValue(forKey: ended.vm)?.stop()
                 }
                 session.onNoticeDismissed = { s in
                     UserDefaults.standard.set(true, forKey: Self.licenceNoticeKey(s.vm))
                 }
                 desktopSessions[name] = session
+                startReturnWatcher(name, agentSocket: agentSocket ?? remote.record.run.agentSocket)
                 if licenceNoticePending(name) { session.showLicenceNotice() }
                 session.show()
-                await runDisplaySwitches(session, env: env)
+                await runDisplaySwitches(session)
             } catch DisplayError.notExported {
                 activateQEMUWindow(name)    // QEMU has its own window
             } catch {
@@ -437,29 +525,29 @@ final class AppModel {
         }
     }
 
-    /// Developer switches for checks without UI automation, run once per
-    /// window opened: SEEMLESS_DISPLAY_RESIZE=WxH (points), _FULLSCREEN=1,
-    /// _KEYS=<GuestKeyCombo>, _TYPE=<script> (see `typeForTesting`).
-    private func runDisplaySwitches(_ session: DesktopSession, env: [String: String]) async {
-        let delay = env["SEEMLESS_DISPLAY_DELAY"].flatMap(Double.init) ?? 1
-        if let size = env["SEEMLESS_DISPLAY_RESIZE"] {
-            let p = size.split(separator: "x").compactMap { Double($0) }
-            if p.count == 2 {
-                try? await Task.sleep(for: .seconds(delay))
-                session.resizeForTesting(points: CGSize(width: p[0], height: p[1]))
-            }
+    /// Launch-argument automation for checks without UI automation, run
+    /// once per window opened: `--display-resize WxH` (points),
+    /// `--display-fullscreen`, `--display-keys <GuestKeyCombo>`,
+    /// `--display-type <script>` (see `typeForTesting`), each after
+    /// `--display-delay` seconds.
+    private func runDisplaySwitches(_ session: DesktopSession) async {
+        guard launch.hasDisplayActions else { return }
+        let delay = launch.displayDelay
+        if let size = launch.displayResize {
+            try? await Task.sleep(for: .seconds(delay))
+            session.resizeForTesting(points: size)
         }
-        if env["SEEMLESS_DISPLAY_FULLSCREEN"] == "1" {
+        if launch.displayFullScreen {
             try? await Task.sleep(for: .seconds(delay))
             session.toggleFullScreen()
         }
-        if let combo = env["SEEMLESS_DISPLAY_KEYS"].flatMap(GuestKeyCombo.init(rawValue:)) {
+        if let combo = launch.displayKeys {
             try? await Task.sleep(for: .seconds(delay))
             session.send(combo)
         }
-        if let text = env["SEEMLESS_DISPLAY_TYPE"] {
+        if let text = launch.displayType {
             try? await Task.sleep(for: .seconds(delay))
-            await session.typeForTesting(text.replacingOccurrences(of: "\\n", with: "\n"))
+            await session.typeForTesting(text)
         }
     }
 
@@ -564,6 +652,63 @@ final class AppModel {
         } catch {
             self.error = AppError(title: "Couldn’t create “\(config.name)”", message: String(describing: error))
             return false
+        }
+    }
+
+    // MARK: Guest driver download (owner Q13)
+
+    var driverStore: GuestDriverStore { GuestDriverStore(layout: layout) }
+
+    /// True when no driver folder was found, or the downloaded one is not
+    /// the pinned release. A developer's `build/guest-drivers` or the
+    /// Developer setting's / `--guest-drivers` folder means no download.
+    var needsDriverDownload: Bool { driverStore.needsDownload(found: drivers) }
+
+    private var driverDownloadOffered = false
+
+    /// The welcome flow's automatic start: once per launch, so a view that
+    /// appears again does not retry a failed download by itself.
+    func downloadGuestDriversIfNeeded() {
+        guard !driverDownloadOffered else { return }
+        driverDownloadOffered = true
+        if needsDriverDownload { downloadGuestDrivers() }
+    }
+
+    var isDownloadingDrivers: Bool {
+        if case .running = driverDownload { true } else { false }
+    }
+
+    /// Downloads UTM's signed graphics driver into `<root>/guest-drivers`,
+    /// verified by SHA-256 before use. Settings ▸ Developer ▸ Driver download
+    /// URL (or `--drivers-url`) fetches the same file from elsewhere (a local
+    /// server for tests; the hash still decides).
+    func downloadGuestDrivers() {
+        if isDownloadingDrivers { return }
+        guard needsDriverDownload else { driverDownload = .done; return }
+        var release = GuestDriverRelease.pinned
+        if let u = locations.driversURL {
+            release = release.fetched(from: u)
+        }
+        driverDownload = .running(nil)
+        let store = driverStore
+        let installer = GuestDriverInstaller(release: release, store: store)
+        NSLog("Seemless drivers: downloading %@ from %@", release.tag, release.url.absoluteString)
+        Task {
+            do {
+                let d = try await installer.install { p in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isDownloadingDrivers else { return }
+                        self.driverDownload = .running(p)
+                    }
+                }
+                drivers = GuestDrivers.locate(explicit: locations.guestDrivers, supportDirectory: store.directory) ?? d
+                driverDownload = .done
+                NSLog("Seemless drivers: installed %@ (sha256 %@ verified) in %@", release.tag, release.sha256,
+                      d.root.path(percentEncoded: false))
+            } catch {
+                driverDownload = .failed(String(describing: error))
+                NSLog("Seemless drivers: download failed: %@", String(describing: error))
+            }
         }
     }
 

@@ -41,7 +41,13 @@ struct WelcomeView: View {
                 facts = FirstRun.HostFacts.current(storageRoot: model.layout.root, stack: model.manager?.stack,
                                                    assets: model.assets, drivers: model.drivers)
             }
+            // Owner Q13: the 3D driver comes from UTM's signed release,
+            // downloaded here rather than shipped in the app.
+            model.downloadGuestDriversIfNeeded()
             await runSwitches()
+        }
+        .onChange(of: model.driverDownload) { _, state in
+            if state == .done { facts?.drivers = model.drivers }
         }
     }
 
@@ -137,7 +143,41 @@ struct WelcomeView: View {
                     Link("Get Windows 11 for Arm from Microsoft", destination: FirstRun.windowsDownloadPage)
                         .font(.callout)
                 }
+                if r.id == .graphicsDriver, !r.met { driverDownloadStatus }
             }
+        }
+    }
+
+    /// The driver download under its requirement: progress, or the error
+    /// with Try Again.
+    @ViewBuilder
+    private var driverDownloadStatus: some View {
+        switch model.driverDownload {
+        case .running(let p):
+            VStack(alignment: .leading, spacing: 4) {
+                if let p, p.phase == .downloading, p.total > 0 {
+                    ProgressView(value: p.fraction)
+                    Text("Downloading \(ByteCountFormatter.string(fromByteCount: p.received, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: p.total, countStyle: .file))…")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ProgressView().controlSize(.small)
+                    Text(p?.phase == .installing ? "Installing…" : p?.phase == .verifying ? "Checking the download…" : "Connecting…")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: 320, alignment: .leading)
+            .padding(.top, 4)
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 6) {
+                Label(message, systemImage: "wifi.exclamationmark")
+                    .font(.callout).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Try Again") { model.downloadGuestDrivers() }
+                    .buttonStyle(.glass).controlSize(.small)
+            }
+            .padding(.top, 4)
+        case .idle, .done:
+            EmptyView()
         }
     }
 
@@ -187,10 +227,22 @@ struct WelcomeView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if model.drivers == nil {
-                Label("The 3D graphics driver was not found, so Windows installs with basic graphics only (no 3D, no resizing).",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+            if model.isDownloadingDrivers {
+                Label("Downloading the 3D graphics driver. Install Windows becomes available when it is done.",
+                      systemImage: "arrow.down.circle")
+                    .foregroundStyle(.secondary)
+            } else if model.drivers == nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("The 3D graphics driver is not downloaded, so Windows installs with basic graphics only (no 3D, no resizing).",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    if case .failed(let message) = model.driverDownload {
+                        Text(message).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Button("Download the Driver") { model.downloadGuestDrivers() }
+                        .buttonStyle(.glass).controlSize(.small)
+                }
             }
             HStack {
                 Button("Back") { step = .requirements }
@@ -263,6 +315,7 @@ struct WelcomeView: View {
     private var canInstall: Bool {
         iso != nil && !inspecting && chosenImage != nil && profile != nil
             && SetupPayload.Settings.isValidUsername(username) && model.assets != nil
+            && !model.isDownloadingDrivers
     }
 
     private var uniqueName: String {
@@ -335,24 +388,25 @@ struct WelcomeView: View {
         }
     }
 
-    // MARK: Developer switches
+    // MARK: Launch-argument automation
 
-    /// SEEMLESS_FIRSTRUN_ISO=<path> picks the ISO (and moves to step 2),
-    /// SEEMLESS_FIRSTRUN_PROFILE=lean|leanXbox|fat picks the profile, and
-    /// SEEMLESS_FIRSTRUN_GO=1 presses Install Windows once both are ready.
-    /// They drive the same state the buttons do (no UI automation here).
+    /// `--open welcome-setup` starts on step 2; `--firstrun-iso <path>` picks
+    /// the ISO (and moves to step 2), `--firstrun-profile lean|leanXbox|fat`
+    /// picks the profile, and `--firstrun-go` presses Install Windows once
+    /// both are ready. One-shot launch arguments, never stored (D17); they
+    /// drive the same state the buttons do (no UI automation here).
     private func runSwitches() async {
         guard !switchesDone else { return }
         switchesDone = true
-        let env = ProcessInfo.processInfo.environment
-        if env["SEEMLESS_OPEN"] == "welcome-setup" { step = .setup }
-        guard let path = env["SEEMLESS_FIRSTRUN_ISO"] else { return }
+        let launch = model.launch
+        if launch.open == .welcomeSetup { step = .setup }
+        guard let iso = launch.firstRunISO else { return }
         try? await Task.sleep(for: .seconds(1))
         step = .setup
-        pick(URL(filePath: path))
-        if let p = env["SEEMLESS_FIRSTRUN_PROFILE"].flatMap(InstallProfile.init(rawValue:)) { profile = p }
-        guard env["SEEMLESS_FIRSTRUN_GO"] == "1" else { return }
-        while inspecting { try? await Task.sleep(for: .milliseconds(200)) }
+        pick(iso)
+        if let p = launch.firstRunProfile { profile = p }
+        guard launch.firstRunGo else { return }
+        while inspecting || model.isDownloadingDrivers { try? await Task.sleep(for: .milliseconds(200)) }
         try? await Task.sleep(for: .seconds(2))
         if canInstall { install() }
     }
