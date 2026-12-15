@@ -113,7 +113,8 @@ public protocol D3D12BenchGuestDriver: Sendable {
     func abort() async
 }
 
-/// US-layout key presses for typing over QMP `send-key`.
+/// US-layout key presses for typing into the guest (developer builds only:
+/// docs/spikes/real-input-only.md §5).
 public enum GuestTyping {
     public struct Unsupported: Error, CustomStringConvertible {
         public var character: Character
@@ -143,8 +144,9 @@ public enum GuestTyping {
         }
     }
 
-    static func sendKeysArguments(_ chord: [String]) -> [String: JSONValue] {
-        ["keys": .array(chord.map { .object(["type": "qcode", "data": .string($0)]) })]
+    /// `input-send-event` events for a chord: presses in order, or releases in reverse.
+    static func chordEvents(_ chord: [String], down: Bool) -> [GuestInputEvent] {
+        (down ? chord : chord.reversed()).map { GuestInputEvent.key(qcode: $0, down: down) }
     }
 }
 
@@ -299,9 +301,6 @@ public actor QEMUBenchGuestDriver: D3D12BenchGuestDriver {
         try await p.start(resume: true)
     }
 
-    func qmp() async throws -> QMPClient {
-        try await QMPClient.connect(socket: RunPaths(directory: runDirectory).controlSocket, timeout: .seconds(5))
-    }
 
     public func waitForDesktop() async throws {
         let clock = ContinuousClock()
@@ -342,12 +341,20 @@ public actor QEMUBenchGuestDriver: D3D12BenchGuestDriver {
         }
     }
 
+    /// Types `line` into cmd through Run. Guest input exists only in
+    /// developer builds and only on the VM owner's input channel
+    /// (docs/spikes/real-input-only.md §4–5): the bench owns its VMProcess.
     public func launch(_ line: String) async throws {
-        let client = try await qmp()
+        #if SEEMLESS_INPUT_AUTOMATION
+        guard let process else { throw D3D12BenchRun.Failure.timedOut("VM not started") }
+        let client = try await process.openGuestInput()
         defer { Task { await client.close() } }
         func chord(_ keys: [String]) async throws {
-            _ = try await client.execute("send-key", arguments: GuestTyping.sendKeysArguments(keys))
-            try await Task.sleep(for: .milliseconds(60))
+            for down in [true, false] {
+                let events = GuestTyping.chordEvents(keys, down: down).flatMap(\.qmp)
+                _ = try await client.execute("input-send-event", arguments: ["events": .array(events)])
+                try await Task.sleep(for: .milliseconds(down ? 40 : 60))
+            }
         }
         try await chord(["meta_l", "r"])
         try await Task.sleep(for: .seconds(2))
@@ -357,6 +364,9 @@ public actor QEMUBenchGuestDriver: D3D12BenchGuestDriver {
         // The CPU window starts at Enter: the whole bench takes seconds.
         await sampleCPU(baseline: true)
         try await chord(["ret"])
+        #else
+        throw D3D12BenchRun.Failure.timedOut(InputAutomation.unavailable("bench d3d12 (guest runs)"))
+        #endif
     }
 
     var cpuWindow = CPUWindow()

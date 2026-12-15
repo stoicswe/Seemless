@@ -208,6 +208,14 @@ enum Format {
         }
     }
 
+    /// For the header chip.
+    static func graphicsShort(_ g: VMConfig.GraphicsBackend) -> String {
+        switch g {
+        case .dxmt: return "DXMT"
+        case .d3dmetal: return "D3DMetal"
+        }
+    }
+
     static func graphics(_ g: VMConfig.GraphicsBackend) -> String {
         switch g {
         case .dxmt: return "DXMT (Metal)"

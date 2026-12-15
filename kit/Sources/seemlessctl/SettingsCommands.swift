@@ -76,6 +76,9 @@ struct DeveloperCommand: AsyncParsableCommand {
                 throw ValidationError("--agent-socket is longer than \(StorageLayout.maxSocketPathBytes) bytes; use /tmp")
             }
         }
+        #if !SEEMLESS_INPUT_AUTOMATION
+        if zenScript != nil { throw ValidationError(InputAutomation.unavailable("--zen-script")) }
+        #endif
         if let zenScript, zenScript.utf8.count > DeveloperSettings.maxScriptBytes {
             throw ValidationError("--zen-script is longer than \(DeveloperSettings.maxScriptBytes) bytes")
         }

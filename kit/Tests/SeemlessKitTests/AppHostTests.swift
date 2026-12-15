@@ -511,6 +511,8 @@ private func png(width: Int, height: Int) -> Data {
         let upstream = try await QMPClient.connect(socket: fake.url, timeout: .seconds(5))
         let relay = ZenQMPRelay(upstream: upstream)
         let port = try await relay.openPort(socket: dir.appending(path: "h.qmp"))
+        // Only the app host the broker launched may connect (real input only).
+        await relay.authorize(port, pid: getpid())
         let host = try await QMPClient.connect(socket: dir.appending(path: "h.qmp"), timeout: .seconds(5))
         let input = GuestInput(qmp: host)
         await input.send([.key(qcode: "a", down: true), .key(qcode: "a", down: false)])
@@ -522,6 +524,31 @@ private func png(width: Int, height: Int) -> Data {
         var closed = false
         for _ in 0..<100 { if !(await host.isConnected) { closed = true; break }; try await Task.sleep(for: .milliseconds(20)) }
         #expect(closed)
+        await relay.stop()
+        await upstream.close()
+    }
+
+    /// Real input only: a relay port held for another pid never reaches QEMU,
+    /// and in-process leases need no socket.
+    @Test func qmpRelayRefusesOtherProcesses() async throws {
+        let dir = try tempDir("slr")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fake = try FakeQMPServer(respond: QMPClientTests.standard)
+        let upstream = try await QMPClient.connect(socket: fake.url, timeout: .seconds(5))
+        let relay = ZenQMPRelay(upstream: upstream)
+        let port = try await relay.openPort(socket: dir.appending(path: "o.qmp"))
+        await relay.authorize(port, pid: getpid() + 100_000)
+        await #expect(throws: (any Error).self) {
+            let c = try await QMPClient.connect(socket: dir.appending(path: "o.qmp"), timeout: .seconds(1))
+            await GuestInput(qmp: c).send([.key(qcode: "a", down: true)])
+            await c.close()
+        }
+        #expect(await relay.forwarded == 0)
+
+        let lease = try await QMPClient.adopt(fd: try await relay.openPair(), timeout: .seconds(5))
+        await GuestInput(qmp: lease).send([.key(qcode: "a", down: true), .key(qcode: "a", down: false)])
+        #expect(await relay.forwarded == 1)
+        await lease.close()
         await relay.stop()
         await upstream.close()
     }

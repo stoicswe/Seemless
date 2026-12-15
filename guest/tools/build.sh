@@ -4,13 +4,16 @@
 #   /install.cmd     installs or updates everything below (guest/tools/install.cmd)
 #   /uninstall.cmd   removes the agent service
 #   /version.txt     tools version, e.g. "0.0.2 (8bc3fb59e430)"
-#   /agent/          seemless-agent-svc.exe, seemless-agent.exe, agent\install.cmd ...
+#   /agent/          seemless-agent-svc.exe, seemless-agent.exe, seemless-tools-setup.exe,
+#                    agent\install.cmd ...
 #   /drivers/        only with --drivers <dir> (ARM64 .inf folders)
 #
 #   guest/tools/build.sh [--skip-agent-build] [--drivers <dir>] [--out <dir>]
 #
-# Default output: build/guest-tools/ (staging folder iso/ and
-# seemless-tools.iso). Volume label SEEMLESS_TOOLS: the agent service finds
+# Default output: build/guest-tools/ (agent/, install.cmd, staging folder
+# iso/ and seemless-tools.iso). The top-level install.cmd next to agent/
+# lets the Mac build a tools CD with the downloaded drivers itself (kit
+# ToolsMedia, docs/06 "Installing tools without an agent"). Volume label SEEMLESS_TOOLS: the agent service finds
 # the update medium by it. The agent comes from build-agent.sh (LLVM-MinGW,
 # docs/10 Q12; see that script).
 #
@@ -36,7 +39,7 @@ AGENT="$OUT/agent"
 if [[ $BUILD_AGENT == 1 ]]; then
   guest/tools/build-agent.sh --out "$AGENT"
 fi
-for f in seemless-agent-svc.exe seemless-agent.exe install.cmd version.txt; do
+for f in seemless-agent-svc.exe seemless-agent.exe seemless-tools-setup.exe install.cmd version.txt; do
   [[ -f "$AGENT/$f" ]] || { echo "missing $AGENT/$f (run guest/tools/build-agent.sh)" >&2; exit 1; }
 done
 
@@ -46,6 +49,7 @@ mkdir -p "$STAGE"
 cp -R "$AGENT" "$STAGE/agent"
 cp "$AGENT/version.txt" "$STAGE/version.txt"
 perl -pe 's/\r?\n/\r\n/' guest/tools/install.cmd > "$STAGE/install.cmd"
+cp "$STAGE/install.cmd" "$OUT/install.cmd"
 cp "$AGENT/uninstall.cmd" "$STAGE/uninstall.cmd"
 if [[ -n "$DRIVERS" ]]; then
   [[ -d "$DRIVERS" ]] || { echo "no such folder: $DRIVERS" >&2; exit 1; }

@@ -32,8 +32,16 @@ public enum BootKeys: String, Sendable, Equatable, CaseIterable {
 
     /// Presses `qcode` every `interval` until `duration` passes or the
     /// connection closes. Returns immediately; the task can be cancelled.
+    ///
+    /// Pre-OS keys are the one input Seemless itself sends in release
+    /// builds, and only `cdPrompt` (docs/spikes/real-input-only.md §5, owner
+    /// question O3): a fixed Space for 40 s after a start from install media
+    /// Seemless attached. `firmwareSetup` is a developer-build tool.
     @discardableResult
     public func press(on qmp: QMPClient) -> Task<Void, Never> {
+        #if !SEEMLESS_INPUT_AUTOMATION
+        guard self == .cdPrompt else { return Task {} }
+        #endif
         let qcode = self.qcode
         let end = ContinuousClock.now + duration
         return Task {

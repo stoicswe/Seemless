@@ -38,6 +38,17 @@ final class AppModel {
     }
     /// By `GuestDriverRelease.name`; missing means idle.
     private(set) var driverDownloads: [String: DriverDownload] = [:]
+    /// The guest tools in this app (`Contents/Resources/guest-tools`, or a
+    /// developer's build/guest-tools): installed into VMs without an agent.
+    let guestTools: GuestTools?
+    /// The latest tools-install line per VM ("tools CD attached", …), shown
+    /// on the VM's page while an install runs or after it failed.
+    private(set) var toolsStatus: [String: ToolsStatus] = [:]
+    struct ToolsStatus: Equatable {
+        var line: String
+        var running: Bool
+        var failed = false
+    }
     let host = HostInfo.current
     /// First run (WP3.4): the welcome flow fills the window while it is set.
     /// Set when the library is empty at launch (or `--open welcome`);
@@ -75,6 +86,9 @@ final class AppModel {
     @ObservationIgnored let notifications = NotificationBridge()
     /// The Programs grid per VM (ProgramsModel.swift).
     var programs: [String: ProgramsState] = [:]
+    /// VM page tabs (`vms/<name>/page.json`), once read or changed.
+    var pageTabs: [String: VMPageTab] = [:]
+    @ObservationIgnored var imageSummaries: [String: ImageBuildSummary?] = [:]
     /// One agent conversation per VM at a time for the grid (the channel
     /// serves one client): loads and launches queue behind each other.
     @ObservationIgnored var programWork: [String: Task<Void, Never>] = [:]
@@ -134,6 +148,7 @@ final class AppModel {
         self.assets = ImageAssets.locate(explicit: locations.imageAssets)
         self.drivers = GuestDrivers.locate(explicit: locations.guestDrivers,
                                            supportDirectory: GuestDriverStore(layout: layout).directory)
+        self.guestTools = GuestTools.locate()
         // Checks without UI automation: --open welcome / new-vm / select:<vm>.
         if launch.open?.isWelcome == true {
             showingWelcome = true
@@ -150,6 +165,19 @@ final class AppModel {
         } else {
             environment = .stackMissing(stack?.missingFiles() ?? ["build/prefix (run scripts/build-deps.sh all)"])
         }
+        // A VM whose agent does not answer after start gets the tools CD
+        // once per tools version (docs/06 "Installing tools without an agent").
+        if case .ready(let manager) = environment, let tools = guestTools, tools.canInstallWithoutAgent {
+            let source = VMManager.ToolsSource(tools: tools, drivers: { [weak self] in
+                await self?.driversForTools()
+            }, log: { [weak self] vm, line in
+                NSLog("Seemless tools [%@]: %@", vm, line)
+                Task { @MainActor in self?.noteTools(vm, line) }
+            })
+            Task { await manager.setToolsSource(source) }
+        } else {
+            NSLog("Seemless tools: no guest tools that can install without an agent (Contents/Resources/guest-tools or build/guest-tools)")
+        }
     }
 
     /// `--open` actions that need the VM list, run once from ContentView:
@@ -158,6 +186,7 @@ final class AppModel {
     func runLaunchSwitches() async {
         guard !launchSwitchesDone else { return }
         launchSwitchesDone = true
+        WindowCapture.run(launch)
         switch launch.open {
         case .display(let vm):
             await refresh()
@@ -171,6 +200,10 @@ final class AppModel {
             await refresh()
             selection = vm
             takeScreenshot(vm)
+        case .start(let vm):
+            await refresh()
+            selection = vm
+            if item(vm)?.status.isActive == false { start(vm) }
         default:
             break
         }
@@ -429,9 +462,13 @@ final class AppModel {
             await watcher?.closed?.value
             if prefs.zenAppHosts {
                 do {
-                    let broker = try await ZenBroker.start(vm: name, run: remote.record.run, agentSocket: agentSocket,
-                                                           pointsPerPixel: scale, layout: manager.store.layout,
+                    let input = try await manager.guestInput(name)
+                    let broker: ZenBroker
+                    do {
+                        broker = try await ZenBroker.start(vm: name, run: remote.record.run, agentSocket: agentSocket,
+                                                           input: input, pointsPerPixel: scale, layout: manager.store.layout,
                                                            atlas: prefs.zenAtlas, developer: developer)
+                    } catch { await input.close(); throw error }
                     broker.onEnd = { ended, reason in
                         guard self.zenBrokers[ended.vm] === ended else { return }
                         self.zenBrokers[ended.vm] = nil
@@ -455,8 +492,12 @@ final class AppModel {
             do {
                 var options = ZenSession.Options()
                 options.atlas = prefs.zenAtlas
-                let session = try await ZenSession.start(vm: name, run: remote.record.run, agentSocket: agentSocket,
+                options.input = try await manager.guestInput(name)
+                let session: ZenSession
+                do {
+                    session = try await ZenSession.start(vm: name, run: remote.record.run, agentSocket: agentSocket,
                                                          pointsPerPixel: scale, options: options)
+                } catch { await options.input?.close(); throw error }
                 // The model lives as long as the app, so a strong capture is fine.
                 // Only this session's own end clears the entry: after Exit and
                 // a quick re-enter the entry belongs to the new session.
@@ -476,7 +517,12 @@ final class AppModel {
                 zenSessions[name] = session
                 session.onNotificationEvent = { [weak self] body in self?.notifications.event(name, body) }
                 notifications.attach(name, client: session.agentClient)
-                if let script = developer.testScript { Task { await session.runTestScript(script) } }
+                #if SEEMLESS_INPUT_AUTOMATION
+                if let script = developer.testScript {
+                    RealInputGate.shared.allowOwnProcessEventsForTesting()
+                    Task { await session.runTestScript(script) }
+                }
+                #endif
             } catch {
                 alert("Couldn’t enter Zen mode", String(describing: error))
             }
@@ -590,8 +636,12 @@ final class AppModel {
             broker?.stop()
             await broker?.closed?.value
             do {
-                let session = try await DesktopSession.start(vm: name, run: remote.record.run, files: files,
+                let input = try await manager.guestInput(name)
+                let session: DesktopSession
+                do {
+                    session = try await DesktopSession.start(vm: name, run: remote.record.run, files: files, input: input,
                                                              scaleOverride: scale, logSizeRequests: logSizes)
+                } catch { await input.close(); throw error }
                 session.onEnd = { ended in
                     guard self.desktopSessions[ended.vm] === ended else { return }
                     self.desktopSessions[ended.vm] = nil
@@ -631,14 +681,20 @@ final class AppModel {
             try? await Task.sleep(for: .seconds(delay))
             session.toggleFullScreen()
         }
+        // Input automation exists only in developer builds
+        // (docs/spikes/real-input-only.md §5); release builds refuse the
+        // arguments when parsing them.
+        #if SEEMLESS_INPUT_AUTOMATION
         if let combo = launch.displayKeys {
             try? await Task.sleep(for: .seconds(delay))
             session.send(combo)
         }
         if let text = launch.displayType {
+            RealInputGate.shared.allowOwnProcessEventsForTesting()
             try? await Task.sleep(for: .seconds(delay))
             await session.typeForTesting(text)
         }
+        #endif
     }
 
     // MARK: Desktop window menu (Display menu)
@@ -671,7 +727,16 @@ final class AppModel {
         displayRevision += 1
     }
 
-    func send(_ combo: GuestKeyCombo) { activeDesktop?.send(combo) }
+    /// Display menu ▸ Send … : only when a real click or key chose the
+    /// command, never an AppleScript or accessibility action
+    /// (docs/spikes/real-input-only.md §3).
+    func send(_ combo: GuestKeyCombo) {
+        guard RealInput.currentEventIsPhysical else {
+            NSLog("real input: “%@” not sent to the VM: the menu was not chosen with a keyboard or mouse", combo.rawValue)
+            return
+        }
+        activeDesktop?.send(combo)
+    }
 
     func toggleFullScreen() { activeDesktop?.toggleFullScreen() }
 
@@ -821,6 +886,62 @@ final class AppModel {
         }
     }
 
+    /// Downloads what is missing and waits for it: the drivers a new VM or
+    /// a tools CD needs. Nil when they are still missing (offline): the
+    /// caller says so and offers Try Again.
+    func ensureGuestDrivers() async -> GuestDrivers? {
+        if needsDriverDownload { downloadGuestDrivers() }
+        while isDownloadingDrivers { try? await Task.sleep(for: .milliseconds(300)) }
+        guard let d = drivers, d.hasGraphicsDriver, d.hasNetworkAndAgentDrivers else { return nil }
+        return d
+    }
+
+    /// Drivers for a tools CD: the ones found or downloaded now; else the
+    /// CD carries the agent only.
+    func driversForTools() async -> GuestDrivers? {
+        await ensureGuestDrivers() ?? drivers
+    }
+
+    /// The text of the drivers' download failures, for an error message.
+    var driverProblem: String {
+        let failures = driverDownloadFailures.map { "\($0.title): \($0.message)" }
+        return failures.isEmpty ? "The Windows drivers are not on this Mac." : failures.joined(separator: "\n")
+    }
+
+    fileprivate func noteTools(_ vm: String, _ line: String) {
+        let done = line.hasPrefix("Seemless tools installed") || line.hasPrefix("no agent answered; tools")
+        let failed = line.hasPrefix("installing the tools failed")
+        toolsStatus[vm] = ToolsStatus(line: line, running: !done && !failed, failed: failed)
+    }
+
+    func dismissToolsStatus(_ vm: String) { toolsStatus[vm] = nil }
+
+    /// "Install Seemless Tools": the tools CD and its setup, or an update
+    /// through the agent if one answers (`VMManager.installTools`).
+    func installTools(_ name: String) {
+        guard let manager, let tools = guestTools else {
+            error = AppError(title: "Couldn’t install Seemless Tools", message: "This copy of Seemless has no guest tools.")
+            return
+        }
+        guard toolsStatus[name]?.running != true else { return }
+        toolsStatus[name] = ToolsStatus(line: "Preparing the tools CD…", running: true)
+        Task {
+            let drivers = await ensureGuestDrivers()
+            if drivers == nil {
+                noteTools(name, "no Windows drivers (\(driverProblem)): the tools CD carries the agent only")
+            }
+            do {
+                let r = try await manager.installTools(name, tools: tools, drivers: drivers ?? self.drivers, force: true) { [weak self] line in
+                    NSLog("Seemless tools [%@]: %@", name, line)
+                    Task { @MainActor in self?.noteTools(name, line) }
+                }
+                noteTools(name, "Seemless tools installed: \(r.version)")
+            } catch {
+                noteTools(name, "installing the tools failed: \(error)")
+            }
+        }
+    }
+
     /// Unattended install (docs/03) in the background; progress in `builds`.
     /// The guest drivers are injected when found, the screen is exported (no
     /// QEMU window; "Watch" opens it in a desktop window), and Microsoft's
@@ -832,14 +953,34 @@ final class AppModel {
         var request = request
         request.acceptWindowsLicense = false
         request.display = .exported
-        if request.drivers == nil { request.drivers = drivers?.root }
         let name = request.vm.name
         let progress = BuildProgress()
-        progress.hasDrivers = request.drivers != nil
+        progress.hasDrivers = true
         builds[name] = progress
         let builder = ImageBuilder(layout: layout, stack: manager.stack, assets: assets)
         let disk = manager.store.files(for: name).systemDisk
         progress.task = Task {
+            // Every new VM gets its drivers (3D, network, agent channel):
+            // wait for the download, never build silently without them.
+            if request.drivers == nil {
+                if needsDriverDownload || isDownloadingDrivers {
+                    progress.append("waiting for the Windows drivers to download")
+                }
+                guard let d = await ensureGuestDrivers() else {
+                    let message = "Seemless could not download the Windows drivers this VM needs (3D graphics, network, agent channel), so nothing was created. \(driverProblem)"
+                    progress.fail(message)
+                    progress.retry = request
+                    // The New VM sheet has closed and no VM page exists yet:
+                    // say it in an alert (the welcome flow shows `progress`).
+                    if !showingWelcome {
+                        builds[name] = nil
+                        self.error = AppError(title: "Couldn’t create “\(name)”",
+                                              message: message + "\n\nCheck that this Mac is online, then create the VM again.")
+                    }
+                    return
+                }
+                request.drivers = d.root
+            }
             let watch = Task { @MainActor in
                 while !Task.isCancelled {
                     let v = try? disk.resourceValues(forKeys: [.totalFileAllocatedSizeKey])
@@ -869,6 +1010,14 @@ final class AppModel {
     }
 
     func dismissBuild(_ name: String) { builds[name] = nil }
+
+    /// Try Again after the drivers could not be downloaded (nothing was
+    /// created yet).
+    func retryBuild(_ name: String) {
+        guard let request = builds[name]?.retry else { return }
+        builds[name] = nil
+        createAutomatic(request)
+    }
 
     // MARK: Open in Seemless
 
@@ -951,6 +1100,9 @@ final class BuildProgress {
     /// Bytes the system disk takes so far (a sign of life while Windows installs).
     var diskBytes: Int64 = 0
     var hasDrivers = false
+    /// Set when the build stopped before creating anything (no drivers):
+    /// Try Again starts it anew.
+    var retry: ImageBuilder.Request?
 
     enum Outcome: Equatable {
         case running

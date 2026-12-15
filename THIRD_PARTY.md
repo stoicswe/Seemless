@@ -52,6 +52,9 @@ library is built from a pinned source by `scripts/build-deps.sh`, and
 | libjpeg-turbo | 3.2.1 `7b49937` | IJG AND BSD-3-Clause AND Zlib | https://github.com/libjpeg-turbo/libjpeg-turbo | build/src/libjpeg-turbo/LICENSE.md, build/src/libjpeg-turbo/README.ijg | `Frameworks/libjpeg.62.dylib` |
 | swift-protobuf | 1.41.0 | Apache-2.0 | https://github.com/apple/swift-protobuf | kit/.build/checkouts/swift-protobuf/LICENSE.txt | In the app and `seemlessctl` |
 | swift-argument-parser | 1.8.2 | Apache-2.0 | https://github.com/apple/swift-argument-parser | kit/.build/checkouts/swift-argument-parser/LICENSE.txt | In `Helpers/seemlessctl` |
+| Rust crates in the guest agent (prost, bytes, windows, windows-sys, serde, serde_json, toml and their dependencies; list and texts in `rust-crates.md`) | `guest/agent/Cargo.lock` | MIT, Apache-2.0, MIT OR Apache-2.0, Unlicense OR MIT (per crate) | https://crates.io | build/release/guest-tools/licenses/rust-crates.md | In `Resources/guest-tools/agent/*.exe` (Windows programs for the VM; `scripts/release/agent_licenses.py` lists every crate linked in) |
+| Rust standard library | toolchain 1.99.1 | MIT OR Apache-2.0 | https://github.com/rust-lang/rust | build/release/guest-tools/licenses/rust-std/MIT.txt, build/release/guest-tools/licenses/rust-std/Apache-2.0.txt | In the agent exes |
+| LLVM-MinGW runtime (mingw-w64 CRT, LLVM libunwind, compiler-rt builtins) | llvm-mingw 20261202 (`10242c0`) | mingw-w64 runtime: ZPL-2.1 and public domain, some files MIT/BSD; LLVM parts: Apache-2.0 WITH LLVM-exception | https://github.com/mstorsjo/llvm-mingw | build/release/guest-tools/licenses/llvm-mingw/LICENSE.TXT, build/release/guest-tools/licenses/llvm-mingw/COPYING.MinGW-w64-runtime.txt | Statically linked into the agent exes (docs/10 Q12) |
 
 ## In use
 
@@ -82,8 +85,9 @@ library is built from a pinned source by `scripts/build-deps.sh`, and
 Transitive Rust crates are listed with licences by
 `cargo tree -p proto -p protogen -e normal,build --format "{p} {l}"`; at
 WP4.1 every one was MIT, Apache-2.0, Unlicense OR MIT, or carried the
-Unicode-3.0 data licence (unicode-ident). Only prost, prost-derive and bytes
-(plus proc-macro crates used while compiling) reach the agent binary.
+Unicode-3.0 data licence (unicode-ident). What reaches the agent exes (and,
+since 2026-12-15, the release's `Resources/guest-tools`) is listed per
+release by `scripts/release/agent_licenses.py` (shipped rows above).
 
 ## Planned (pinned in `scripts/versions.lock`, not shipped in the app)
 

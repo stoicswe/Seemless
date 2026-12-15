@@ -18,11 +18,12 @@ open -n build/app/Seemless.app --args --root /tmp/sl-p2 --open welcome --firstru
 
 | Was (removed) | Now | Kind |
 |---------------|-----|------|
-| `SEEMLESS_OPEN=<action>` | `--open welcome\|welcome-setup\|new-vm\|new-vm-automatic\|new-vm-about\|select:<vm>\|screenshot:<vm>\|display:<vm>\|zen:<vm>` | one-shot launch argument |
+| `SEEMLESS_OPEN=<action>` | `--open welcome\|welcome-setup\|new-vm\|new-vm-automatic\|new-vm-about\|select:<vm>\|screenshot:<vm>\|display:<vm>\|zen:<vm>\|start:<vm>` (`start:` starts the VM as the Start button does, 2026-12-15) | one-shot launch argument |
 | `SEEMLESS_FIRSTRUN_ISO/_PROFILE/_GO=1` | `--firstrun-iso <path>`, `--firstrun-profile lean\|leanXbox\|fat`, `--firstrun-go` | one-shot launch argument |
-| `SEEMLESS_DISPLAY_TYPE/_RESIZE/_FULLSCREEN=1/_KEYS/_DELAY` | `--display-type <script>`, `--display-resize WxH`, `--display-fullscreen`, `--display-keys <combo>`, `--display-delay <s>` | one-shot launch argument |
+| `SEEMLESS_DISPLAY_TYPE/_RESIZE/_FULLSCREEN=1/_KEYS/_DELAY` | `--display-type <script>` and `--display-keys <combo>` (debug builds only: real input only), `--display-resize WxH`, `--display-fullscreen`, `--display-delay <s>` | one-shot launch argument |
 | `SEEMLESS_DISPLAY_SCALE` | `--display-scale <points per guest pixel>` (the VM's display preference otherwise) | one-shot launch argument |
 | (new, 2026-12-14) | `--open-program <name>` with `--open select:<vm>`: start that program from the VM's Programs grid once it loads, as a click does (docs/05 "Programs view") | one-shot launch argument |
+| (new, 2026-12-14) | `--capture-window <png>` [`--capture-after <s>`, default 8, 0–120]: the app draws its main window (title bar and toolbar included) into a PNG from inside the process, so layouts can be checked without Screen Recording. Glass and the sidebar's material draw flat or black; layout, text and icons are true. VM page tab: write `{"tab":"programs|settings|info"}` to `vms/<name>/page.json` before launch | one-shot launch argument |
 | (new, 2026-12-14) | `--zen-bench-out <dir>` with `--open zen:<vm>`: each Zen process (and per-app host) writes one `ZenBenchSample` line per display frame to `<dir>/zen-<pid>.jsonl` (`seemlessctl bench zen`, docs/testing/zen-bench.md) | one-shot launch argument |
 | `SEEMLESS_DISPLAY_LOG` | Settings ▸ Developer ▸ Log display size requests, or `--display-log` | setting + launch override |
 | `SEEMLESS_ROOT` | Settings ▸ General ▸ Storage folder (next launch), or `--root <dir>` | setting + launch override |

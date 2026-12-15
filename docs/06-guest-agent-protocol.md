@@ -456,6 +456,24 @@ Windows toasts for the host (owner request, 2026-12-14; docs/05
   for their `icon_id` answers `INTERNAL` ("no shell item"); the host uses
   the toast's logo or no image.
 
+### Session agent: injected input (agent 0.0.19)
+
+Real peripherals only (owner, 2026-12-15; docs/spikes/real-input-only.md
+§7). The session agent installs `WH_KEYBOARD_LL` and `WH_MOUSE_LL` hooks
+on a time-critical thread and drops every event marked
+`LLKHF_INJECTED`/`LLMHF_INJECTED` (and the lower-IL variants):
+`SendInput`, `keybd_event`, `mouse_event`, AutoHotkey, macro and
+autoclicker tools, the On-Screen Keyboard. QEMU's USB keyboard and tablet
+are device input and pass (checked on wp42). The agent's own empty mouse
+event for foreground rights (WP5.3) carries a per-run random
+`dwExtraInfo`; only a button-less move with it passes. Hooks are
+reinstalled every 30 s (new before old) because Windows drops a hook that
+timed out; drops are logged once per 30 s ("real input: dropped N
+injected key event(s) …"). No protocol message; logic in
+`session/src/input_guard.rs` (Mac tests), hooks in `win_input_guard.rs`.
+Limits: a kernel driver injects without the flag; the secure desktop is
+not hooked; a guest administrator can stop the agent.
+
 ### Session agent: processes (process.v1, agent 0.0.17)
 
 Programs started for a host and followed to their end: FineWine's runner
@@ -737,13 +755,21 @@ host temp directory that is visible to the guest, and vice versa).
 /install.cmd    installs or updates everything below (guest/tools/install.cmd); /update = started by the service
 /uninstall.cmd  removes the agent service
 /version.txt    tools version, e.g. "0.0.2 (8bc3fb59e430)"
-/agent/         seemless-agent-svc.exe, seemless-agent.exe, install.cmd, uninstall.cmd, version.txt
-/drivers/       only with build.sh --drivers <dir> (pnputil /add-driver /subdirs /install)
+/agent/         seemless-agent-svc.exe, seemless-agent.exe, seemless-tools-setup.exe, install.cmd, uninstall.cmd, version.txt
+/drivers/       only with build.sh --drivers <dir>, or on the CD the Mac builds (below) (pnputil /add-driver /subdirs /install)
 ```
 
 Not on it yet: `rules.toml` (Z2), redistributables (VC++, DirectX legacy,
-WebView2: docs/10 Q7). Drivers stay opt-in until Q1/Q13 settle what may be
-redistributed.
+WebView2: docs/10 Q7). The ISO in the app never carries drivers (Q13); the
+CD for VMs without an agent gets the drivers downloaded on the user's Mac
+("Installing tools without an agent").
+
+**In the release app** (since 2026-12-15): `scripts/package-release.sh`
+runs `build.sh` (LLVM-MinGW agent, docs/10 Q12) and copies `agent/`,
+`install.cmd` and `seemless-tools.iso` into
+`Contents/Resources/guest-tools`; the audit fails if one is missing, if the
+ISO carries drivers, or if the agent is an `--msvc` build. Before that the
+release had no guest tools, so new VMs got no agent.
 
 **Version.** The tools version is the agent's Hello build without the
 binary name: `seemless-agent-svc 0.0.2 (8bc3fb59e430)` → `0.0.2
@@ -815,6 +841,62 @@ have done it too (notes: `zen-bench-agent-hang.md`).
 
 A driver update that needs a reboot is logged (pnputil exit 3010), not
 forced. A quarantined VM with its agent connection off refuses updates.
+
+### Installing tools without an agent
+
+Owner, 2026-12-15: "This tools disc should be in the Seemless VM software
+and mounted at first start + triggered to be installed." A VM installed
+without tools (the release app had no guest tools before 0.0.18, or an
+image built `--no-agent`) has no agent, so `UpdateTools` cannot work.
+`VMManager.installTools` (kit `ToolsInstall.swift`) installs them without
+one:
+
+1. **Tools CD on the Mac** (`ToolsMedia.make`): `install.cmd`,
+   `uninstall.cmd`, `version.txt`, `agent/` from the guest tools plus
+   `drivers/` (each driver folder of the downloaded drivers, never their
+   records), the same layout as `build.sh --drivers`, written with
+   `hdiutil makehybrid` (ISO 9660 + Joliet, volume `SEEMLESS_TOOLS`) into
+   `<root>/cache/tools-media/<key>/`. The key hashes the tools version and
+   every driver file's path and size, so a new tools build or driver release
+   builds a new CD; older ones are deleted.
+2. **Two hot-plugs:** the CD (as for updates: `sltoolsbot`/`sltoolsdev`)
+   and a launch drive (`GuestLaunch`, `SLRUN`) holding only
+   `seemless-tools-setup.exe` and its request file.
+3. **The trigger** is the existing elevated logon task `\Seemless\Launcher`
+   (`image/guest/SeemlessLauncher.ps1`, in every image since M2): it runs
+   one `.exe`/`.msi` per request id from an `SLRUN` drive. It needs a
+   signed-in user, so the Mac waits (default 15 minutes) and says so.
+4. **`seemless-tools-setup.exe`** (crate `guest/agent/crates/tools-setup`,
+   built with the agent, in `agent/`): asks for elevation if it was started
+   unelevated, waits up to 120 s for a volume labelled `SEEMLESS_TOOLS`,
+   checks `version.txt` (≤ 256 bytes, 1–64 printable ASCII) and
+   `install.cmd`, then runs `cmd /d /s /c "X:\install.cmd" >> log` hidden
+   and waits (log: `%ProgramData%\Seemless\logs\tools-setup.log`; the
+   command line refuses paths holding `" % ^ & | < >`). `install.cmd` adds
+   the drivers with pnputil (vioserial first gives the agent its channel;
+   viogpu3d replaces Basic Display), then installs and starts the service.
+5. **The Mac** polls for a Hello reporting the CD's version, then unplugs
+   both drives and records the result. The only thing it reads from the
+   guest is that Hello, validated by `AgentClient`; the drives are
+   read-only to the guest.
+
+With an agent answering, `installTools` is `updateTools` instead.
+
+**Automatic, at VM start** (the app; `VMManager.start` with a
+`ToolsSource`): if no agent answers within 120 s, and this tools version
+was never installed automatically in this VM, it runs the steps above with
+the app's drivers (downloaded first if needed). So it happens once per
+tools version; a failed attempt is retried by hand. Each VM keeps
+`vms/<name>/tools-install.json`: `agentVersion` (last Hello seen),
+`autoAttempt` (tools version installed automatically), `lastResult`,
+`updated`. `seemlessctl vm run` does not install by itself.
+
+**By hand:** the VM page's Actions ▸ Install Seemless Tools (progress on
+the page under the VM's state) and `seemlessctl tools install --name <vm>
+[--guest-drivers <dir> | --no-drivers] [--force] [--timeout <min>]`
+(downloads missing drivers first, like `image build`). `seemlessctl tools
+info` shows whether the tools can install without an agent and the VM's
+record. Quarantined VMs with the agent or files connection off refuse it.
 
 ## Host side: `AgentClient` (SeemlessKit)
 

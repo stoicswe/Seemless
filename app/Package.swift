@@ -17,7 +17,10 @@ let package = Package(
         .executableTarget(
             name: "Seemless",
             dependencies: [.product(name: "SeemlessKit", package: "kit")],
-            path: "Seemless"
+            path: "Seemless",
+            // Input automation (`--display-type`, the Zen test script) only in
+            // debug builds: docs/spikes/real-input-only.md §5.
+            swiftSettings: [.define("SEEMLESS_INPUT_AUTOMATION", .when(configuration: .debug))]
         ),
     ]
 )

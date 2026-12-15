@@ -641,8 +641,8 @@ struct AgentCommand: AsyncParsableCommand {
 struct ToolsCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "tools",
-        abstract: "Guest tools: the agent every new VM gets, and in-place updates (docs/06).",
-        subcommands: [Info.self, Update.self])
+        abstract: "Guest tools: the agent every new VM gets, installs into VMs without one, and in-place updates (docs/06).",
+        subcommands: [Info.self, Install.self, Update.self])
 
     struct ToolsLocation: ParsableArguments {
         @Option(help: ArgumentHelp("Guest tools folder (agent/, seemless-tools.iso). Default: the app bundle's, or build/guest-tools.", valueName: "dir"))
@@ -667,9 +667,53 @@ struct ToolsCommand: AsyncParsableCommand {
             let tools = try location.resolve()
             print("tools:     \(tools.version ?? "unknown") (\(tools.root.path(percentEncoded: false)))")
             print("iso:       \(tools.hasISO ? tools.iso.path(percentEncoded: false) : "missing (guest/tools/build.sh)")")
+            print("setup:     \(tools.canInstallWithoutAgent ? "can install into a VM without an agent (`tools install`)" : "\(GuestTools.setupName) or install.cmd missing: rebuild with guest/tools/build.sh")")
+            if let r = ToolsInstallRecord.load(vm.files) {
+                print("record:    agent \(r.agentVersion ?? "never seen"); automatic install \(r.autoAttempt ?? "never"); last \(r.lastResult ?? "none") (\(r.updated.formatted()))")
+            }
             guard VMRemote.attach(vm.files) != nil else { print("installed: (VM '\(vm.name)' is not running)"); return }
             let installed = try await VMManager(layout: vm.layout, stack: try vm.stack()).installedToolsVersion(vm.name)
             print("installed: \(installed)\(installed == tools.version ? " (up to date)" : " (update with `seemlessctl tools update`)")")
+        }
+    }
+
+    struct Install: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Install the tools (agent and drivers) into a running VM, with or without an agent.",
+            discussion: """
+            With an agent answering this is `tools update`. Without one (a VM installed without tools), it builds \
+            a tools CD from the guest tools and the downloaded drivers (downloading them first if needed), \
+            hot-plugs it with a launch drive holding seemless-tools-setup.exe, and waits for the new agent. \
+            Windows starts the setup through its Seemless launcher task, so someone must be signed in. The app \
+            does the same by itself once per tools version when a VM's agent does not answer after start \
+            (docs/06 "Installing tools without an agent").
+            """)
+        @OptionGroup var location: ToolsLocation
+        @OptionGroup var vm: VMSelection
+        @Option(help: ArgumentHelp("Drivers folder for the CD (default: the downloaded drivers, fetched if missing).", valueName: "dir"))
+        var guestDrivers: String?
+        @Flag(help: "Put no drivers on the CD.") var noDrivers = false
+        @Flag(help: "Reinstall even if an agent of this version answers.") var force = false
+        @Option(help: "Minutes to wait for the agent.") var timeout = 15
+
+        func run() async throws {
+            let tools = try location.resolve()
+            let log: @Sendable (String) -> Void = { print("[\(Date().formatted(date: .omitted, time: .standard))] \($0)") }
+            var drivers: GuestDrivers?
+            if !noDrivers {
+                drivers = try await GuestDriverSetup.ensure(store: GuestDriverStore(layout: vm.layout),
+                                                            explicit: guestDrivers.map { URL(filePath: $0, directoryHint: .isDirectory) },
+                                                            log: log)
+                log("drivers: \(drivers!.root.path(percentEncoded: false)) (\(drivers!.driverNames.joined(separator: ", ")))")
+            }
+            let manager = VMManager(layout: vm.layout, stack: try vm.stack())
+            let result = try await manager.installTools(vm.name, tools: tools, drivers: drivers, force: force,
+                                                        wait: .seconds(timeout * 60), log: log)
+            switch result.outcome {
+            case .alreadyInstalled: print("already installed: \(result.version)")
+            case .installed: print("installed: \(result.version)")
+            case .updated: print("updated: \(result.version)")
+            }
         }
     }
 
@@ -850,6 +894,9 @@ struct VMCommand: AsyncParsableCommand {
 
         func validate() throws {
             if firmwareSetup && cdPrompt { throw ValidationError("--firmware-setup and --cd-prompt are exclusive") }
+            #if !SEEMLESS_INPUT_AUTOMATION
+            if firmwareSetup || cdPrompt { throw ValidationError(InputAutomation.unavailable(firmwareSetup ? "--firmware-setup" : "--cd-prompt")) }
+            #endif
             if headless && exportDisplay { throw ValidationError("--headless and --export-display are exclusive") }
         }
 
@@ -1410,7 +1457,8 @@ struct ImageCommand: AsyncParsableCommand {
         @Option(help: "Memory in MiB.") var memory: Int?
         @Option(help: "Disk size in GiB.") var disk = 64
         @Option(help: "Minutes to wait before forcing the VM off.") var timeout = 120
-        @Option(help: ArgumentHelp("Folder of ARM64 drivers (.inf) to inject.", valueName: "dir")) var drivers: String?
+        @Option(help: ArgumentHelp("Folder of ARM64 drivers (.inf) to inject (default: the downloaded drivers, fetched first if missing).", valueName: "dir")) var drivers: String?
+        @Flag(help: "Inject no drivers (Windows gets basic graphics, no network and no agent channel).") var noDrivers = false
         @Option(help: ArgumentHelp("Folder of guest agent files to copy in (default: the guest tools' agent folder, see `tools info`).", valueName: "dir")) var agent: String?
         @Flag(help: "Install no guest agent.") var noAgent = false
         @Flag(help: "Turn on Windows test signing (for test-signed drivers; docs/01 D12).") var testSigning = false
@@ -1426,6 +1474,7 @@ struct ImageCommand: AsyncParsableCommand {
             if headless && !acceptLicense {
                 throw ValidationError("--headless needs --accept-windows-license: without a window nobody can accept the licence page")
             }
+            if noDrivers && drivers != nil { throw ValidationError("--drivers and --no-drivers are exclusive") }
             if wacos && !acceptWacOSLicense {
                 throw ValidationError("--wacos needs --accept-wacos-license: WacOS is source-available for personal, non-commercial use only; read \(WacOSRelease.licenseURL.absoluteString) first")
             }
@@ -1442,7 +1491,15 @@ struct ImageCommand: AsyncParsableCommand {
             request.acceptWindowsLicense = acceptLicense
             request.display = headless ? .headless : .cocoaWindow
             request.timeout = .seconds(timeout * 60)
-            request.drivers = drivers.map { URL(filePath: $0, directoryHint: .isDirectory) }
+            if !noDrivers {
+                // Every new VM gets its drivers: never build silently without them.
+                let found = try await GuestDriverSetup.ensure(store: GuestDriverStore(layout: vm.layout),
+                                                              explicit: drivers.map { URL(filePath: $0, directoryHint: .isDirectory) },
+                                                              log: { line in
+                    print("[\(Date().formatted(date: .omitted, time: .standard))] drivers: \(line)")
+                })
+                request.drivers = found.root
+            }
             request.agent = agent.map { URL(filePath: $0, directoryHint: .isDirectory) }
             request.installAgent = !noAgent
             request.testSigning = testSigning

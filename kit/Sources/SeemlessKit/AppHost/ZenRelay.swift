@@ -153,6 +153,13 @@ final class RelayListener: @unchecked Sendable {
         source.cancel()
         unlink(path)
     }
+
+    /// The process at the other end of a Unix socket (`LOCAL_PEERPID`), or -1.
+    static func peerPID(_ fd: Int32) -> pid_t {
+        var pid: pid_t = -1
+        var len = socklen_t(MemoryLayout<pid_t>.size)
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0 ? pid : -1
+    }
 }
 
 /// One accepted connection: writes go straight to the socket, reads come
@@ -485,13 +492,26 @@ public actor ZenAgentRelay {
 
 // MARK: - QMP relay
 
-/// Gives each host process a QMP socket that accepts only guest input
-/// (`ZenHostPolicy.checkQMP`) and sends it on the main app's one input
-/// connection. Per connection, commands run in order.
+/// The one funnel for guest input (docs/spikes/real-input-only.md §4): a QMP
+/// subset that accepts only `input-send-event` with plain input events
+/// (`ZenHostPolicy.checkQMP`) and sends it on one upstream connection.
+/// Per connection, commands run in order.
+///
+/// - `VMProcess` holds one over QEMU's inherited input socket and hands out
+///   in-process leases (`openPair`): Zen, the desktop window and the broker
+///   each get a `QMPClient` they may close freely.
+/// - The Zen broker holds one for its per-app hosts: each host's socket
+///   (`openPort`) serves only the process the broker launched for it
+///   (`authorize`); any other process that connects is dropped.
 public actor ZenQMPRelay {
     public typealias PortID = Int
     private struct Port {
-        var listener: RelayListener
+        var listener: RelayListener?
+        /// The process allowed to connect (nil: not known yet; connections wait).
+        var peer: pid_t?
+        /// In-process pairs need no peer check.
+        var inProcess = false
+        var waiting: [(fd: Int32, peer: pid_t)] = []
         var connections: [Int: (conn: RelayConnection, task: Task<Void, Never>)] = [:]
     }
 
@@ -503,25 +523,60 @@ public actor ZenQMPRelay {
     private let queue = DispatchQueue(label: "seemless.ZenQMPRelay.accept")
     /// Commands forwarded (tests, diagnostics).
     public private(set) var forwarded = 0
+    /// Connections dropped because another process made them.
+    public private(set) var refusedPeers = 0
 
     static let greeting = #"{"QMP": {"version": {"qemu": {"major": 0, "minor": 0, "micro": 0}, "package": "seemless-relay"}, "capabilities": []}}"#
 
     public init(upstream: QMPClient) { self.upstream = upstream }
 
+    /// A socket for one host process. Nothing is served until `authorize`
+    /// names the process allowed to use it.
     public func openPort(socket: URL) throws -> PortID {
         let id = nextPort
         nextPort += 1
         let listener = try RelayListener(path: socket.path(percentEncoded: false), queue: queue) { [weak self] fd in
-            Task { await self?.accepted(fd, port: id) }
+            let peer = RelayListener.peerPID(fd)
+            Task { await self?.accepted(fd, peer: peer, port: id) }
         }
         ports[id] = Port(listener: listener)
         if ended { closePort(id) }
         return id
     }
 
+    /// Lets process `pid` (the host the broker launched) use `port`; a
+    /// connection from any other process is closed.
+    public func authorize(_ id: PortID, pid: pid_t) {
+        guard var port = ports[id] else { return }
+        port.peer = pid
+        let waiting = port.waiting
+        port.waiting = []
+        ports[id] = port
+        for w in waiting { accepted(w.fd, peer: w.peer, port: id) }
+    }
+
+    /// An in-process connection: returns the client's end of a socket pair,
+    /// for `QMPClient.adopt(fd:)`.
+    public func openPair() throws -> Int32 {
+        guard !ended else { throw QMPError.disconnected }
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        for fd in fds {
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            var on: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        }
+        let id = nextPort
+        nextPort += 1
+        ports[id] = Port(listener: nil, peer: nil, inProcess: true)
+        accepted(fds[0], peer: getpid(), port: id)
+        return fds[1]
+    }
+
     public func closePort(_ id: PortID) {
         guard let port = ports.removeValue(forKey: id) else { return }
-        port.listener.close()
+        port.listener?.close()
+        for w in port.waiting { Darwin.close(w.fd) }
         for c in port.connections.values { c.conn.shut(); c.task.cancel() }
     }
 
@@ -530,9 +585,21 @@ public actor ZenQMPRelay {
         for id in Array(ports.keys) { closePort(id) }
     }
 
-    private func accepted(_ fd: Int32, port pid: PortID) {
+    private func accepted(_ fd: Int32, peer: pid_t, port pid: PortID) {
+        guard !ended, var port = ports[pid] else { Darwin.close(fd); return }
+        if !port.inProcess {
+            guard let allowed = port.peer else {
+                port.waiting.append((fd, peer))
+                ports[pid] = port
+                return
+            }
+            guard peer == allowed else {
+                refusedPeers += 1
+                Darwin.close(fd)
+                return
+            }
+        }
         let conn = RelayConnection(fd: fd)
-        guard !ended, ports[pid] != nil else { conn.shut(); return }
         let cid = nextConnection
         nextConnection += 1
         conn.write(Data((Self.greeting + "\n").utf8))
@@ -551,6 +618,7 @@ public actor ZenQMPRelay {
 
     private func drop(port pid: PortID, connection cid: Int) {
         ports[pid]?.connections.removeValue(forKey: cid)?.conn.shut()
+        if ports[pid]?.inProcess == true { ports[pid] = nil }
     }
 
     private func count() { forwarded += 1 }

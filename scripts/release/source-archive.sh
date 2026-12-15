@@ -12,6 +12,7 @@
 #                                   commit its superproject records
 #   qemu-subprojects-<sha12>.tar.gz the meson subprojects QEMU's configure
 #                                   downloaded (dtc, keycodemapdb, softfloat)
+#   guest-agent-crates-<version>.tar.gz  `cargo vendor` of the guest agent's crates
 #   seemless-build-<version>.tar.gz patches/, scripts/build-deps.sh,
 #                                   scripts/versions.lock, scripts/release/,
 #                                   THIRD_PARTY.md: how the binaries were built
@@ -131,6 +132,17 @@ qsub="$out/qemu-subprojects-${qsha:0:12}.tar.gz"
 ( cd "$src/qemu" && tar --exclude .git -czf "$qsub" subprojects/berkeley-softfloat-3 subprojects/berkeley-testfloat-3 subprojects/dtc subprojects/keycodemapdb )
 record "$qsub" "meson subprojects downloaded by QEMU $qsha configure (revisions in subprojects/*.wrap)"
 echo "source-archive: qemu meson subprojects"
+
+# The Rust crates linked into the guest agent exes (Resources/guest-tools):
+# `cargo vendor` of guest/agent/Cargo.lock (every platform's crates, so it
+# may download from crates.io).
+vfile="$out/guest-agent-crates-$version.tar.gz"
+vdir="$(mktemp -d)"
+( cd "$repo/guest/agent" && "${CARGO:-$HOME/.cargo/bin/cargo}" vendor --locked --versioned-dirs "$vdir/vendor" >/dev/null )
+( cd "$vdir" && tar -czf "$vfile" vendor )
+rm -rf "$vdir"
+record "$vfile" "crates.io sources of guest/agent/Cargo.lock (cargo vendor); the agent's own source is Seemless's (MIT)"
+echo "source-archive: guest agent crates"
 
 # How it was built: our patches and build scripts.
 bfile="$out/seemless-build-$version.tar.gz"

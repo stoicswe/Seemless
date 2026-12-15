@@ -111,6 +111,15 @@ Tags: **[seen]** in source or on disk; **[inferred]** needs the check named.
   whose `steamBridge != nil` (`SteamPlay.swift:579–581`), and a Steam run on
   a runtime without one is refused (`:779`). A VM runner has no bridge, so
   Steam never reaches it unless FineWine is changed to allow it [seen].
+- Owner decision 2026-12-15 (Q10, §3): a Steam game's prefix (`steamAppID`
+  set) **may choose the VM runner** in FineWine's runtime picker, like any
+  prefix. Steam itself still never gets the runner: it is not in Mac
+  Steam's compatibility tool list, `steamRuntime()` never returns it, and a
+  Steam run of a game whose prefix is on the runner is refused with a
+  message before anything is changed. The prefix's Wine side (`drive_c`,
+  registry, its Wine program list, `steamAppID`) is kept, so choosing Wine
+  again restores it exactly (FineWine's `docs/finewine-runtime-format.md`,
+  "A Steam prefix on a runner").
 
 ### 1.5b Relation to S9 (Steam pseudo-prefix)
 
@@ -121,9 +130,11 @@ This design is the **non-Steam half of that idea and does not depend on
 it**: the same "VM as a prefix" mapping, launch with an exit event, and the
 agent's `process.v1`, but entered from FineWine's own UI and shortcut apps,
 never from Steam. Nothing here touches `compatibilitytools.d`, the Steam
-bridge or `finewine-proton`, and a VM-runner prefix can't become a Steam
-prefix (FineWine's Steam tool already requires a runtime with the bridge,
-§1.5). If S9 is resumed later, its `steam-run` proxy could reuse this
+bridge or `finewine-proton`. FineWine's Steam tool never makes a VM-runner
+prefix (it requires a runtime with the bridge, §1.5). Since 2026-12-15 (Q10)
+an existing Steam prefix may choose the VM runner in FineWine; while it does,
+its programs come from the VM and Steam can't start the game in it (refused,
+with a message), so this is still not S9's Steam-in-VM path. If S9 is resumed later, its `steam-run` proxy could reuse this
 runner's broker and `process.v1` (its "launch with an exit event" is the
 same thing), but that is S9's decision, not this work package's.
 
@@ -209,10 +220,13 @@ section says what FineWine does with them.
   scanning `drive_c`; new programs get `runnerKey`.
 - **Installers, tools, stop:** `runner run-file`, `runner tool`,
   `runner stop [--force]`.
-- **Steam:** unchanged code already refuses (no `steamBridge`). Also: the
-  runtime picker hides runner runtimes for a prefix with `steamAppID`, and
-  `finewine-proton` never offers them. Nothing is written to Steam's
-  `compatibilitytools.d` by Seemless or FineWine.
+- **Steam:** unchanged code already refuses (no `steamBridge`), and
+  `finewine-proton` never offers runner runtimes. Since 2026-12-15 (Q10) the
+  runtime picker offers them for a prefix with `steamAppID` too; such a
+  prefix keeps its Wine programs aside (`parkedPrograms`, FineWine-only, not
+  part of the contract) and gets them back on Wine, and FineWine refuses
+  Steam starts of its game while the runner is chosen. Nothing is written to
+  Steam's `compatibilitytools.d` by Seemless or FineWine.
 - Shortcut apps keep working: they open `finewine://launch`, FineWine runs
   the runner.
 
@@ -657,6 +671,7 @@ words as relayed.
 | Q7 | Auto-start the VM, and afterwards? | **Auto-start it and leave it running** (accepted) |
 | Q8 | How is the runner registered? | **A Settings toggle, off by default, plus `seemlessctl finewine install-runner`; never Steam** (accepted) |
 | Q9 | Stable VM ids? | **Not yet** (accepted): the VM name is the target id |
+| Q10 | (2026-12-15) Should Steam prefixes be able to choose the Seemless VM too? | **Yes**: "Yes, allow it". Runner runtimes stay out of Mac Steam's tool list and `steamRuntime()`; a Steam prefix on the runner lists the VM's programs, Steam can't start its game until Wine is chosen again, and its Wine side is kept untouched (§1.5). No contract change |
 
 The once-provisional part, starting programs unelevated with Explorer as
 the parent process from the elevated session agent, was proven on
@@ -684,8 +699,8 @@ the joint check.
 
 **Track F — FineWine** (FineWine repo, its own session): format 3 reader
 and checks (§2A.1), `runnerTarget`/`runnerKey` (§2A.2), the runner launch
-path and the skips (§2.2), runtime picker and VM picker, hidden for Steam
-prefixes. Done when FineWine's tests pass against a **stub runner** that
+path and the skips (§2.2), runtime picker and VM picker, offered for Steam
+prefixes too since Q10 (2026-12-15). Done when FineWine's tests pass against a **stub runner** that
 prints §2A.8's fixtures and exits with each §2A.5 status.
 
 **Joint check** (both tracks done): on a Mac with that FineWine build and

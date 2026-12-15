@@ -1,0 +1,17 @@
+[package]
+name = "tools-setup"
+description = "seemless-tools-setup.exe: installs the Seemless tools from an attached SEEMLESS_TOOLS volume in a VM that has no agent yet (docs/06 \"Installing tools without an agent\")."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "seemless-tools-setup"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

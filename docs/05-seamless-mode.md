@@ -296,6 +296,17 @@ host keeps the last frame for the Dock thumbnail.
 
 ## Input model
 
+**Real peripherals only** (owner, 2026-12-15, non-optional;
+docs/spikes/real-input-only.md): every NSEvent a Zen or desktop window
+would send passes `RealInputGate` (kit `RealInput/`): it must come from
+the HID system (pid 0) with a sender `IOHIDEventService` that is a real
+device (built-in, USB, or Bluetooth from Apple's daemons; virtual HID
+devices such as Karabiner, G HUB, VNC and Universal Control are refused),
+and a press is dropped when one button or key repeats with machine
+regularity (`PressCadenceGuard`). Voice Control, Keyboard Viewer, Sidecar,
+Universal Control and remote-desktop tools therefore do not reach VMs.
+In the guest, agent 0.0.19 drops injected input (docs/06).
+
 Input still goes through the VM's virtual pointer and keyboard on display 1,
 so the right guest window must be under the guest cursor and have focus.
 
@@ -386,7 +397,7 @@ process per Windows program.
 ```
                    Seemless.app (main)                       SeemlessAppHost "notepad.exe"
 VM agent.sock ◄──► AgentClient ─► ZenBroker ─► AgentRelay ─ hN.agent ─► AgentClient ┐
-VM input.sock ◄──► QMPClient   ─┘    │      └► QMPRelay  ─ hN.qmp ───► QMPClient   ├ ZenSession(showOnly: app_key)
+VM seemless-input◄► QMPClient ─┘    │      └► QMPRelay  ─ hN.qmp ───► QMPClient   ├ ZenSession(showOnly: app_key)
                                      │ launches (LaunchServices)                  │  ZenWindows (Dock, Cmd-Tab)
 VM display.sock ─────────────────────┴───────── DisplayClient (own connection) ───┘
 ```
@@ -396,7 +407,7 @@ VM display.sock ─────────────────────�
 | Grouping | One host per **(VM, `app_key`)**: AUMID, else image path, as the agent reports it (docs/06 "App identity"). Two VMs running Notepad give two hosts. A host exists while its app has an open app window (mirrored, or minimised: `isOpenAppWindow`). It is launched as soon as one appears and asked to quit when the app has had none for 2 s (`AppHostPlan`), so a splash → main window swap does not restart it |
 | Frames | **Each host opens its own `DisplayClient`** on the VM's exported display and samples the IOSurface ring itself, as single-process Zen does. The display already serves several clients (Zen and `seemlessctl screenshot` run together), so no pixels cross between Seemless processes and nothing needs IOSurface passing over XPC. The atlas (tier 1, WP5.4) is scanout 0 itself while the agent's overlay is up (S5), so it reaches hosts the same way |
 | Agent | The VM's agent channel takes one client, so the main app keeps it and **relays** (`AgentRelay`). Each host gets its own Unix socket that speaks the ordinary agent protocol (frames, Hello, Ping), so the host uses the normal `AgentClient`. Every `windows.v1` event goes to every host unchanged: a host needs the other programs' windows for the guest stack (`ZenGuestStack`), and it validates them itself like any guest data. Requests are checked by `ZenHostPolicy` against the broker's own window model: only `PointerFocus`, `Activate`, `Deactivate`, `SetWindowRect`, `WindowCommand`, `HitTest` and `GetIcon`. Every window id must be a window of that host's `app_key`, and a `GetIcon` must name its app's `icon_id`. Anything else gets `Error` (`INVALID_ARGUMENT` or `UNSUPPORTED`). The relay answers pings itself. When the guest agent restarts, the relay sends each host a fresh Hello (the host sees `peerRestarted`), then the new snapshot |
-| Input | QMP `input.sock` also takes one client: **`QMPRelay`** gives each host a socket that speaks a QMP subset: the greeting, `qmp_capabilities` and `input-send-event` (at most 64 events per command, only `key`, `btn`, `abs`, `rel`). Commands are sent on the main app's one input connection in arrival order. Only the active app sends keys, so mixing between hosts is not a concern. A host releases its held keys when it stops being active (`ZenSession.lostFocus`), as before |
+| Input | The VM's `seemless-input` channel (an inherited fd, docs/02) also takes one client: **`QMPRelay`** gives each host a socket, accepted only from the pid the broker launched (`LOCAL_PEERPID`, `authorize`), that speaks a QMP subset: the greeting, `qmp_capabilities` and `input-send-event` (at most 64 events per command, only `key`, `btn`, `abs`, `rel`). Commands are sent on the main app's one input connection in arrival order. Only the active app sends keys, so mixing between hosts is not a concern. A host releases its held keys when it stops being active (`ZenSession.lostFocus`), as before |
 | Why sockets, not XPC | An XPC service belongs to its parent app's bundle and cannot be a separate LaunchServices app with its own Dock tile. An anonymous XPC listener would still need a bootstrap channel. Unix sockets let a host reuse the tested `AgentClient`/`QMPClient` and run exactly the same window code (`ZenSession`), so Zen behaves the same in both modes. Sockets live in `run/<app pid>/zen/` (0700, files 0600; under 104 bytes, else `/tmp/seemless-<uid>/<pid>/`) |
 | Name in Cmd-Tab | A generated bundle per host, `app-hosts/<vm>/<key hash>/<name>.app` under the storage root. Its `Info.plist` sets `CFBundleName` and `CFBundleDisplayName` to the executable's file name (`c:\windows\notepad.exe` → `notepad.exe`; Store apps too, `calculatorapp.exe`, since the agent reports the app inside `ApplicationFrameHost`'s frame. An AUMID key, which the agent does not send today, would give the package name without its publisher, `WindowsCalculator`). `CFBundleIdentifier` is `app.seemless.host.<vm hash>.<key hash>`, unique per VM and app, so the Dock keeps tiles apart. `SeemlessAppHost` = true. `CFBundleIconFile` is `AppIcon`. `Contents/MacOS/SeemlessAppHost` is an APFS clone of `Seemless.app`'s own executable. It is one binary: it starts in host mode when its bundle has the `SeemlessAppHost` key, and refreshes when Seemless's executable changes. The bundle is ad-hoc signed after writing. It is launched with `NSWorkspace.openApplication` (a new instance; the arguments name the VM, run directory, relay sockets, `app_key` and scale). Without them, a host started from Finder or Spotlight quits at once |
 | Icon | The host asks `GetIcon { icon_id, 256 }` through its relay. It accepts only a PNG of at most 512 KiB that ImageIO decodes to at most 1024 × 1024 (`AppHostIcon`). It sets it as `NSApp.applicationIconImage` (Dock tile and Cmd-Tab) and saves `AppIcon.icns` beside its bundle. Before a program's first launch the broker asks `GetIcon` itself (4 s at most) and saves the same cache, so the bundle has the real icon from the first launch; `AppHostBundle.ensure` copies the cache into the bundle (signs again and touches the bundle so LaunchServices re-reads it). The agent (0.0.11, WP6.8b) asks the shell (`IShellItemImageFactory::GetImage`, icon only): for a packaged app the package logo through `shell:AppsFolder\<AUMID>` (`GetApplicationUserModelId` on its process), else the exe's own icon; it sends a 256 × 256 RGBA PNG (about 257 KiB: stored deflate) and keeps the last 32. Icons travel inline on the control channel as `IconImage` (docs/06), not over the bulk channel, which does not exist yet. An icon is under 512 KiB, well under the 1 MiB frame. Without an icon (agent before 0.0.11, or the shell has none) a host shows a generated tile: the executable's initial on a neutral rounded square |
@@ -524,16 +535,30 @@ started from the Mac, mostly while in Zen.
   program window, closes, and enters Zen, so Zen starts with the program on
   screen instead of handing over to the desktop first (WacOS VMs stay in
   the desktop window).
-- **Minimal page (owner, 2026-12-14: "It looks crowded"):** the grid is
-  the page, with no card around it and no chip row: a plain "Programs"
-  title with "21 of 47" in secondary text. The header is only the VM name,
-  a state dot and label, and the main action (Start or Show Display). The
-  window toolbar holds search, the filter menu, a "…" menu (start options,
-  Zen, Show Display, pause, screenshot, shut down / restart / force off),
-  Info and Settings. Info is a popover with state, running since, who
-  started it (app or Terminal), quarantine, the agent version and the
-  hardware, boot, media, snapshot and file details. Tiles have a 60 px icon
-  with no plate, a two-line `.subheadline` name and only a hover highlight.
+- **Page layout (owner, 2026-12-14: "It looks crowded", then "make the
+  tabs for the views in the VMs to be setup similar to that of the
+  FineWine app" and "can the app's icon entries be smaller"):** the VM's
+  name, a row of chips under it, and the main action (Start or Show
+  Display) on the right. The views are one segmented capsule in the
+  toolbar, like FineWine's prefix page (written fresh, no FineWine code):
+  **Programs** (default), **Settings** (the VM settings form inline, Save
+  and Revert; read-only while running) and **Info** (state, running since,
+  started by, agent, Windows build, tools, then hardware, boot, media,
+  snapshots and files). The tab is remembered per VM in
+  `vms/<name>/page.json` (`VMPagePreferences`, unknown values → Programs).
+  Search (`.searchable`) and the filter menu show only on Programs; the
+  "…" menu (start options, Zen, Show Display, pause, screenshot, tools,
+  power) is always there. Chips (`VMChips.make`, tested): state with its
+  dot (and "· Zen"), Windows edition and build ("Windows 11 Pro · 26300",
+  edition from `image-build.json`, build from the agent's `GuestInfo`,
+  else the image), "Agent 0.0.18", disk space used on the Mac, the
+  graphics backend, "Quarantined", and the Seemless tools install notice
+  (spinner while installing; a click dismisses a finished one). Guest
+  text in chips is trimmed, refused with control characters and capped at
+  64 characters. Programs load whatever tab is shown (the chips need the
+  agent version). The grid has no card or chips: a quiet "Apps · 21 of 47"
+  line, then tiles with a 48 pt icon and no plate, a two-line
+  `.subheadline` name, columns 78–92 pt, and a hover highlight only.
 - **Filters and sort** (`ProgramFilters.swift`, tested on the real 47-
   program list of the 'Windows 11' VM): **Apps** (default: everything but
   system tools), **Desktop Apps**, **Store Apps**, **Recently Used**,
@@ -548,6 +573,7 @@ started from the Mac, mostly while in Zen.
   environment variables); unknown values fall back to the defaults.
 - Code: `kit/Sources/SeemlessKit/Programs/GuestPrograms.swift`,
   `kit/Sources/SeemlessKit/Programs/ProgramFilters.swift`,
+  `kit/Sources/SeemlessKit/Programs/VMPage.swift`, `app/Seemless/VMDetailView.swift`,
   `app/Seemless/ProgramsModel.swift`, `app/Seemless/ProgramsView.swift`;
   CLI `seemlessctl agent programs [--search w] [--icons dir] [--launch key|name]`.
   Check without clicks (D17 launch arguments): `open -n build/app/Seemless.app

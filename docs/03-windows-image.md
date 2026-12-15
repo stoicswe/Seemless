@@ -292,6 +292,18 @@ versions. The overlay records which base it was created from.
 
 - **Agent/driver updates** ship in the app bundle as `seemless-tools.iso`;
   the host attaches it and the agent service self-updates (see 06).
+- **Drivers for every new VM** (owner, 2026-12-15): every New VM path (the
+  welcome flow, the New VM sheet, `seemlessctl image build`) downloads the
+  pinned drivers first or waits for the download, and refuses to write the
+  payload without them unless asked (`--no-drivers`); offline it says so and
+  offers Try Again. The release app carries the agent
+  (`Contents/Resources/guest-tools`), so the payload always has `agent\`.
+- **VMs with no agent** (installed without tools): at start the app
+  hot-plugs a tools CD it builds from the bundled agent and the downloaded
+  drivers, and Windows' `\Seemless\Launcher` task runs
+  `seemless-tools-setup.exe` from a launch drive, once per tools version
+  (docs/06 "Installing tools without an agent"; by hand: Install Seemless
+  Tools, `seemlessctl tools install`).
 - **Windows updates** run inside the overlay as normal. Feature updates
   re-provision removed apps; the agent re-applies the recipe's online-capable
   subset after each feature update (`Remove-AppxProvisionedPackage -Online`).

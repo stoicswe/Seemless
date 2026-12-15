@@ -56,7 +56,7 @@ final class DesktopSession: NSObject, NSWindowDelegate {
 
     /// Connects to a running VM's exported display. Throws
     /// `DisplayError.notExported` when the VM has QEMU's own window instead.
-    static func start(vm: String, run: RunPaths, files: VMFiles, scaleOverride: CGFloat? = nil,
+    static func start(vm: String, run: RunPaths, files: VMFiles, input qmp: QMPClient, scaleOverride: CGFloat? = nil,
                       logSizeRequests: Bool = false) async throws -> DesktopSession {
         let display = try DisplayClient(run: run)
         // The size comes with the surface ring QEMU announces on connect; a
@@ -70,17 +70,8 @@ final class DesktopSession: NSObject, NSWindowDelegate {
         }
         guard let geometry else { display.close(); throw ZenSession.StartError.noFrame }
         guard let renderer = ZenRenderer(display: display) else { display.close(); throw ZenSession.StartError.noMetal }
-        // Held while the window is open: its own monitor, as Zen (the two
-        // are never open together, see AppModel).
-        let qmpSocket = FileManager.default.fileExists(atPath: run.inputSocket.path(percentEncoded: false))
-            ? run.inputSocket : run.controlSocket
-        let qmp: QMPClient
-        do {
-            qmp = try await QMPClient.connect(socket: qmpSocket, timeout: .seconds(5))
-        } catch {
-            display.close()
-            throw error
-        }
+        // `qmp`: a guest input lease from the VM's owner (VMManager.guestInput;
+        // docs/spikes/real-input-only.md §4), closed when the window closes.
         return DesktopSession(vm: vm, files: files, display: display, qmp: qmp, renderer: renderer,
                               geometry: geometry, scaleOverride: scaleOverride, logSizeRequests: logSizeRequests)
     }
@@ -167,8 +158,9 @@ final class DesktopSession: NSObject, NSWindowDelegate {
         // held; catch them here so Cmd shortcuts release in the guest.
         keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] e in
             let code = e.keyCode, command = e.modifierFlags.contains(.command), number = e.windowNumber
+            let physical = command && e.admittedForGuest
             let handled = MainActor.assumeIsolated { () -> Bool in
-                guard let self, command, number == self.window.windowNumber,
+                guard let self, physical, number == self.window.windowNumber,
                       self.window.firstResponder === self.view else { return false }
                 self.keyUp(code: code)
                 return true
@@ -455,6 +447,7 @@ final class DesktopSession: NSObject, NSWindowDelegate {
         sendInput.yield(.releaseAll)
     }
 
+    #if SEEMLESS_INPUT_AUTOMATION   // developer builds only: docs/spikes/real-input-only.md §5
     // MARK: Developer switches (checks without UI automation)
 
     /// `--display-type`: types `script` by sending key events through
@@ -550,6 +543,7 @@ final class DesktopSession: NSObject, NSWindowDelegate {
             try? await Task.sleep(for: .milliseconds(30))
         }
     }
+    #endif
 }
 
 /// Draws the whole scanout, aspect-fit, and forwards input to the session.
@@ -636,26 +630,28 @@ final class DesktopView: NSView {
 
     private func point(_ e: NSEvent) -> CGPoint { convert(e.locationInWindow, from: nil) }
 
-    override func mouseMoved(with e: NSEvent) { input?.pointer(at: point(e)) }
-    override func mouseDragged(with e: NSEvent) { input?.pointer(at: point(e)) }
-    override func rightMouseDragged(with e: NSEvent) { input?.pointer(at: point(e)) }
-    override func otherMouseDragged(with e: NSEvent) { input?.pointer(at: point(e)) }
-    override func mouseDown(with e: NSEvent) { input?.button(0, down: true, at: point(e)) }
-    override func mouseUp(with e: NSEvent) { input?.button(0, down: false, at: point(e)) }
-    override func rightMouseDown(with e: NSEvent) { input?.button(1, down: true, at: point(e)) }
-    override func rightMouseUp(with e: NSEvent) { input?.button(1, down: false, at: point(e)) }
-    override func otherMouseDown(with e: NSEvent) { input?.button(e.buttonNumber, down: true, at: point(e)) }
-    override func otherMouseUp(with e: NSEvent) { input?.button(e.buttonNumber, down: false, at: point(e)) }
+    override func mouseMoved(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.pointer(at: point(e)) }
+    override func mouseDragged(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.pointer(at: point(e)) }
+    override func rightMouseDragged(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.pointer(at: point(e)) }
+    override func otherMouseDragged(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.pointer(at: point(e)) }
+    override func mouseDown(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.button(0, down: true, at: point(e)) }
+    override func mouseUp(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.button(0, down: false, at: point(e)) }
+    override func rightMouseDown(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.button(1, down: true, at: point(e)) }
+    override func rightMouseUp(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.button(1, down: false, at: point(e)) }
+    override func otherMouseDown(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.button(e.buttonNumber, down: true, at: point(e)) }
+    override func otherMouseUp(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.button(e.buttonNumber, down: false, at: point(e)) }
     override func scrollWheel(with e: NSEvent) {
+        guard e.admittedForGuest else { return }
         input?.scroll(deltaX: e.scrollingDeltaX, deltaY: e.scrollingDeltaY, precise: e.hasPreciseScrollingDeltas,
                       newGesture: e.phase == .began || e.phase == .mayBegin)
     }
-    override func keyDown(with e: NSEvent) { if !e.isARepeat { input?.keyDown(code: e.keyCode) } }
-    override func keyUp(with e: NSEvent) { input?.keyUp(code: e.keyCode) }
-    override func flagsChanged(with e: NSEvent) { input?.modifiers(code: e.keyCode, flags: e.modifierFlags) }
+    override func keyDown(with e: NSEvent) { guard e.admittedForGuest else { return }; if !e.isARepeat { input?.keyDown(code: e.keyCode) } }
+    override func keyUp(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.keyUp(code: e.keyCode) }
+    override func flagsChanged(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.modifiers(code: e.keyCode, flags: e.modifierFlags) }
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
         guard e.type == .keyDown, e.modifierFlags.contains(.command), window?.firstResponder === self,
               let input else { return super.performKeyEquivalent(with: e) }
+        guard e.admittedForGuest else { return super.performKeyEquivalent(with: e) }   // never to the guest
         return input.keyEquivalent(e) || super.performKeyEquivalent(with: e)
     }
     override func resignFirstResponder() -> Bool { input?.lostFocus(); return true }

@@ -348,7 +348,7 @@ build_swtpm() {
 build_qemu() {
   done_already qemu && return
   fetch qemu
-  apply_patches qemu   # 0001: ui/seemless display backend (docs/04, D4); 0002: hvf RAS regs (hibernate resume); 0003: virtio-serial close (tools update hang); 0004: nvme model/firmware-rev (physical PC identity)
+  apply_patches qemu   # 0001: ui/seemless display backend (docs/04, D4); 0002: hvf RAS regs (hibernate resume); 0003: virtio-serial close (tools update hang); 0004: nvme model/firmware-rev, 0005: virt x-hypervisor-vendor-id (physical PC identity); 0006: guest input only on the seemless-input monitor, input-barrier off (real input only)
   local s="$SRC/qemu"
   mkdir -p "$s/build"
   ( cd "$s/build"

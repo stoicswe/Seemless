@@ -1,0 +1,153 @@
+From: Seemless contributors
+Subject: [PATCH] monitor, ui: guest input only on Seemless's input channel
+
+Why: the owner requires that only real keyboards and mice reach the VM
+(2026-12-15, docs/spikes/real-input-only.md). Any process of the same user
+could connect to a QMP socket (qmp.sock, ctl.sock) and send
+`input-send-event` or `send-key`, i.e. run an autoclicker or a macro
+straight into the guest, past every check in the app.
+
+What: `input-send-event`, `send-key`, HMP `sendkey` (through
+`human-monitor-command` too), `mouse_move` and `mouse_button` are refused
+unless the current monitor's chardev is labelled "seemless-input". Seemless
+creates that chardev on a socket it passes to QEMU as an inherited file
+descriptor (`-chardev socket,id=seemless-input,fd=0`), so it has no path that
+another process could open. The `input-barrier` object (remote input from a
+Barrier/Synergy server, creatable with `object-add`) always fails.
+Input from QEMU's own UI backends (the Cocoa window, used only by
+developer builds) is not affected.
+
+Upstream: Seemless policy; kept local (CLAUDE.md).
+---
+diff --git a/include/monitor/monitor.h b/include/monitor/monitor.h
+index c3740ec..e6b375d 100644
+--- a/include/monitor/monitor.h
++++ b/include/monitor/monitor.h
+@@ -14,6 +14,11 @@ typedef struct MonitorOptions MonitorOptions;
+ extern QemuOptsList qemu_mon_opts;
+ 
+ Monitor *monitor_cur(void);
++/*
++ * Seemless: true when the current monitor may send guest input (its chardev
++ * is "seemless-input"); otherwise sets errp and returns false.
++ */
++bool monitor_cur_may_send_input(Error **errp);
+ Monitor *monitor_set_cur(Coroutine *co, Monitor *mon);
+ bool monitor_cur_is_qmp(void);
+ 
+diff --git a/monitor/monitor.c b/monitor/monitor.c
+index ae7cf64..0872424 100644
+--- a/monitor/monitor.c
++++ b/monitor/monitor.c
+@@ -73,6 +73,26 @@ static GHashTable *coroutine_mon; /* Maps Coroutine* to Monitor* */
+ MonitorList mon_list;
+ static bool monitor_destroyed;
+ 
++/*
++ * Seemless (docs/spikes/real-input-only.md): guest keyboard and pointer input
++ * is accepted only from the monitor on the chardev labelled "seemless-input",
++ * which Seemless passes to QEMU as an inherited socket with no path on disk.
++ * Every other monitor (the QMP sockets, human-monitor-command) is refused.
++ */
++#define SEEMLESS_INPUT_CHARDEV "seemless-input"
++
++bool monitor_cur_may_send_input(Error **errp)
++{
++    Monitor *mon = monitor_cur();
++    Chardev *chr = mon ? qemu_chr_fe_get_driver(&mon->chr) : NULL;
++
++    if (chr && chr->label && strcmp(chr->label, SEEMLESS_INPUT_CHARDEV) == 0) {
++        return true;
++    }
++    error_setg(errp, "guest input is accepted only on Seemless's input channel");
++    return false;
++}
++
+ Monitor *monitor_cur(void)
+ {
+     Monitor *mon;
+diff --git a/ui/input-barrier.c b/ui/input-barrier.c
+index aad520e..9860e1f 100644
+--- a/ui/input-barrier.c
++++ b/ui/input-barrier.c
+@@ -491,6 +491,10 @@ static void input_barrier_complete(UserCreatable *uc, Error **errp)
+ {
+     InputBarrier *ib = INPUT_BARRIER(uc);
+ 
++    /* Seemless: remote input from a Barrier server is never allowed. */
++    error_setg(errp, "input-barrier is disabled in Seemless");
++    return;
++
+     if (!ib->name) {
+         error_setg(errp, QERR_MISSING_PARAMETER, "name");
+         return;
+diff --git a/ui/input-legacy.c b/ui/input-legacy.c
+index ca4bccb..60128f9 100644
+--- a/ui/input-legacy.c
++++ b/ui/input-legacy.c
+@@ -28,6 +28,7 @@
+ #include "ui/console.h"
+ #include "keymaps.h"
+ #include "ui/input.h"
++#include "monitor/monitor.h"
+ 
+ struct QEMUPutMouseEntry {
+     QEMUPutMouseEvent *qemu_put_mouse_event;
+@@ -90,6 +91,9 @@ void qmp_send_key(KeyValueList *keys, bool has_hold_time, int64_t hold_time,
+     KeyValue **up = NULL;
+     int count = 0;
+ 
++    if (!monitor_cur_may_send_input(errp)) {
++        return;
++    }
+     if (!has_hold_time) {
+         hold_time = 0; /* use default */
+     }
+diff --git a/ui/input.c b/ui/input.c
+index 147e69c..2497b4f 100644
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -4,6 +4,7 @@
+ #include "qapi/qapi-commands-ui.h"
+ #include "trace.h"
+ #include "ui/input.h"
++#include "monitor/monitor.h"
+ #include "ui/console.h"
+ #include "system/replay.h"
+ #include "system/runstate.h"
+@@ -130,6 +131,9 @@ void qmp_input_send_event(const char *device,
+     QemuConsole *con;
+     Error *err = NULL;
+ 
++    if (!monitor_cur_may_send_input(errp)) {
++        return;
++    }
+     con = NULL;
+     if (device) {
+         if (!has_head) {
+diff --git a/ui/ui-hmp-cmds.c b/ui/ui-hmp-cmds.c
+index 6c93d45..26fc4e6 100644
+--- a/ui/ui-hmp-cmds.c
++++ b/ui/ui-hmp-cmds.c
+@@ -35,6 +35,10 @@ void hmp_mouse_move(Monitor *mon, const QDict *qdict)
+     const char *dy_str = qdict_get_str(qdict, "dy_str");
+     const char *dz_str = qdict_get_try_str(qdict, "dz_str");
+ 
++    if (!monitor_cur_may_send_input(NULL)) {
++        monitor_printf(mon, "guest input is accepted only on Seemless's input channel\n");
++        return;
++    }
+     dx = strtol(dx_str, NULL, 0);
+     dy = strtol(dy_str, NULL, 0);
+     qemu_input_queue_rel(NULL, INPUT_AXIS_X, dx);
+@@ -61,6 +65,10 @@ void hmp_mouse_button(Monitor *mon, const QDict *qdict)
+     };
+     int button_state = qdict_get_int(qdict, "button_state");
+ 
++    if (!monitor_cur_may_send_input(NULL)) {
++        monitor_printf(mon, "guest input is accepted only on Seemless's input channel\n");
++        return;
++    }
+     if (mouse_button_state == button_state) {
+         return;
+     }

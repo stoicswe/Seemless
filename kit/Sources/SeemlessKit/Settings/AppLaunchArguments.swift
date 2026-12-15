@@ -34,6 +34,9 @@ public struct AppLaunchArguments: Sendable, Equatable {
         case display(String)
         /// `zen:<vm>`: enter Zen mode.
         case zen(String)
+        /// `start:<vm>`: select the VM and start it as the Start button does
+        /// (checks of what happens at start, e.g. the automatic tools install).
+        case start(String)
 
         public init?(_ text: String) {
             switch text {
@@ -51,6 +54,7 @@ public struct AppLaunchArguments: Sendable, Equatable {
                 case "screenshot": self = .screenshot(vm)
                 case "display": self = .display(vm)
                 case "zen": self = .zen(vm)
+                case "start": self = .start(vm)
                 default: return nil
                 }
             }
@@ -100,6 +104,12 @@ public struct AppLaunchArguments: Sendable, Equatable {
     /// of that name from the VM's Programs grid once it has loaded, as a
     /// click on its tile does (docs/05 "Programs view").
     public var openProgram: String?
+    /// `--capture-window <png>`: after `--capture-after` seconds (default
+    /// 8), the app draws its main window into a PNG there, in process (no
+    /// Screen Recording permission needed; glass may look flatter than on
+    /// screen). For checking layouts without screen access.
+    public var captureWindow: URL?
+    public var captureAfter: Double = 8
     /// `--runner-broker`: started by `seemless-finewine-runner` (WP6.9). The
     /// app opens no library window and does not come forward; the runner
     /// broker (always on) serves the launch.
@@ -123,7 +133,7 @@ public struct AppLaunchArguments: Sendable, Equatable {
         "root", "prefix", "image-assets", "guest-drivers", "drivers-url", "virtio-drivers-url", "screenshot-dir",
         "open", "firstrun-iso", "firstrun-profile",
         "display-type", "display-resize", "display-keys", "display-delay", "display-scale",
-        "zen-bench-out", "open-program",
+        "zen-bench-out", "open-program", "capture-window", "capture-after",
     ]
     static let flags: Set<String> = ["firstrun-go", "display-fullscreen", "display-log", "runner-broker"]
 
@@ -176,6 +186,12 @@ public struct AppLaunchArguments: Sendable, Equatable {
             return URL(filePath: value, directoryHint: .isDirectory, relativeTo: currentDirectory).standardizedFileURL
         }
         switch name {
+        case "capture-window":
+            guard !value.isEmpty, !value.contains("\0") else { return "needs a path" }
+            captureWindow = URL(filePath: value, directoryHint: .notDirectory, relativeTo: currentDirectory).standardizedFileURL
+        case "capture-after":
+            guard let d = Double(value), (0...120).contains(d) else { return "seconds, 0–120" }
+            captureAfter = d
         case "root", "prefix", "image-assets", "guest-drivers", "screenshot-dir", "firstrun-iso", "zen-bench-out":
             guard var url = path() else { return "needs a path" }
             switch name {
@@ -204,6 +220,9 @@ public struct AppLaunchArguments: Sendable, Equatable {
             }
             firstRunProfile = p
         case "display-type":
+            #if !SEEMLESS_INPUT_AUTOMATION
+            return InputAutomation.unavailable("--display-type")
+            #endif
             guard !value.isEmpty, value.utf8.count <= Self.maxDisplayTypeBytes else {
                 return "1–\(Self.maxDisplayTypeBytes) bytes"
             }
@@ -213,6 +232,9 @@ public struct AppLaunchArguments: Sendable, Equatable {
             guard p.count == 2, p.allSatisfy({ $0 >= 1 && $0 <= Self.maxResizePoints }) else { return "WxH in points" }
             displayResize = CGSize(width: p[0], height: p[1])
         case "display-keys":
+            #if !SEEMLESS_INPUT_AUTOMATION
+            return InputAutomation.unavailable("--display-keys")
+            #endif
             guard let k = GuestKeyCombo(rawValue: value) else {
                 return "one of \(GuestKeyCombo.allCases.map(\.rawValue).joined(separator: ", "))"
             }

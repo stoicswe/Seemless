@@ -69,6 +69,16 @@ public actor QMPClient {
         return client
     }
 
+    /// Takes over an already connected socket (an inherited one, or an
+    /// in-process lease from `ZenQMPRelay.openPair`), reads the greeting and
+    /// negotiates capabilities. The client closes `fd`.
+    public static func adopt(fd: Int32, timeout: Duration = .seconds(10)) async throws -> QMPClient {
+        let client = QMPClient(fd: fd)
+        await client.startReading()
+        do { try await client.handshake(timeout: timeout) } catch { await client.close(); throw error }
+        return client
+    }
+
     private func startReading() {
         // Blocking reads run on a dedicated thread, never on the Swift
         // concurrency pool: `FileHandle.bytes` blocks pool threads, and a few

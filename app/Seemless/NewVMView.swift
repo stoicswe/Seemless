@@ -99,14 +99,20 @@ struct NewVMView: View {
                         Label("Windows shows Microsoft’s licence terms when it first starts. You read and accept them yourself in the Windows window; Seemless never accepts them for you.",
                               systemImage: "doc.text")
                             .font(.callout).foregroundStyle(.secondary)
-                        if model.isDownloadingDrivers || model.needsDriverDownload {
-                            Label(model.isDownloadingDrivers ? "Downloading the Windows drivers…"
-                                    : "Windows drivers not downloaded: without them Windows has basic graphics, no network and no Seemless agent.",
+                        if model.isDownloadingDrivers {
+                            Label("Downloading the Windows drivers (3D graphics, network, Seemless agent channel). Create becomes available when they are done.",
+                                  systemImage: "arrow.down.circle")
+                                .foregroundStyle(.secondary)
+                        } else if model.needsDriverDownload {
+                            // Every new VM gets its drivers: no silent build without them.
+                            Label("Seemless needs the Windows drivers before it can install Windows, and could not download them. Check that this Mac is online.",
                                   systemImage: "exclamationmark.triangle")
                                 .foregroundStyle(.orange)
-                            if !model.isDownloadingDrivers, model.needsDriverDownload {
-                                Button("Download the Drivers") { model.downloadGuestDrivers() }
+                            ForEach(model.driverDownloadFailures, id: \.title) { f in
+                                Text("\(f.title): \(f.message)").font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
+                            Button("Try Again") { model.downloadGuestDrivers() }
                         }
                         if model.assets == nil {
                             Label("Install scripts (image/) not found next to the app.", systemImage: "exclamationmark.triangle")
@@ -163,6 +169,13 @@ struct NewVMView: View {
             case .newVMAutomatic: mode = .automatic
             case .newVMAbout: mode = .automatic; showingAbout = true
             default: break
+            }
+        }
+        .onChange(of: mode) { _, new in
+            // The drivers download as soon as an automatic install is
+            // chosen, so Create is ready by the time the ISO is.
+            if new == .automatic, model.needsDriverDownload, !model.isDownloadingDrivers, model.driverDownloadFailures.isEmpty {
+                model.downloadGuestDrivers()
             }
         }
     }
@@ -253,6 +266,7 @@ struct NewVMView: View {
         guard !creating, model.item(config.name) == nil, problems.isEmpty, missingChoices.isEmpty else { return false }
         switch mode {
         case .automatic: return iso != nil && selectedImage?.isSupported == true && model.assets != nil
+            && !model.isDownloadingDrivers && !model.needsDriverDownload
         case .manual: return !inspecting
         case nil: return false
         }

@@ -18,6 +18,8 @@ struct ProgramsState {
     /// The program being started (its key).
     var launching: String?
     var agentVersion = ""
+    /// `GuestInfo.os_build`, e.g. "10.0.26300.9457" (header chip).
+    var osBuild = ""
     /// Filter, sort and recent use (`vms/<name>/programs.json`), once read.
     var preferences: ProgramPreferences?
 }
@@ -51,6 +53,36 @@ extension AppModel {
         do { try p.save(manager.store.files(for: name)) } catch {
             NSLog("Seemless %@: can't save programs.json: %@", name, String(describing: error))
         }
+    }
+
+    /// The page's tab (`vms/<name>/page.json`; Programs until changed).
+    func pageTab(_ name: String) -> VMPageTab {
+        if let t = pageTabs[name] { return t }
+        guard let manager else { return .programs }
+        return VMPagePreferences.load(manager.store.files(for: name)).tab
+    }
+
+    func setPageTab(_ name: String, _ tab: VMPageTab) {
+        pageTabs[name] = tab
+        guard let manager else { return }
+        do { try VMPagePreferences(tab: tab).save(manager.store.files(for: name)) } catch {
+            NSLog("Seemless %@: can't save page.json: %@", name, String(describing: error))
+        }
+    }
+
+    /// Edition and build from `image-build.json`, read once per VM.
+    func imageSummary(_ name: String) -> ImageBuildSummary? {
+        if let cached = imageSummaries[name] { return cached }
+        let summary = manager.flatMap { ImageBuildSummary.load($0.store.files(for: name)) }
+        imageSummaries[name] = .some(summary)
+        return summary
+    }
+
+    /// Bytes the VM's disk image takes on the Mac.
+    func diskBytes(_ name: String) -> Int64? {
+        guard let manager else { return nil }
+        let v = try? manager.store.files(for: name).systemDisk.resourceValues(forKeys: [.totalFileAllocatedSizeKey])
+        return v?.totalFileAllocatedSize.map(Int64.init)
     }
 
     /// Runs `work` after the VM's earlier program work has finished.
@@ -108,10 +140,11 @@ extension AppModel {
                 try await withProgramAgent(name) { client, _ in
                     let (list, rejected) = try await GuestPrograms.list(client)
                     if rejected > 0 { NSLog("Seemless %@: %d programs rejected by validation", name, rejected) }
-                    let version = (try? await client.guestInfo())?.agentVersion ?? ""
+                    let info = try? await client.guestInfo()
                     var state = programs[name] ?? ProgramsState()
                     state.programs = list
-                    state.agentVersion = version
+                    state.agentVersion = info?.agentVersion ?? ""
+                    state.osBuild = info?.osBuild ?? ""
                     state.phase = .loaded
                     for p in list where p.iconID != 0 && state.icons[p.iconID] == nil {
                         if let data = cache.load(p.iconID), let image = NSImage(data: data) { state.icons[p.iconID] = image }

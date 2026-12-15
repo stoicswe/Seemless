@@ -139,10 +139,11 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     private(set) var framesSeen = 0
 
     enum StartError: Error, CustomStringConvertible {
-        case noMetal, noFrame
+        case noMetal, noFrame, noInput
         var description: String {
             switch self {
             case .noMetal: "Metal is not available"
+            case .noInput: "no keyboard and mouse connection to the VM"
             case .noFrame: "the VM's display is not exported. Start it with “Start without Window” (exported display)."
             }
         }
@@ -156,7 +157,11 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         /// Only windows of this `app_key` become Mac windows. The model still
         /// holds every window (the guest stack needs them).
         var showOnly: String?
-        /// QMP socket for input (a host's relay); nil: the VM's input monitor.
+        /// Guest input from `VMManager.guestInput` (single-process Zen); the
+        /// session closes it when it ends.
+        var input: QMPClient?
+        /// A per-app host's input socket (the broker's relay, which serves
+        /// only this host process).
         var qmpSocket: URL?
         /// Ask the guest for a display the size of the Mac screen.
         var drivesDisplaySize = true
@@ -195,12 +200,17 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
             throw StartError.noFrame
         }
         guard let renderer = ZenRenderer(display: display) else { display.close(); throw StartError.noMetal }
-        // Zen holds its QMP connection for as long as it runs, so it uses its
-        // own monitor; a VM started before input.sock existed only has ctl.sock.
-        let qmpSocket = options.qmpSocket ?? (FileManager.default.fileExists(atPath: run.inputSocket.path(percentEncoded: false))
-            ? run.inputSocket : run.controlSocket)
+        // Guest input goes only through the VM owner's input channel
+        // (docs/spikes/real-input-only.md §4): a lease, or a host's relay.
         let qmp: QMPClient
-        do { qmp = try await QMPClient.connect(socket: qmpSocket, timeout: .seconds(5)) } catch { display.close(); throw error }
+        if let lease = options.input {
+            qmp = lease
+        } else if let socket = options.qmpSocket {
+            do { qmp = try await QMPClient.connect(socket: socket, timeout: .seconds(5)) } catch { display.close(); throw error }
+        } else {
+            display.close()
+            throw StartError.noInput
+        }
         let agent: AgentClient
         do {
             agent = try await AgentClient.connect(
@@ -1158,6 +1168,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         sendInput.yield(.releaseAll)
     }
 
+    #if SEEMLESS_INPUT_AUTOMATION   // developer builds only: docs/spikes/real-input-only.md §5
     // MARK: Developer switch (checks without UI automation)
 
     /// Settings ▸ Developer ▸ Zen test script (`DeveloperSettings.zenTestScript`): drives Zen windows with synthetic events sent
@@ -1226,4 +1237,5 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         for (i, c) in "0123456789".enumerated() { m[c] = digits[i] }
         return m
     }()
+    #endif
 }

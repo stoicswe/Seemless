@@ -23,7 +23,7 @@
 # reads keys or passwords (codesign asks the keychain). SEEMLESS_SIGN_KEYCHAIN
 # points codesign at another keychain (tests only).
 #
-# Prints "sign: kind=<adhoc|self-signed|developer-id>" for package-release.sh.
+# Prints "sign: kind=<adhoc|self-signed|apple-development|developer-id>" for package-release.sh.
 #
 # Order (inside-out): Frameworks/*.dylib, then Helpers/* (QEMU with
 # app/Entitlements/qemu.entitlements), then the bundle itself.
@@ -46,8 +46,13 @@ else
   cp "$probe" "$tmp/probe.dylib"
   codesign "${flags[@]}" --sign "$identity" "$tmp/probe.dylib" 2>"$tmp/probe.err" \
     || { cat "$tmp/probe.err" >&2; echo "sign: cannot sign with \"$identity\"" >&2; exit 1; }
-  team="$(codesign -dv "$tmp/probe.dylib" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
-  if [[ -n "$team" && "$team" != "not set" ]]; then kind=developer-id; else kind=self-signed; fi
+  info="$(codesign -dvv "$tmp/probe.dylib" 2>&1)"
+  team="$(sed -n 's/^TeamIdentifier=//p' <<<"$info")"
+  # A Team ID alone is not Developer ID: Apple Development certificates
+  # carry one too, but cannot be notarized or run elsewhere unprompted.
+  if grep -q '^Authority=Developer ID Application' <<<"$info"; then kind=developer-id
+  elif [[ -n "$team" && "$team" != "not set" ]]; then kind=apple-development
+  else kind=self-signed; fi
 fi
 if [[ $kind == adhoc ]]; then echo "sign: kind=adhoc"; else echo "sign: kind=$kind identity=$identity"; fi
 

@@ -34,6 +34,16 @@ change that. The setting's description in the app and CLI says so
   small QEMU patch (`patches/qemu/0004`, hw/nvme only). Kit asks the QEMU
   binary whether it has the patch (`HostStack.qemuFeatures`), so a stack
   without it still starts; the disk then keeps "QEMU NVMe Ctrl".
+- **Hypervisor flag** (added later on 2026-12-14): Windows on arm64 reports
+  "Virtual machine: Yes" (Task Manager), `HypervisorPresent = True` and
+  "A hypervisor has been detected" because QEMU writes `QEMU` into the
+  FADT's Hypervisor Vendor Identity field. A second small patch
+  (`patches/qemu/0005`, hw/arm/virt + hw/acpi) adds
+  `virt,x-hypervisor-vendor-id=`; with the option on, kit leaves the field
+  empty when the binary has the patch (`HostStack.qemuFeatures`,
+  `-machine virt,help`), and wp42 then reports `HypervisorPresent = False`
+  ("Hypervisor flag" below). It hides the flag only: the VM is still easy to
+  tell from the devices, firmware and timing.
 - `seemlessctl vm probe-identity --out x.txt` boots a stopped VM, runs a
   read-only PowerShell probe in the guest (WMI, registry, raw ACPI/SMBIOS
   headers, PnP devices, services, systeminfo), powers it off and lists the
@@ -98,7 +108,7 @@ shipped option.
 | Signal | Value | Changed? | Notes |
 |--------|-------|----------|-------|
 | CPU identity | `-cpu host`: Apple's MIDR (implementer `0x61`), Windows names it from SMBIOS type 4 (now the real chip name) | Partly (name only) | The MIDR is the real CPU; an Apple CPU in a Windows PC is itself unusual. Not changeable under HVF |
-| Hypervisor present (`Win32_ComputerSystem.HypervisorPresent`, systeminfo "A hypervisor has been detected") | See "Guest check" | No | On arm64 there is no CPUID hypervisor bit; Windows detects Hyper-V through its own hypercall interface, which QEMU+HVF does not offer. No Hyper-V enlightenments are used on `virt` |
+| Hypervisor present (`Win32_ComputerSystem.HypervisorPresent`, systeminfo "A hypervisor has been detected") | True (also Task Manager's "Virtual machine: Yes", "Virtual processors"); FADT Hypervisor Vendor Identity `QEMU` | **Yes**, with `patches/qemu/0005` | On arm64 there is no CPUID hypervisor bit. Windows reads the FADT's Hypervisor Vendor Identity (ACPI 6.0+, offset 268), which QEMU hardcodes to `QEMU`; empty, Windows reports False with PSCI still over HVC (FADT ARM boot flags `0x0003`). Patch 0005: `virt,x-hypervisor-vendor-id=` | None seen; no Hyper-V enlightenments are used on `virt` either way |
 | `virt` machine model | GICv3, PL031 RTC, PL061 GPIO, fw_cfg, virtio-mmio slots in the DSDT | No | Inherent; real ARM laptops use vendor ACPI tables and different devices |
 | Timing | vCPU exits under HVF are slow; generic timer is the host's | No | Not changeable; timing-based checks will see a VM |
 | Device set | No battery, no embedded controller, no sensors, no camera, no Wi-Fi/Bluetooth | No | Adding fake devices would mislead the software being tested |
@@ -162,15 +172,15 @@ needs one boot to settle, and Windows booted from it without trouble.
 | System disk (`Win32_DiskDrive`, `Get-PhysicalDisk`) | `QEMU NVMe Ctrl`, serial `seemless0`, firmware `10.0.12` | `Contoso NVMe SSD`, `B22404C8CEE0C2D3`, `41A0` |
 | ACPI table headers (FACP, APIC, DSDT, MCFG, IORT, PPTT, GTDT, SPCR, DBG2, TPM2) | oem `BOCHS `, table `BXPC    `, creator `BXPC` | oem `CONTOS`, table `CB14A1  `, creator `BXPC` |
 | systeminfo System Manufacturer / Model / BIOS | `QEMU` / `QEMU Virtual Machine` / `EFI Development Kit II / OVMF 0.0.0, 2/6/2015` | `Contoso` / `Contoso Book 14` / `Contoso 1.4.2, 9/18/2026` |
-| `HypervisorPresent`, systeminfo "A hypervisor has been detected" | True | **True** (unchanged) |
+| `HypervisorPresent`, systeminfo "A hypervisor has been detected" | True | True in this run; **False** with patch 0005 (see "Hypervisor flag") |
 | Lines naming a VM (`probe-identity` summary) | 62 | 31 |
 
 ### What still shows a VM (after)
 
-- **Hypervisor present:** `Win32_ComputerSystem.HypervisorPresent = True`
-  and systeminfo's Hyper-V line. Not from SMBIOS (the VM bit is clear and
-  it stays True). Windows on arm64 gets it from the platform; not
-  changeable from QEMU's command line, and nothing in this option tries.
+- **Hypervisor present** in this run (before 0005):
+  `Win32_ComputerSystem.HypervisorPresent = True` and systeminfo's
+  Hyper-V line. Not from SMBIOS (the VM bit is clear and it stays True);
+  it came from the FADT, fixed by 0005 (next section).
 - **virtio devices and their signed drivers:** "Red Hat VirtIO Ethernet
   Adapter" (`PCI\VEN_1AF4&DEV_1000`), "VirtIO Serial Driver"
   (`VEN_1AF4&DEV_1003`), Manufacturer "Red Hat, Inc.". The graphics adapter
@@ -197,6 +207,27 @@ needs one boot to settle, and Windows booted from it without trouble.
 
 Not checked: Windows activation state after the change (wp42 was put back
 from the snapshot).
+
+### Hypervisor flag (patch 0005)
+
+The owner's Task Manager showed "Virtual machine: Yes" with the option on.
+Since the SMBIOS VM bit was already clear, the remaining sources on `virt`
+were the FADT (Hypervisor Vendor Identity `QEMU`, PSCI over HVC) and the
+missing EL2. A private QEMU with a `virt` property for the FADT field
+(and, as a fallback, an SMC PSCI conduit, which was not needed and is not
+in the patch) was tried on wp42 with the laptop identity on; the probe now
+also prints the FADT's ARM boot flags and hypervisor vendor:
+
+| Run | FADT hypervisor vendor | PSCI | `HypervisorPresent` | systeminfo |
+|-----|------------------------|------|---------------------|------------|
+| Before 0005 (identity on) | `QEMU` | HVC | True | "A hypervisor has been detected" |
+| 0005, `x-hypervisor-vendor-id=` (wrapper) | empty | HVC | **False** | Hyper-V Requirements list ("VM Monitor Mode Extensions: No", "Virtualization Enabled In Firmware: No") |
+| 0005 through kit's feature probe (no wrapper) | empty | HVC | **False** | Hyper-V Requirements list (same) |
+
+Task Manager's field was not looked at by eye in the VM; it shows the same
+kernel flag (`HypervisorPresent`). Windows booted normally both times, and
+nothing in the probe changed besides these lines. wp42 was put back to the
+`pre-identity` snapshot afterwards.
 
 ## Follow-ups (not done)
 

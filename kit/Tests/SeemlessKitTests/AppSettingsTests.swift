@@ -34,7 +34,7 @@ import Testing
             ("welcome", .welcome), ("welcome-setup", .welcomeSetup), ("new-vm", .newVM),
             ("new-vm-automatic", .newVMAutomatic), ("new-vm-about", .newVMAbout),
             ("select:win", .select("win")), ("screenshot:win", .screenshot("win")),
-            ("display:my vm", .display("my vm")), ("zen:win", .zen("win")),
+            ("display:my vm", .display("my vm")), ("zen:win", .zen("win")), ("start:Windows 11", .start("Windows 11")),
             ("select:", nil), ("zen:a/b", nil), ("bogus", nil), ("open:win", nil),
         ]
         for (text, want) in cases {

@@ -15,6 +15,7 @@
 //! [`windows::Desktop`].
 
 pub mod icon;
+pub mod input_guard;
 pub mod notifications;
 pub mod process;
 pub mod programs;
@@ -23,6 +24,8 @@ pub mod windows;
 pub mod win;
 #[cfg(windows)]
 pub mod win_icon;
+#[cfg(windows)]
+pub mod win_input_guard;
 #[cfg(windows)]
 pub mod win_notify;
 #[cfg(windows)]

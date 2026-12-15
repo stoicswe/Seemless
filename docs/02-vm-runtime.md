@@ -88,7 +88,8 @@ qemu-system-aarch64
   -rtc base=localtime
   -qmp unix:<run>/qmp.sock,server=on,wait=off       # owner (VMProcess)
   -qmp unix:<run>/ctl.sock,server=on,wait=off       # other controllers (VMRemote)
-  -qmp unix:<run>/input.sock,server=on,wait=off     # Zen mode guest input
+  -chardev socket,id=seemless-input,fd=0            # guest input: stdin is a socketpair end VMProcess holds
+  -mon chardev=seemless-input,mode=control          #   (patch 0006: input only here; docs/spikes/real-input-only.md)
   -S                                                    # start paused; app sends `cont`
 ```
 
@@ -132,7 +133,7 @@ VM runs, grows the disk when `diskSizeGiB` rises and refuses to shrink it.
 | Firmware menu wait | 0–30 s (default 0) | `-boot menu=on,splash-time=<ms>`; shows edk2's "Start boot option" countdown (checked by screendump, 2026-11-23) |
 | TPM 2.0 | on (default) / off | off drops the TPM devices and swtpm is not started (`RunningVM.swtpmPID` = 0) |
 | Attached media | ISOs (USB CD-ROM) and raw images (USB disk), absolute paths | persisted drives `m0`, `m1`… come before per-launch drives |
-| Present as a physical PC | off (default) / on, profile `laptop`/`desktop`, optional manufacturer, model, NIC OUI (`HardwareIdentity`, docs/spikes/vm-identity.md) | `-smbios type=1,2,4,17` + `-smbios file=` for types 0 and 3 (written into the run directory), `-machine virt,x-oem-id=…,x-oem-table-id=…`, `nvme,serial=…` and, when QEMU has `patches/qemu/0004`, `model=…,firmware-rev=…`; MAC with the OUI. Serials and UUID come from a per-VM seed. May trigger Windows reactivation |
+| Present as a physical PC | off (default) / on, profile `laptop`/`desktop`, optional manufacturer, model, NIC OUI (`HardwareIdentity`, docs/spikes/vm-identity.md) | `-smbios type=1,2,4,17` + `-smbios file=` for types 0 and 3 (written into the run directory), `-machine virt,x-oem-id=…,x-oem-table-id=…`, `nvme,serial=…` and, when QEMU has `patches/qemu/0004`, `model=…,firmware-rev=…`; with `patches/qemu/0005`, `virt,x-hypervisor-vendor-id=` (Windows then reports no hypervisor); MAC with the OUI. Serials and UUID come from a per-VM seed. May trigger Windows reactivation |
 | Shared folders | later (S7) | |
 
 Per-launch only (`LaunchOptions.bootKeys`): **firmware setup** presses Escape
@@ -239,8 +240,14 @@ events (`SHUTDOWN`, `STOP`, `RESUME`, ...). Lessons from building it:
 - **Three QMP monitors.** QEMU serves one client per monitor, so the owner
   (`VMProcess`) uses `qmp.sock` and every other controller (`VMRemote`, a
   second `seemlessctl`) uses `ctl.sock` for short connections. Zen mode
-  sends input for as long as it runs, so it has its own `input.sock`
-  (2026-11-24: holding `ctl.sock` locked `vm stop` and the app out).
+  sends input for as long as it runs, so it has its own monitor
+  (2026-11-24: holding `ctl.sock` locked `vm stop` and the app out). Since
+  2026-12-15 that monitor is `seemless-input`, inherited as QEMU's stdin
+  (no path on disk), and QEMU patch 0006 refuses guest input
+  (`input-send-event`, `send-key`, HMP `sendkey`/`mouse_*`, `input-barrier`)
+  on every other monitor. `VMProcess.openGuestInput()` hands out
+  in-process leases; `VMManager.guestInput` refuses VMs the app did not
+  start. Real peripherals only: docs/spikes/real-input-only.md.
 - **Never block the Swift concurrency pool on a socket.** `FileHandle.bytes`
   does, and a handful of idle connections then starve all other tasks. Socket
   reads run on a dedicated thread (`LineReader`).
@@ -258,6 +265,7 @@ Keep each as an independent, minimal patch file with a header explaining why.
 | Cursor shape/visibility/hotspot events ✅ (in `0001`: CURSOR, MOUSE) | Host draws the real Mac cursor; needed for seamless and game-mode capture detection | M3 |
 | virtio-serial: give a throttled port's buffer back on close ✅ (`patches/qemu/0003`) | A guest write that raced a host disconnect was detached, never completed: the agent hung after `tools update` until a VM reset (docs/06 "Tools update hang") | M4 |
 | nvme `model` / `firmware-rev` properties ✅ (`patches/qemu/0004`) | "Present as a physical PC": the disk's name instead of "QEMU NVMe Ctrl". Kit uses them only when the binary has them (`HostStack.qemuFeatures`, `-device nvme,help`) | M4 |
+| virt `x-hypervisor-vendor-id` property ✅ (`patches/qemu/0005`) | "Present as a physical PC": an empty FADT Hypervisor Vendor Identity, so Windows on arm64 stops reporting a hypervisor ("Virtual machine: Yes"). Kit uses it only when the binary has it (`-machine virt,help`) | M4 |
 | vCPU thread QoS | Set `QOS_CLASS_USER_INTERACTIVE` on vCPU threads | M7 |
 | Emulated Xbox 360 USB controller (`usb-xinput`) | Windows binds its inbox XUSB driver; host feeds it from GameController.framework | M7 |
 

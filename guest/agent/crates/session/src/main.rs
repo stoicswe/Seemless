@@ -51,6 +51,12 @@ fn main() {
     if let Err(e) = session::win::spawn_sink_window() {
         log(&format!("no focus sink window ({e}): Deactivate will fail"));
     }
+    // Real input only (docs/spikes/real-input-only.md §7): injected keyboard
+    // and mouse events (SendInput, macro tools, autoclickers) are dropped.
+    match session::win_input_guard::spawn(log) {
+        Ok(()) => log("real input: injected keyboard and mouse input is dropped"),
+        Err(e) => log(&format!("real input: could not install the input hooks ({e}): injected input is NOT blocked")),
+    }
     let atlas = match capture::win::spawn(tx.clone(), Msg::Atlas) {
         Ok(h) => Some(h),
         Err(e) => {

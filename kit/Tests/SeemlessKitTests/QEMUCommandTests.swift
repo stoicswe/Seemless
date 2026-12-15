@@ -56,7 +56,8 @@ import Testing
         -serial file:/r/serial.log
         -qmp unix:/r/qmp.sock,server=on,wait=off
         -qmp unix:/r/ctl.sock,server=on,wait=off
-        -qmp unix:/r/input.sock,server=on,wait=off
+        -chardev socket,id=seemless-input,fd=0
+        -mon chardev=seemless-input,mode=control
         -S
         """
         #expect(Self.render(command().arguments) == expected)

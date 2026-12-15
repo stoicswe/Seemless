@@ -287,8 +287,9 @@ D-Bus cannot carry Mach ports). Note: `docs/spikes/S3-display-export.md`.
   answer our request) reshapes the window to it. "Resize Windows with the
   Window" off restores the old scale-only behaviour. Measured on the P2 VM:
   a 1280×720-point window → guest 1280×720; Retina full screen → 3024×1898.
-  Input is QMP `input-send-event` on `input.sock`, as Zen, so Zen and the
-  desktop window are never open together for one VM.
+  Input is QMP `input-send-event` on the VM's `seemless-input` channel, as
+  Zen, so Zen and the desktop window are never open together for one VM.
+  Every event passes the real-input gate first (docs/spikes/real-input-only.md).
 - Seamless mode: each window view samples a sub-rect of the atlas texture
   (05). Present with `CAMetalLayer.presentsWithTransaction = false`,
   `displaySyncEnabled` on by default.

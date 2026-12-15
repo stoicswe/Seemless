@@ -3,18 +3,22 @@ import SwiftUI
 
 /// Edits a copy of the config; saving goes through `VMManager.update`,
 /// which grows the disk if needed. Read-only while the VM runs.
+/// `embedded`: the VM page's Settings tab (Revert instead of Cancel, no
+/// fixed size, the page's backdrop shows through).
 struct VMSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let original: VMConfig
     let locked: Bool
+    var embedded = false
     @State private var config: VMConfig
     @State private var saving = false
     @State private var systemSounds: Bool
 
-    init(original: VMConfig, locked: Bool) {
+    init(original: VMConfig, locked: Bool, embedded: Bool = false) {
         self.original = original
         self.locked = locked
+        self.embedded = embedded
         _config = State(initialValue: original)
         _systemSounds = State(initialValue: original.systemSounds)
     }
@@ -104,6 +108,7 @@ struct VMSettingsView: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(embedded ? .hidden : .automatic)
 
             HStack {
                 if config.diskSizeGiB > original.diskSizeGiB {
@@ -112,14 +117,22 @@ struct VMSettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                if embedded {
+                    Button("Revert") {
+                        config = original
+                        systemSounds = original.systemSounds
+                    }
+                    .disabled(locked || saving || (config == original && systemSounds == original.systemSounds))
+                } else {
+                    Button("Cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
                 Button("Save") {
                     saving = true
                     Task {
                         var c = config
                         c.systemSounds = systemSounds
-                        if await model.save(c) { dismiss() }
+                        if await model.save(c), !embedded { dismiss() }
                         saving = false
                     }
                 }
@@ -129,8 +142,9 @@ struct VMSettingsView: View {
             }
             .padding(16)
         }
-        .frame(width: 520, height: 640)
-        .navigationTitle("\(original.name) Settings")
+        .frame(width: embedded ? nil : 520, height: embedded ? nil : 640)
+        .frame(maxWidth: embedded ? 720 : nil)
+        .navigationTitle(embedded ? original.name : "\(original.name) Settings")
     }
 }
 

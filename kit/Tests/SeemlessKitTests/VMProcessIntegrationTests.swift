@@ -76,6 +76,45 @@ struct VMProcessIntegrationTests {
         #expect(logs.contains { $0.hasPrefix("qemu-") }, "QEMU log archived")
     }
 
+    /// Real peripherals only (docs/spikes/real-input-only.md §4): guest input
+    /// goes through the owner's inherited channel; with patches/qemu/0006
+    /// every other monitor refuses it.
+    @Test func guestInputOnlyOnTheOwnersChannel() async throws {
+        let f = try await fixture(); defer { f.remove() }
+        let vm = f.process()
+        try await vm.start()
+        let patched = (try? Data(contentsOf: builtStack!.qemu))
+            .map { $0.range(of: Data("accepted only on Seemless's input channel".utf8)) != nil } ?? false
+        #expect(await vm.inputLocked == patched)
+        #expect(!FileManager.default.fileExists(atPath: f.run.appending(path: "input.sock").path(percentEncoded: false)))
+
+        // The owner's lease takes input and nothing else.
+        let lease = try await vm.openGuestInput()
+        let key = GuestInputEvent.key(qcode: "shift", down: true).qmp + GuestInputEvent.key(qcode: "shift", down: false).qmp
+        _ = try await lease.execute("input-send-event", arguments: ["events": .array(key)])
+        await #expect(throws: QMPError.self) { try await lease.execute("query-status") }
+        await #expect(throws: QMPError.self) { try await lease.execute("send-key", arguments: ["keys": .array([])]) }
+        await lease.close()
+
+        // Another process's way in: the control socket.
+        let other = try await VMRemote.attach(f.files)!.connect()
+        defer { Task { await other.close() } }
+        if patched {
+            await #expect(throws: QMPError.self) { try await other.execute("input-send-event", arguments: ["events": .array(key)]) }
+            await #expect(throws: QMPError.self) {
+                try await other.execute("send-key", arguments: ["keys": .array([.object(["type": "qcode", "data": "a"])])])
+            }
+            let hmp = try await other.execute("human-monitor-command", arguments: ["command-line": "sendkey a"])
+            #expect(hmp.stringValue?.contains("input channel") == true)
+            let move = try await other.execute("human-monitor-command", arguments: ["command-line": "mouse_move 10 10"])
+            #expect(move.stringValue?.contains("input channel") == true)
+            await #expect(throws: QMPError.self) {
+                try await other.execute("object-add", arguments: ["qom-type": "input-barrier", "id": "b0", "name": "x"])
+            }
+        }
+        _ = await vm.stop(graceful: .zero)
+    }
+
     @Test func secondStartWhileRunningIsRefused() async throws {
         let f = try await fixture(); defer { f.remove() }
         let first = f.process()

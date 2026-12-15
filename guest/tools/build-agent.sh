@@ -49,7 +49,7 @@ if (( MSVC )); then
   export XWIN_ARCH="${XWIN_ARCH:-aarch64}"
   # Homebrew's LLVM provides clang-cl, lld-link and llvm-lib for cargo-xwin.
   if [[ -d /opt/homebrew/opt/llvm/bin ]]; then export PATH="/opt/homebrew/opt/llvm/bin:$PATH"; fi
-  (cd guest/agent && "$CARGO" xwin build --target "$TARGET" --release -p svc -p session)
+  (cd guest/agent && "$CARGO" xwin build --target "$TARGET" --release -p svc -p session -p tools-setup)
 else
   TARGET=aarch64-pc-windows-gnullvm
   source "$ROOT/scripts/lib/llvm-mingw.sh"
@@ -69,7 +69,7 @@ else
   export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER="$LLVM_MINGW_DIR/bin/aarch64-w64-mingw32-clang"
   export CC_aarch64_pc_windows_gnullvm="$LLVM_MINGW_DIR/bin/aarch64-w64-mingw32-clang"
   export AR_aarch64_pc_windows_gnullvm="$LLVM_MINGW_DIR/bin/llvm-ar"
-  (cd guest/agent && "$CARGO" build --target "$TARGET" --release -p svc -p session)
+  (cd guest/agent && "$CARGO" build --target "$TARGET" --release -p svc -p session -p tools-setup)
 fi
 
 BIN="$ROOT/guest/agent/target/$TARGET/release"
@@ -83,7 +83,7 @@ if [[ -z "$OBJDUMP" ]]; then
   exit 1
 fi
 SYSTEM_DLLS='^(api-ms-win-[a-z0-9-]+|kernel32|kernelbase|ntdll|user32|gdi32|advapi32|ws2_32|userenv|bcrypt|bcryptprimitives|secur32|shell32|shlwapi|ole32|oleaut32|combase|dwmapi|d3d11|dxgi|shcore|uxtheme|wtsapi32|powrprof|crypt32|rpcrt4|ucrtbase|synchronization|iphlpapi|imm32|version|winmm|setupapi|cfgmgr32|netapi32|propsys|windowscodecs)\.dll$'
-for exe in seemless-agent-svc.exe seemless-agent.exe; do
+for exe in seemless-agent-svc.exe seemless-agent.exe seemless-tools-setup.exe; do
   bad="$("$OBJDUMP" -p "$BIN/$exe" | sed -n 's/^ *DLL Name: //p' | grep -viE "$SYSTEM_DLLS" || true)"
   if [[ -n "$bad" ]]; then
     echo "error: $exe imports DLLs that are not part of Windows: $bad" >&2
@@ -92,7 +92,10 @@ for exe in seemless-agent-svc.exe seemless-agent.exe; do
 done
 
 mkdir -p "$OUT"
-cp "$BIN/seemless-agent-svc.exe" "$BIN/seemless-agent.exe" "$OUT/"
+# seemless-tools-setup.exe installs the tools CD in a VM that has no agent
+# yet (docs/06 "Installing tools without an agent"); install.cmd does not
+# copy it into Program Files.
+cp "$BIN/seemless-agent-svc.exe" "$BIN/seemless-agent.exe" "$BIN/seemless-tools-setup.exe" "$OUT/"
 # cmd.exe wants CRLF; the repo keeps LF (as image/winpe does).
 for f in install.cmd uninstall.cmd; do
   perl -pe 's/\r?\n/\r\n/' "guest/tools/agent/$f" > "$OUT/$f"

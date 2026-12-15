@@ -17,40 +17,20 @@ struct ProgramsGrid: View {
 
     var body: some View {
         let state = model.programsState(name)
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             if running && !agentOff && !state.programs.isEmpty { title(state) }
             content(state)
         }
-        // Load when the VM runs, again when Zen connects or leaves (the
-        // agent connection changes), and retry until the agent answers.
-        .task(id: "\(running) \(model.isInZen(name))") {
-            guard running, !agentOff else { return }
-            model.loadPrograms(name)
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                switch model.programsState(name).phase {
-                case .loaded:
-                    model.runOpenProgram(name)
-                    return
-                case .failed:
-                    try? await Task.sleep(for: .seconds(8))
-                    model.loadPrograms(name)
-                default:
-                    continue
-                }
-            }
-        }
     }
 
-    /// "Programs", then subtle counts: "21 of 47".
+    /// One quiet line over the grid (the tab already says Programs):
+    /// "Apps · 21 of 47".
     private func title(_ state: ProgramsState) -> some View {
         let prefs = model.programPreferences(name)
         let shown = GuestPrograms.view(state.programs, filter: prefs.filter, sort: prefs.sort, query: query, usage: prefs.usage)
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(prefs.filter == .apps ? "Programs" : prefs.filter.title)
-                .font(.title3.weight(.semibold))
-            Text(query.isEmpty ? "\(shown.count) of \(state.programs.count)" : "\(shown.count) found")
-                .font(.callout)
+            Text(query.isEmpty ? "\(prefs.filter.title) · \(shown.count) of \(state.programs.count)" : "\(shown.count) found")
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
             if state.phase == .loading {
@@ -101,8 +81,8 @@ struct ProgramsGrid: View {
                 }
             }
         } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96, maximum: 120), spacing: 4, alignment: .top)],
-                      alignment: .leading, spacing: 10) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 78, maximum: 92), spacing: 6, alignment: .top)],
+                      alignment: .leading, spacing: 8) {
                 ForEach(shown) { p in
                     ProgramTile(program: p, icon: state.icons[p.iconID],
                                 launching: state.launching == p.key,
@@ -158,7 +138,7 @@ private struct ProgramTile: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 6) {
+            VStack(spacing: 5) {
                 ZStack {
                     if let icon {
                         Image(nsImage: icon)
@@ -167,10 +147,10 @@ private struct ProgramTile: View {
                             .aspectRatio(contentMode: .fit)
                     } else {
                         Text(program.name.first.map { String($0).uppercased() } ?? "?")
-                            .font(.system(size: 24, weight: .medium, design: .rounded))
+                            .font(.system(size: 19, weight: .medium, design: .rounded))
                             .foregroundStyle(.white)
-                            .frame(width: 52, height: 52)
-                            .background(Color.secondary.opacity(0.5).gradient, in: .rect(cornerRadius: 12))
+                            .frame(width: 40, height: 40)
+                            .background(Color.secondary.opacity(0.5).gradient, in: .rect(cornerRadius: 10))
                     }
                     if launching {
                         ProgressView().controlSize(.small)
@@ -178,7 +158,7 @@ private struct ProgramTile: View {
                             .background(.regularMaterial, in: .circle)
                     }
                 }
-                .frame(width: 60, height: 60)
+                .frame(width: 48, height: 48)
                 Text(program.name)
                     .font(.subheadline)
                     .multilineTextAlignment(.center)
@@ -187,7 +167,7 @@ private struct ProgramTile: View {
                     .frame(maxWidth: .infinity, alignment: .top)
             }
             .padding(.horizontal, 4)
-            .padding(.vertical, 8)
+            .padding(.vertical, 7)
             .frame(maxWidth: .infinity)
             .background(.primary.opacity(hovering && !disabled ? 0.07 : 0), in: .rect(cornerRadius: 10))
             .contentShape(.rect(cornerRadius: 10))
@@ -229,5 +209,37 @@ private struct Placeholder<Actions: View>: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 56)
+    }
+}
+
+/// Loads the VM's programs (and agent version, Windows build) while it
+/// runs, whatever tab is shown: the header chips use them too. Again when
+/// Zen connects or leaves (the agent connection changes); retried until
+/// the agent answers.
+struct LoadPrograms: ViewModifier {
+    @Environment(AppModel.self) private var model
+    var item: AppModel.Item
+
+    private var name: String { item.id }
+    private var running: Bool { item.status.state == .running }
+
+    func body(content: Content) -> some View {
+        content.task(id: "\(name) \(running) \(model.isInZen(name))") {
+            guard running, item.config.allows(.agent) else { return }
+            model.loadPrograms(name)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                switch model.programsState(name).phase {
+                case .loaded:
+                    model.runOpenProgram(name)
+                    return
+                case .failed:
+                    try? await Task.sleep(for: .seconds(8))
+                    model.loadPrograms(name)
+                default:
+                    continue
+                }
+            }
+        }
     }
 }

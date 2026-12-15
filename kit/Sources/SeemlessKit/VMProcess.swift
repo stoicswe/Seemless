@@ -62,6 +62,15 @@ public actor VMProcess {
     private var exitWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var eventTask: Task<Void, Never>?
     private var bootKeyTask: Task<Void, Never>?
+    /// The only connection that may send guest input: a socket pair whose
+    /// other end is QEMU's stdin (`-chardev socket,id=seemless-input,fd=0`),
+    /// so no other process can reach it (docs/spikes/real-input-only.md §4).
+    private var inputSocket: Int32 = -1
+    private var inputUpstream: QMPClient?
+    private var inputRelay: ZenQMPRelay?
+    /// False when the running QEMU still took input on its other monitors
+    /// (built without patches/qemu/0006); checked once after start.
+    public private(set) var inputLocked = false
 
     public init(config: VMConfig, stack: HostStack, files: VMFiles, options: LaunchOptions, runDirectory: URL) {
         self.config = config
@@ -100,6 +109,11 @@ public actor VMProcess {
             let client = try await QMPClient.connect(socket: run.qmpSocket, timeout: .seconds(15))
             qmp = client
             watchEvents(client)
+            try await openInputChannel()
+            inputLocked = await Self.refusesInput(client)
+            if !inputLocked {
+                FileHandle.standardError.write(Data("seemless: QEMU accepts guest input on every monitor (built without patches/qemu/0006): scripts/build-deps.sh --force qemu\n".utf8))
+            }
             try RunningVM(qemuPID: qemu!.processIdentifier, swtpmPID: swtpm?.processIdentifier ?? 0,
                           runDirectory: run.directory.path(percentEncoded: false), startedAt: Date()).write(files)
             // Offline first setup (owner, 2026-11-24): unplug the cable
@@ -111,7 +125,7 @@ public actor VMProcess {
             if resume {
                 try await client.cont()
                 set(.running)
-                bootKeyTask = options.bootKeys?.press(on: client)
+                bootKeyTask = options.bootKeys?.press(on: inputUpstream ?? client)
             } else {
                 set(.paused)
             }
@@ -172,7 +186,16 @@ public actor VMProcess {
         p.arguments = cmd.arguments
         p.environment = QEMUCommand.processEnvironment(inherited: ProcessInfo.processInfo.environment,
                                                       additions: cmd.environment)
-        p.standardInput = FileHandle.nullDevice
+        // Guest input reaches QEMU only through this socket (QEMUCommand).
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC)
+        var on: Int32 = 1
+        setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        let qemuEnd = FileHandle(fileDescriptor: fds[1], closeOnDealloc: true)
+        if inputSocket >= 0 { Darwin.close(inputSocket) }
+        inputSocket = fds[0]
+        p.standardInput = qemuEnd
         p.standardOutput = log
         p.standardError = log
         p.terminationHandler = { [weak self] proc in
@@ -181,7 +204,37 @@ public actor VMProcess {
             Task { await self?.qemuExited(status: status, reason: reason) }
         }
         try p.run()
+        try? qemuEnd.close()   // QEMU has its own copy
         qemu = p
+    }
+
+    private func openInputChannel() async throws {
+        let fd = inputSocket
+        inputSocket = -1   // the client owns it now
+        let up = try await QMPClient.adopt(fd: fd, timeout: .seconds(15))
+        inputUpstream = up
+        inputRelay = ZenQMPRelay(upstream: up)
+    }
+
+    /// A connection for guest input (Zen, the desktop window, the Zen
+    /// broker): accepts only `input-send-event` and goes through this
+    /// process's one input channel. Close it when done.
+    public func openGuestInput() async throws -> QMPClient {
+        guard let inputRelay else { throw ProcessError.notRunning }
+        return try await QMPClient.adopt(fd: try await inputRelay.openPair(), timeout: .seconds(5))
+    }
+
+    /// True if `client` (an ordinary monitor) is refused guest input, i.e.
+    /// QEMU has patches/qemu/0006. An empty event list changes nothing.
+    static func refusesInput(_ client: QMPClient) async -> Bool {
+        do {
+            _ = try await client.execute("input-send-event", arguments: ["events": .array([])])
+            return false
+        } catch QMPError.command(_, _, let desc) {
+            return desc.contains("input channel")
+        } catch {
+            return false
+        }
     }
 
     private func watchEvents(_ client: QMPClient) {
@@ -216,7 +269,7 @@ public actor VMProcess {
         let firstRun = (try? await qmp.queryStatus().state) == "prelaunch"
         try await qmp.cont()
         set(.running)
-        if firstRun, bootKeyTask == nil { bootKeyTask = options.bootKeys?.press(on: qmp) }
+        if firstRun, bootKeyTask == nil { bootKeyTask = options.bootKeys?.press(on: inputUpstream ?? qmp) }
     }
 
     /// Hard reset, like a PC's reset button: Windows is not asked first.
@@ -312,6 +365,11 @@ public actor VMProcess {
         bootKeyTask = nil
         if let qmp { Task { await qmp.close() } }
         qmp = nil
+        if let relay = inputRelay { Task { await relay.stop() } }
+        if let up = inputUpstream { Task { await up.close() } }
+        inputRelay = nil
+        inputUpstream = nil
+        if inputSocket >= 0 { Darwin.close(inputSocket); inputSocket = -1 }
         // swtpm runs with --terminate and exits when QEMU disconnects; make
         // sure it does not linger if QEMU never connected.
         if let s = swtpm, s.isRunning { s.terminate() }

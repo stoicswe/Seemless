@@ -301,8 +301,8 @@ enum BenchFixtures {
         #expect(throws: GuestTyping.Unsupported.self) { try GuestTyping.chords("é") }
         // Everything the runner types is typeable.
         _ = try GuestTyping.chords(D3D12BenchRun.launchLine + "\n")
-        let args = GuestTyping.sendKeysArguments(["meta_l", "r"])
-        #expect(args["keys"] == .array([.object(["type": "qcode", "data": "meta_l"]), .object(["type": "qcode", "data": "r"])]))
+        #expect(GuestTyping.chordEvents(["meta_l", "r"], down: true) == [.key(qcode: "meta_l", down: true), .key(qcode: "r", down: true)])
+        #expect(GuestTyping.chordEvents(["meta_l", "r"], down: false) == [.key(qcode: "r", down: false), .key(qcode: "meta_l", down: false)])
     }
 
     actor FakeGuest: D3D12BenchGuestDriver {

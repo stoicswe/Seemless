@@ -119,6 +119,9 @@ public enum IdentityProbe {
           '{0} oem="{1}" table="{2}" creator="{3}"' -f $a.GetString($t, 0, 4), $a.GetString($t, 10, 6), $a.GetString($t, 16, 8), $a.GetString($t, 28, 4)
         }
       }
+      $f = [SlFw]::Get($acpi, 0x50434146)
+      if ($f.Length -ge 131) { 'FADT ARM boot flags = 0x{0:X4} (PSCI over {1})' -f [BitConverter]::ToUInt16($f, 129), $(if ([BitConverter]::ToUInt16($f, 129) -band 2) { 'HVC' } else { 'SMC' }) }
+      if ($f.Length -ge 276) { 'FADT hypervisor vendor = "{0}"' -f ([Text.Encoding]::ASCII.GetString($f, 268, 8).TrimEnd([char]0)) }
       Section 'Raw SMBIOS (type 0 and 3 bytes)'
       $r = [SlFw]::Get(0x52534D42, 0)
       $p = 8

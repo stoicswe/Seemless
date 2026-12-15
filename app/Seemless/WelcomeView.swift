@@ -236,7 +236,7 @@ struct WelcomeView: View {
                     .foregroundStyle(.secondary)
             } else if model.needsDriverDownload {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("Some Windows drivers are not downloaded: without the 3D driver Windows has basic graphics only; without the network and agent drivers it has no network and Seemless cannot talk to it.",
+                    Label("Seemless needs the Windows drivers before it can install Windows (3D graphics, network, and the channel Seemless talks to Windows through), and could not download them. Check that this Mac is online.",
                           systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -244,7 +244,7 @@ struct WelcomeView: View {
                         Text("\(f.title): \(f.message)").font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Button("Download the Drivers") { model.downloadGuestDrivers() }
+                    Button("Try Again") { model.downloadGuestDrivers() }
                         .buttonStyle(.glass).controlSize(.small)
                 }
             }
@@ -319,7 +319,7 @@ struct WelcomeView: View {
     private var canInstall: Bool {
         iso != nil && !inspecting && chosenImage != nil && profile != nil
             && SetupPayload.Settings.isValidUsername(username) && model.assets != nil
-            && !model.isDownloadingDrivers
+            && !model.isDownloadingDrivers && !model.needsDriverDownload
     }
 
     private var uniqueName: String {

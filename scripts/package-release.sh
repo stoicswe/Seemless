@@ -19,12 +19,19 @@
 #                          newer macOS than LSMinimumSystemVersion (local
 #                          testing only; the output is marked NOT RELEASABLE)
 #
-# Steps: build the app (release) and seemlessctl, copy the bundle to
+# Steps: build the app (release), seemlessctl and the guest tools, copy the bundle to
 # build/release/, bundle the host stack from build/prefix
 # (scripts/release/bundle_stack.py), copy image/ assets, write the
 # third-party notices (gen_notices.py), audit with otool (audit-bundle.sh,
 # fails the build), sign inside-out (sign-app.sh), make the dmg, notarize and
 # staple when a notary profile is set, then the zip and SHA256SUMS.
+#
+# Guest tools (owner, 2026-12-15): the agent (LLVM-MinGW build, docs/10 Q12),
+# seemless-tools-setup.exe and seemless-tools.iso without drivers go into
+# Contents/Resources/guest-tools (guest/tools/build.sh, staged in
+# build/release/guest-tools; needs the gnullvm target and LLVM-MinGW, see
+# guest/tools/build-agent.sh). New VMs get the agent from there, and VMs
+# without one get a tools CD the app builds with the downloaded drivers.
 #
 # Guest drivers: none are bundled. The app downloads UTM's signed Neptune
 # driver on the user's Mac, pinned and SHA-256-checked (owner decision Q13,
@@ -72,6 +79,17 @@ swift build --package-path "$repo/kit" -c release --product seemless-finewine-ru
 ctl="$(swift build --package-path "$repo/kit" -c release --show-bin-path)/seemlessctl"
 runner="$(swift build --package-path "$repo/kit" -c release --show-bin-path)/seemless-finewine-runner"
 
+step "build the guest tools (agent, seemless-tools-setup.exe, tools ISO without drivers)"
+tools_out="$out/guest-tools"
+rm -rf "$tools_out"
+"$repo/guest/tools/build.sh" --out "$tools_out" >/dev/null
+for f in agent/seemless-agent-svc.exe agent/seemless-agent.exe agent/seemless-tools-setup.exe agent/version.txt install.cmd seemless-tools.iso; do
+  [[ -f "$tools_out/$f" ]] || { echo "package: guest tools incomplete: $tools_out/$f missing" >&2; exit 1; }
+done
+echo "guest tools $(tr -d '\r' < "$tools_out/agent/version.txt")"
+# Licences of what the exes link (THIRD_PARTY.md rows point here).
+python3 -I "$rel/agent_licenses.py" "$tools_out/licenses"
+
 step "assemble build/release/Seemless.app"
 mkdir -p "$out"
 app="$out/Seemless.app"
@@ -84,6 +102,11 @@ mkdir -p "$app/Contents/Resources/image"
 rsync -a --exclude 'recipes/inventory' --exclude '.DS_Store' "$repo/image/" "$app/Contents/Resources/image/"
 # Q13: no guest drivers in the app, even if a developer build carried some.
 rm -rf "$app/Contents/Resources/guest-drivers"
+# The guest tools (GuestTools.locate() looks here): agent/, install.cmd and
+# the ISO, not build.sh's iso/ staging folder.
+rm -rf "$app/Contents/Resources/guest-tools"
+mkdir -p "$app/Contents/Resources/guest-tools"
+cp -R "$tools_out/agent" "$tools_out/install.cmd" "$tools_out/seemless-tools.iso" "$app/Contents/Resources/guest-tools/"
 python3 -I "$rel/gen_notices.py" "$repo" "$app" "$version"
 
 step "audit"
@@ -122,6 +145,9 @@ case "$kind" in
       xcrun stapler staple "$app"
       spctl --assess --type execute -vv "$app"
     fi ;;
+  apple-development)
+    [[ -n "$profile" ]] && echo "package: notary profile ignored: Apple Development code cannot be notarized"
+    echo "package: Apple Development signed, not notarized: for this developer's Macs, not for publishing" ;;
   self-signed)
     # Apple notarizes only Developer ID code. Preview 1 ships like this
     # (owner, 2026-11-24); testers allow the app once (docs/release.md).

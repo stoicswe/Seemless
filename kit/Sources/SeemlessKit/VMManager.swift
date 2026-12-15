@@ -16,6 +16,13 @@ public actor VMManager {
     private var owned: [String: VMProcess] = [:]
     /// Agent links of owned VMs (WP4.4; `AgentLink`), ended with the VM.
     var links: [String: (link: AgentLink, task: Task<Void, Never>)] = [:]
+    /// Tools and drivers for the automatic tools install at VM start
+    /// (`ToolsInstall.swift`); nil: no automatic install.
+    public private(set) var toolsSource: ToolsSource?
+    /// Automatic tools installs of owned VMs, one per VM.
+    var autoInstalls: [String: Task<Void, Never>] = [:]
+
+    public func setToolsSource(_ source: ToolsSource?) { toolsSource = source }
 
     public init(layout: StorageLayout, stack: HostStack) {
         self.layout = layout
@@ -102,6 +109,7 @@ public actor VMManager {
     public enum ManagerError: Error, Equatable, CustomStringConvertible {
         case running(String), notRunning(String), cannotShrinkDisk(Int, Int), cannotRename, mediaMissing([String])
         case invalidMedia(String), noNetwork(String), quarantined(String, VMConfig.Connection)
+        case notOwned(String)
 
         public var description: String {
             switch self {
@@ -113,6 +121,7 @@ public actor VMManager {
             case .invalidMedia(let why): return why
             case .noNetwork(let n): return "VM '\(n)' has no network (network mode none, or off in quarantine)"
             case .quarantined(let n, let c): return "VM '\(n)' is quarantined and its \(c.rawValue) connection is off"
+            case .notOwned(let n): return "VM '\(n)' was started by another Seemless process; keyboard and mouse go only to VMs this app started (restart the VM from Seemless)"
             }
         }
     }
@@ -131,6 +140,7 @@ public actor VMManager {
         owned[name] = vm
         try await vm.start(resume: resume)
         startAgentLink(name, config: config, run: RunPaths(directory: runDir), vm: vm)
+        startToolsAutoInstall(name, config: config)
     }
 
     // MARK: Open in Seemless
@@ -162,6 +172,14 @@ public actor VMManager {
             throw error
         }
         return request
+    }
+
+    /// A guest input connection for a VM this process started
+    /// (`VMProcess.openGuestInput`). Nobody else can send guest input
+    /// (docs/spikes/real-input-only.md §4), so a VM started elsewhere has none.
+    public func guestInput(_ name: String) async throws -> QMPClient {
+        guard let vm = owned[name] else { throw ManagerError.notOwned(name) }
+        return try await vm.openGuestInput()
     }
 
     /// Runs `body` with the owner's QMP connection if this process started

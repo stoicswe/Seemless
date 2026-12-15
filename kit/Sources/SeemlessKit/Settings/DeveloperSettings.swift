@@ -57,6 +57,9 @@ public struct DeveloperSettings: Codable, Sendable, Equatable {
 
     /// The test script, if set and not too long.
     public var testScript: String? {
+        #if !SEEMLESS_INPUT_AUTOMATION
+        return nil   // docs/spikes/real-input-only.md §5
+        #endif
         guard let s = zenTestScript?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty,
               s.utf8.count <= Self.maxScriptBytes else { return nil }
         return s

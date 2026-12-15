@@ -461,14 +461,14 @@ final class ZenCropView: NSView {
     // edges), never Windows' bitmap (docs/05 "Pointer").
     override func cursorUpdate(with event: NSEvent) { input?.applyCursor() }
 
-    override func mouseMoved(with e: NSEvent) { if let w = zenWindow { input?.pointer(atMac: macPoint(e), in: w, hover: true) } }
+    override func mouseMoved(with e: NSEvent) { guard e.admittedForGuest else { return }; if let w = zenWindow { input?.pointer(atMac: macPoint(e), in: w, hover: true) } }
     override func mouseDragged(with e: NSEvent) { drag(e) }
     override func rightMouseDragged(with e: NSEvent) { drag(e) }
     override func otherMouseDragged(with e: NSEvent) { drag(e) }
-    private func drag(_ e: NSEvent) { if let w = zenWindow { input?.pointer(atMac: macPoint(e), in: w, hover: false) } }
+    private func drag(_ e: NSEvent) { guard e.admittedForGuest else { return }; if let w = zenWindow { input?.pointer(atMac: macPoint(e), in: w, hover: false) } }
 
     override func mouseDown(with e: NSEvent) {
-        guard let w = zenWindow else { return }
+        guard e.admittedForGuest, let w = zenWindow else { return }
         let p = macPoint(e)
         // A single click-and-drag on the Windows title bar moves the Mac
         // window natively (no lag, Mac snapping and tiling); the guest window
@@ -483,7 +483,7 @@ final class ZenCropView: NSView {
     }
 
     private func button(_ n: Int, _ down: Bool, _ e: NSEvent) {
-        if let w = zenWindow { input?.button(n, down: down, atMac: macPoint(e), in: w) }
+        guard e.admittedForGuest else { return }; if let w = zenWindow { input?.button(n, down: down, atMac: macPoint(e), in: w) }
     }
     override func mouseUp(with e: NSEvent) { button(0, false, e) }
     override func rightMouseDown(with e: NSEvent) { button(1, true, e) }
@@ -491,11 +491,12 @@ final class ZenCropView: NSView {
     override func otherMouseDown(with e: NSEvent) { button(e.buttonNumber, true, e) }
     override func otherMouseUp(with e: NSEvent) { button(e.buttonNumber, false, e) }
     override func scrollWheel(with e: NSEvent) {
+        guard e.admittedForGuest else { return }
         input?.scroll(deltaX: e.scrollingDeltaX, deltaY: e.scrollingDeltaY, precise: e.hasPreciseScrollingDeltas,
                       newGesture: e.phase == .began || e.phase == .mayBegin)
     }
-    override func keyDown(with e: NSEvent) { if !e.isARepeat { input?.key(code: e.keyCode, down: true) } }
-    override func keyUp(with e: NSEvent) { input?.key(code: e.keyCode, down: false) }
-    override func flagsChanged(with e: NSEvent) { input?.modifiers(code: e.keyCode, flags: e.modifierFlags) }
+    override func keyDown(with e: NSEvent) { guard e.admittedForGuest else { return }; if !e.isARepeat { input?.key(code: e.keyCode, down: true) } }
+    override func keyUp(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.key(code: e.keyCode, down: false) }
+    override func flagsChanged(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.modifiers(code: e.keyCode, flags: e.modifierFlags) }
     override func resignFirstResponder() -> Bool { input?.lostFocus(); return true }
 }

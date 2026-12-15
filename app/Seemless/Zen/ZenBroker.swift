@@ -69,7 +69,7 @@ final class ZenBroker {
 
     /// `atlas`: the VM's per-window capture setting (`DisplayPreferences.zenAtlas`).
     /// `developer`: the app's developer settings, passed on to each host.
-    static func start(vm: String, run: RunPaths, agentSocket: URL, pointsPerPixel: CGFloat,
+    static func start(vm: String, run: RunPaths, agentSocket: URL, input qmp: QMPClient, pointsPerPixel: CGFloat,
                       layout: StorageLayout, atlas: Bool, developer: DeveloperSettings) async throws -> ZenBroker {
         let display = try DisplayClient(run: run)
         var size: (width: Int, height: Int)?
@@ -79,10 +79,8 @@ final class ZenBroker {
             try? await Task.sleep(for: .milliseconds(100))
         }
         guard let size else { display.close(); throw ZenSession.StartError.noFrame }
-        let qmpSocket = FileManager.default.fileExists(atPath: run.inputSocket.path(percentEncoded: false))
-            ? run.inputSocket : run.controlSocket
-        let qmp: QMPClient
-        do { qmp = try await QMPClient.connect(socket: qmpSocket, timeout: .seconds(5)) } catch { display.close(); throw error }
+        // `qmp`: a guest input lease (VMManager.guestInput); the host relay
+        // forwards into it, so hosts reach QEMU only through the VM's owner.
         let agent: AgentClient
         do {
             agent = try await AgentClient.connect(
@@ -301,7 +299,12 @@ final class ZenBroker {
                 config.addsToRecentItems = false
                 // Developer settings reach the hosts in `args`, never through the environment (D17).
                 let app = try await NSWorkspace.shared.openApplication(at: bundle, configuration: config)
-                if hosts[key] != nil { hosts[key]?.app = app } else { app.terminate() }
+                if hosts[key] != nil {
+                    hosts[key]?.app = app
+                    // Only this process may use the host's input socket
+                    // (docs/spikes/real-input-only.md §4).
+                    await qmpRelay.authorize(qmpPort, pid: app.processIdentifier)
+                } else { app.terminate() }
                 NSLog("Zen %@: launched %@ (pid %d) for %@", vm, identity.displayName, app.processIdentifier, key)
             } catch {
                 NSLog("Zen %@: couldn't launch the app host for %@: %@", vm, key, String(describing: error))

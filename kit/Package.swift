@@ -5,6 +5,13 @@
 
 import PackageDescription
 
+// Real peripherals only (docs/spikes/real-input-only.md §5): code that
+// injects keyboard or mouse input into a VM (`--display-type`, the Zen test
+// script, bench typing, QEMU's own window) exists only in debug builds.
+// Release builds (`-c release`: package-release.sh, build-app.sh --release)
+// have no way to inject input. A build flag, never a setting (owner, 2026-12-15).
+let inputAutomation: [SwiftSetting] = [.define("SEEMLESS_INPUT_AUTOMATION", .when(configuration: .debug))]
+
 let package = Package(
     name: "SeemlessKit",
     platforms: [.macOS(.v26)],  // docs/01 D10: macOS 26 and later
@@ -26,14 +33,16 @@ let package = Package(
         .target(name: "CSeemlessDisplay"),
         .target(
             name: "SeemlessKit",
-            dependencies: ["CSeemlessDisplay", .product(name: "SwiftProtobuf", package: "swift-protobuf")]
+            dependencies: ["CSeemlessDisplay", .product(name: "SwiftProtobuf", package: "swift-protobuf")],
+            swiftSettings: inputAutomation
         ),
         .executableTarget(
             name: "seemlessctl",
             dependencies: [
                 "SeemlessKit",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
-            ]
+            ],
+            swiftSettings: inputAutomation
         ),
         // The FineWine runner (WP6.9): no argument parser, no UI; the
         // contract's argv rules are SeemlessKit's `RunnerContract`.
@@ -41,7 +50,8 @@ let package = Package(
         .testTarget(
             name: "SeemlessKitTests",
             dependencies: ["SeemlessKit", "CSeemlessDisplay", "seemless-finewine-runner",
-                           .product(name: "SwiftProtobuf", package: "swift-protobuf")]
+                           .product(name: "SwiftProtobuf", package: "swift-protobuf")],
+            swiftSettings: inputAutomation
         ),
     ]
 )

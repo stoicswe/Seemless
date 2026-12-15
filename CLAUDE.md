@@ -85,7 +85,10 @@ and shows each Windows window as a native Mac window. The plan lives in
   guest `seemless-agent-svc sounds`), `--physical-pc on|off` = Present as a physical PC:
   SMBIOS/ACPI/disk identity, docs/spikes/vm-identity.md; check with
   `vm probe-identity --out x.txt` on a stopped VM, snapshot the disk first), `vm media attach|detach|list`, `vm restart`,
-  `vm firmware reset-vars|reset-tpm`, `vm screendump --out x.png` (see the
+  `vm firmware reset-vars|reset-tpm`, `tools install --name <vm>` (tools CD +
+  drivers into a VM with or without an agent; the app does it by itself at
+  start once per tools version, docs/06 "Installing tools without an
+  agent"), `vm screendump --out x.png` (see the
   guest screen yourself), `vm run --firmware-setup|--cd-prompt`,
   `vm open <installer.exe|.msi>` (Open in Seemless; VM must be running).
 - App (WP3.0): `scripts/build-app.sh [--open]` → `build/app/Seemless.app`.
@@ -105,10 +108,13 @@ and shows each Windows window as a native Mac window. The plan lives in
   root; `--open new-vm` (`new-vm-automatic`, `new-vm-about`) opens the New VM
   sheet for screenshots. `scripts/check.sh` fails on any environment read in
   `app/` or `SEEMLESS_*` read in `kit/`. Screenshot its window with
-  `screencapture -x -o -l <windowid>` (window id via CGWindowListCopyWindowInfo).
+  `screencapture -x -o -l <windowid>` (window id via CGWindowListCopyWindowInfo). Without
+  Screen Recording (this Mac), `--capture-window <png> [--capture-after s]`
+  makes the app draw its own window into a PNG (glass draws flat).
 - Release app (P1, WP8.1/8.2/8.5; runbook `docs/release.md`):
   `scripts/package-release.sh` → `build/release/` (self-contained
-  `Seemless.app`, dmg, zip; audit, ad-hoc signing without
+  `Seemless.app` with the guest tools in `Resources/guest-tools` (built by
+  `guest/tools/build.sh`: needs the gnullvm target + LLVM-MinGW), dmg, zip; audit, ad-hoc signing without
   `--sign-identity` (flags `--sign-identity`, `--keychain`,
   `--notary-profile`; the `SEEMLESS_SIGN_*`/`SEEMLESS_NOTARY_PROFILE`
   variables still work for CI, flags win); Preview 1 uses the owner's self-signed identity
@@ -163,6 +169,16 @@ and shows each Windows window as a native Mac window. The plan lives in
   `swift test --package-path kit --filter FineWineRunnerContractTests`
   (fixtures in `kit/Tests/SeemlessKitTests/Fixtures/finewine-runner-v1/`;
   mock agent script `proto/mock/process.json`).
+- Real peripherals only (owner, non-optional; `docs/spikes/real-input-only.md`):
+  guest input passes kit `RealInputGate` (HID-system events from real
+  devices; no posted CGEvents, no virtual HID, no machine-regular clicking)
+  and goes only over the VM's inherited `seemless-input` monitor (QEMU
+  patch 0006; there is no `input.sock`). Seemless's own typing and clicking
+  test paths (`--display-type`, `--display-keys`, `developer --zen-script`,
+  `vm run --firmware-setup`, bench d3d12 guest typing, QEMU's Cocoa window)
+  exist only in debug builds (Swift define `SEEMLESS_INPUT_AUTOMATION`).
+  Tests: `swift test --package-path kit --filter RealInputTests`. Agent
+  0.0.19 drops injected input in the guest (`session/src/input_guard.rs`).
 - Zen mode (Z1 preview, docs/05): needs a VM run with `--export-display`.
   `--open zen:<vm>` (app launch argument) enters it at launch,
   `seemlessctl developer --agent-socket <mock-agent socket>` (app: Settings ▸

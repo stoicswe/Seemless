@@ -1,16 +1,14 @@
 import SeemlessKit
 import SwiftUI
 
-/// A VM's page (owner, 2026-12-14: "cleaned up for a better, minimalist
-/// view"): a slim header (name, state, the one main action), then the
-/// Programs grid as the page itself. Everything else is one click away:
-/// actions in the toolbar's "…" menu, details in the Info popover,
-/// configuration in the Settings sheet.
+/// A VM's page, laid out like FineWine's prefix page (owner, 2026-12-14):
+/// the name with a row of chips under it, and views switched by one
+/// segmented group in the toolbar: Programs (default), Settings, Info.
+/// The tab is remembered per VM (`vms/<name>/page.json`). Search and the
+/// filter menu belong to Programs; actions are in the "…" menu.
 struct VMDetailView: View {
     @Environment(AppModel.self) private var model
     var name: String
-    @State private var editing = false
-    @State private var showingInfo = false
     @State private var query = ""
 
     var body: some View {
@@ -20,91 +18,133 @@ struct VMDetailView: View {
     }
 
     private func content(_ item: AppModel.Item) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                HeaderView(item: item)
-                if let build = model.builds[name] {
-                    BuildSection(name: name, progress: build)
+        let tab = model.pageTab(name)
+        return VStack(alignment: .leading, spacing: 0) {
+            HeaderView(item: item)
+                .padding(.horizontal, 28)
+                .padding(.top, 14)
+                .padding(.bottom, 12)
+                .frame(maxWidth: 1100, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            switch tab {
+            case .programs:
+                page {
+                    if let build = model.builds[name] {
+                        BuildSection(name: name, progress: build)
+                    }
+                    ProgramsGrid(item: item, query: query)
                 }
-                ProgramsGrid(item: item, query: query)
+            case .settings:
+                VMSettingsView(original: item.config, locked: item.status.isActive, embedded: true)
+                    .id("\(name) \(item.status.isActive)")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            case .info:
+                page { InfoPage(item: item) { model.setPageTab(name, .settings) } }
             }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 20)
-            .frame(maxWidth: 1100)
-            .frame(maxWidth: .infinity)
         }
-        .scrollEdgeEffectStyle(.soft, for: .top)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(WindowBackdrop(tint: item.status.state == .stopped ? .accentColor : item.status.state.tint))
         .navigationTitle(item.config.name)
         .toolbar(removing: .title)
-        .searchable(text: $query, placement: .toolbar, prompt: "Search Programs")
+        .modifier(ProgramSearch(enabled: tab.searches, query: $query))
+        .modifier(LoadPrograms(item: item))
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                ProgramFilterMenu(name: name)
-                ActionsMenu(item: item)
-                Button("Info", systemImage: "info.circle") { showingInfo.toggle() }
-                    .help("Hardware, boot, media, snapshots and files")
-                    .popover(isPresented: $showingInfo, arrowEdge: .bottom) {
-                        InfoPanel(item: item) {
-                            showingInfo = false
-                            editing = true
-                        }
-                    }
-                Button("Settings", systemImage: "slider.horizontal.3") { editing = true }
-                    .help(item.status.isActive ? "Settings (read-only while running)" : "Edit settings")
+            ToolbarItem(placement: .navigation) {
+                PageTabs(selection: Binding(get: { model.pageTab(name) }, set: { model.setPageTab(name, $0) }))
             }
-        }
-        .sheet(isPresented: $editing) {
-            VMSettingsView(original: item.config, locked: item.status.isActive)
+            .sharedBackgroundVisibility(.hidden)
+            ToolbarItemGroup(placement: .primaryAction) {
+                if tab.searches { ProgramFilterMenu(name: name) }
+                ActionsMenu(item: item)
+            }
         }
         .onChange(of: name) { query = "" }
         // FineWine's Wine Configuration tool (`runner tool settings`).
         .task(id: model.settingsRequest) {
             guard model.settingsRequest == name else { return }
             model.settingsRequest = nil
-            editing = true
+            model.setPageTab(name, .settings)
         }
+    }
+
+    private func page<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) { content() }
+                .padding(.horizontal, 28)
+                .padding(.top, 6)
+                .padding(.bottom, 20)
+                .frame(maxWidth: 1100, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollEdgeEffectStyle(.soft, for: .top)
+    }
+}
+
+/// The toolbar search, only on the Programs tab.
+private struct ProgramSearch: ViewModifier {
+    var enabled: Bool
+    @Binding var query: String
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.searchable(text: $query, placement: .toolbar, prompt: "Search Programs")
+        } else {
+            content
+        }
+    }
+}
+
+/// The view tabs: one glass capsule, the chosen tab tinted, read by
+/// VoiceOver as one control.
+private struct PageTabs: View {
+    @Binding var selection: VMPageTab
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(VMPageTab.allCases) { tab in
+                Button { selection = tab } label: {
+                    Image(systemName: tab.symbol)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(selection == tab ? Color.accentColor : Color.primary)
+                        .frame(width: 40, height: 30)
+                        .background(selection == tab ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear), in: .capsule)
+                        .contentShape(.capsule)
+                }
+                .buttonStyle(.plain)
+                .help(tab.title)
+                .accessibilityLabel(tab.title)
+                .accessibilityAddTraits(selection == tab ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("View")
     }
 }
 
 // MARK: - Header and actions
 
-/// Name, a small state line, and the one main action (Start, or Show Display).
+/// The name, a row of chips (state, Windows, agent, disk, graphics, and
+/// notices), and the one main action (Start, or Show Display).
 private struct HeaderView: View {
     @Environment(AppModel.self) private var model
     var item: AppModel.Item
+    @State private var diskBytes: Int64?
 
     private var name: String { item.id }
 
     var body: some View {
         HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text(item.config.name)
                     .font(.title.weight(.semibold))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(item.status.state.tint)
-                        .frame(width: 7, height: 7)
-                    Text(stateLine)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if item.config.isQuarantined {
-                        Image(systemName: "lock.shield")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .help("Quarantined: only the connections switched on in Settings reach your Mac.")
+                FlowChips(chips: VMChips.make(facts)) { chip in
+                    if chip.kind == .tools, model.toolsStatus[name]?.running == false {
+                        model.dismissToolsStatus(name)
                     }
-                }
-                .accessibilityElement(children: .combine)
-                if let why = item.status.state.crashReason {
-                    Text(why)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.red)
-                        .lineLimit(2)
-                        .textSelection(.enabled)
                 }
             }
             .layoutPriority(0)
@@ -114,12 +154,25 @@ private struct HeaderView: View {
                 .disabled(model.busy.contains(name))
                 .fixedSize()
         }
+        // The disk's size on the Mac, again when the state changes.
+        .task(id: "\(name) \(item.status.state.label)") {
+            diskBytes = model.diskBytes(name)
+        }
     }
 
-    private var stateLine: String {
-        var s = item.status.state.label
-        if model.isInZen(name) { s += " · Zen" }
-        return s
+    private var facts: VMChipFacts {
+        var f = VMChipFacts(state: item.status.state)
+        f.inZen = model.isInZen(name)
+        let image = model.imageSummary(name)
+        let programs = model.programsState(name)
+        f.edition = image?.edition
+        f.osBuild = programs.osBuild.isEmpty ? image?.build : programs.osBuild
+        f.agentVersion = programs.agentVersion.isEmpty ? nil : programs.agentVersion
+        f.diskBytes = diskBytes
+        f.graphics = Format.graphicsShort(item.config.graphicsBackend)
+        f.quarantined = item.config.isQuarantined
+        f.tools = model.toolsStatus[name].map { ($0.line, $0.running, $0.failed) }
+        return f
     }
 
     @ViewBuilder private var mainAction: some View {
@@ -135,6 +188,104 @@ private struct HeaderView: View {
                 .buttonStyle(.glass)
                 .disabled(item.status.owner == nil)
         }
+    }
+}
+
+/// Chips in rows that wrap; a finished tools notice is dismissed by a click.
+private struct FlowChips: View {
+    var chips: [VMChip]
+    var tap: (VMChip) -> Void
+
+    var body: some View {
+        ChipFlow(spacing: 6) {
+            ForEach(chips) { chip in
+                ChipView(chip: chip, dismissible: chip.kind == .tools && chip.text != "Installing tools…")
+                    .onTapGesture { tap(chip) }
+            }
+        }
+    }
+}
+
+private struct ChipView: View {
+    var chip: VMChip
+    var dismissible: Bool
+    @State private var hovering = false
+
+    private var color: Color {
+        switch chip.tint {
+        case .neutral: return .secondary
+        case .green: return .green
+        case .yellow: return .yellow
+        case .orange: return .orange
+        case .red: return .red
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if chip.kind == .state {
+                Circle().fill(color).frame(width: 7, height: 7)
+            } else if chip.kind == .tools && chip.tint == .orange {
+                ProgressView().controlSize(.mini)
+            } else {
+                Image(systemName: chip.symbol).imageScale(.small)
+            }
+            Text(chip.text).lineLimit(1)
+            if dismissible && hovering {
+                Image(systemName: "xmark").imageScale(.small).foregroundStyle(.secondary)
+            }
+        }
+        .font(.callout.weight(.medium))
+        .foregroundStyle(chip.kind == .state || chip.tint == .neutral ? AnyShapeStyle(.secondary) : AnyShapeStyle(color))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .glassEffect(.regular.tint(chip.tint == .neutral || chip.kind == .state ? nil : color.opacity(0.18)), in: .capsule)
+        .onHover { hovering = $0 }
+        .help(dismissible ? "\(chip.help) — click to dismiss" : chip.help)
+        .textSelection(.enabled)
+    }
+}
+
+/// A left-aligned wrapping row.
+private struct ChipFlow: Layout {
+    var spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = rows(width: proposal.width ?? .infinity, subviews: subviews)
+        let width = rows.map { $0.width }.max() ?? 0
+        let height = rows.map(\.height).reduce(0, +) + spacing * CGFloat(max(rows.count - 1, 0))
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in rows(width: bounds.width, subviews: subviews) {
+            var x = bounds.minX
+            for i in row.indices {
+                let size = subviews[i].sizeThatFits(.unspecified)
+                subviews[i].place(at: CGPoint(x: x, y: y + (row.height - size.height) / 2), proposal: ProposedViewSize(size))
+                x += size.width + spacing
+            }
+            y += row.height + spacing
+        }
+    }
+
+    private struct Row { var indices: [Int] = []; var width: CGFloat = 0; var height: CGFloat = 0 }
+
+    private func rows(width: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = [Row()]
+        for i in subviews.indices {
+            let size = subviews[i].sizeThatFits(.unspecified)
+            let extra = rows[rows.count - 1].indices.isEmpty ? size.width : size.width + spacing
+            if rows[rows.count - 1].width + extra > width, !rows[rows.count - 1].indices.isEmpty {
+                rows.append(Row())
+            }
+            let last = rows.count - 1
+            rows[last].width += rows[last].indices.isEmpty ? size.width : size.width + spacing
+            rows[last].height = max(rows[last].height, size.height)
+            rows[last].indices.append(i)
+        }
+        return rows
     }
 }
 
@@ -173,6 +324,10 @@ private struct ActionsMenu: View {
                     Button("Pause", systemImage: "pause.fill") { model.pause(name) }
                 }
                 Button("Take Screenshot", systemImage: "camera") { model.takeScreenshot(name) }
+                Button("Install Seemless Tools", systemImage: "shippingbox") { model.installTools(name) }
+                    .disabled(model.guestTools == nil || model.toolsStatus[name]?.running == true
+                              || !item.config.allows(.agent) || !item.config.allows(.files))
+                    .help("Install or reinstall the Seemless agent and Windows drivers from a tools CD. Windows must be signed in.")
                 Divider()
                 Button("Shut Down", systemImage: "power") { model.shutDown(name) }
                     .disabled(item.status.state == .paused)
@@ -188,38 +343,38 @@ private struct ActionsMenu: View {
     }
 }
 
-/// The Info popover: what the page no longer shows.
-private struct InfoPanel: View {
+/// The Info tab: state details, then hardware, boot, media, snapshots
+/// and files.
+private struct InfoPage: View {
     @Environment(AppModel.self) private var model
     var item: AppModel.Item
     var edit: () -> Void
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 9) {
-                    InfoRow("State", item.status.state.label)
-                    if let since = item.status.startedAt, item.status.isActive {
-                        InfoRow("Running since", since.formatted(date: .abbreviated, time: .shortened))
-                    }
-                    if item.status.owner == .elsewhere {
-                        InfoRow("Started by", "Terminal (seemlessctl)")
-                    }
-                    if item.config.isQuarantined { InfoRow("Quarantine", "On") }
-                    let agent = model.programsState(item.id).agentVersion
-                    if !agent.isEmpty { InfoRow("Guest agent", agent) }
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 9) {
+                InfoRow("State", item.status.state.label)
+                if let why = item.status.state.crashReason { InfoRow("Reason", why) }
+                if let since = item.status.startedAt, item.status.isActive {
+                    InfoRow("Running since", since.formatted(date: .abbreviated, time: .shortened))
                 }
-                .padding(.horizontal, SectionMetrics.padding)
-                HardwareSection(item: item, edit: edit)
-                BootSection(item: item, edit: edit)
-                MediaSection(item: item)
-                SnapshotSection(item: item)
-                FilesSection(item: item)
+                if item.status.owner == .elsewhere {
+                    InfoRow("Started by", "Terminal (seemlessctl)")
+                }
+                if item.config.isQuarantined { InfoRow("Quarantine", "On") }
+                let programs = model.programsState(item.id)
+                if !programs.agentVersion.isEmpty { InfoRow("Guest agent", programs.agentVersion) }
+                if !programs.osBuild.isEmpty { InfoRow("Windows build", programs.osBuild) }
+                if let tools = model.toolsStatus[item.id] { InfoRow("Seemless tools", tools.line) }
             }
-            .padding(16)
+            .padding(.horizontal, SectionMetrics.padding)
+            HardwareSection(item: item, edit: edit)
+            BootSection(item: item, edit: edit)
+            MediaSection(item: item)
+            SnapshotSection(item: item)
+            FilesSection(item: item)
         }
-        .frame(width: 520)
-        .frame(minHeight: 320, idealHeight: 640, maxHeight: 760)
+        .frame(maxWidth: 760, alignment: .leading)
     }
 }
 
@@ -514,6 +669,9 @@ private struct BuildSection: View {
                     .disabled(progress.phase != .installing)
                     .help("Show the install in a window. Seemless needs no input; you can just wait.")
             default:
+                if progress.retry != nil {
+                    Button("Try Again") { model.retryBuild(name) }
+                }
                 Button("Dismiss") { model.dismissBuild(name) }
             }
         } content: {

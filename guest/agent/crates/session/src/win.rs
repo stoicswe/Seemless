@@ -347,8 +347,10 @@ impl Desktop for Win32Desktop {
             },
             Activation::InputGrant => {
                 // An empty mouse event: nothing moves or clicks, but this
-                // process now sent the last input event.
-                let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: 0, time: 0, dwExtraInfo: 0 } } };
+                // process now sent the last input event. The secret lets it
+                // past the agent's own injected-input hook (input_guard).
+                let extra = crate::win_input_guard::secret();
+                let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: 0, time: 0, dwExtraInfo: extra } } };
                 unsafe {
                     SendInput(1, &input, size_of::<INPUT>() as i32);
                     SetForegroundWindow(w);

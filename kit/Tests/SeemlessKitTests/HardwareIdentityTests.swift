@@ -58,6 +58,15 @@ import Testing
     @Test func withoutPatchTheDiskKeepsQEMUsModel() {
         let a = command(HardwareIdentity(enabled: true, seed: Self.seed), features: []).arguments
         #expect(a.contains { $0.hasPrefix("nvme,drive=sys,serial=") && !$0.contains("model=") })
+        #expect(!a.contains { $0.contains("x-hypervisor-vendor-id") })
+    }
+
+    @Test func withPatch0005TheFADTNamesNoHypervisor() {
+        let a = command(HardwareIdentity(enabled: true, seed: Self.seed), features: [.nvmeModel, .hypervisorVendorID]).arguments
+        #expect(a.contains("virt,highmem=on,x-oem-id=CONTOS,x-oem-table-id=CB14A1  ,x-hypervisor-vendor-id="))
+        // Off: never, even when the binary has the patch.
+        let off = command(HardwareIdentity(), features: [.nvmeModel, .hypervisorVendorID]).arguments
+        #expect(off.contains("virt,highmem=on"))
     }
 
     @Test func desktopProfileAndOverrides() {
@@ -142,6 +151,9 @@ import Testing
         let patched = "nvme options:\n  firmware-rev=<str>\n  model=<str>\n  serial=<str>\n"
         #expect(QEMUFeatures.parse(nvmeHelp: patched) == .nvmeModel)
         #expect(QEMUFeatures.parse(nvmeHelp: "nvme options:\n  serial=<str>\n") == [])
+        let machine = "virt-10.0 options:\n  x-hypervisor-vendor-id=<string> - FADT Hypervisor Vendor Identity\n  x-oem-id=<string>\n"
+        #expect(QEMUFeatures.parse(machineHelp: machine) == .hypervisorVendorID)
+        #expect(QEMUFeatures.parse(machineHelp: "virt-10.0 options:\n  x-oem-id=<string>\n") == [])
     }
 
     /// The strings after a structure's formatted area.

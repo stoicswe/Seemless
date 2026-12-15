@@ -195,9 +195,6 @@ public struct RunPaths: Sendable, Equatable {
     /// `seemlessctl`). QEMU serves one client per monitor, so the owner's
     /// connection would otherwise lock everyone else out.
     public var controlSocket: URL { directory.appending(path: "ctl.sock") }
-    /// Third QMP monitor, held by Zen mode for guest input (`input-send-event`)
-    /// for as long as it runs, so it never locks `VMRemote` out of `ctl.sock`.
-    public var inputSocket: URL { directory.appending(path: "input.sock") }
     public var agentSocket: URL { directory.appending(path: "agent.sock") }
     public var bulkSocket: URL { directory.appending(path: "bulk.sock") }
     public var swtpmSocket: URL { directory.appending(path: "swtpm.sock") }
@@ -207,7 +204,7 @@ public struct RunPaths: Sendable, Equatable {
     /// (`NetworkLink`). Missing means connected.
     public var networkLink: URL { directory.appending(path: "network-link") }
 
-    public var sockets: [URL] { [qmpSocket, controlSocket, inputSocket, agentSocket, bulkSocket, swtpmSocket] }
+    public var sockets: [URL] { [qmpSocket, controlSocket, agentSocket, bulkSocket, swtpmSocket] }
     /// SMBIOS tables written for "Present as a physical PC"
     /// (`QEMUCommand.supportFiles`).
     public var smbiosType0: URL { directory.appending(path: "smbios-type0.bin") }
@@ -222,10 +219,19 @@ public struct QEMUFeatures: OptionSet, Sendable, Hashable {
     public init(rawValue: Int) { self.rawValue = rawValue }
     /// `nvme,model=…,firmware-rev=…` (patches/qemu/0004).
     public static let nvmeModel = QEMUFeatures(rawValue: 1 << 0)
+    /// `virt,x-hypervisor-vendor-id=…`: the FADT's Hypervisor Vendor
+    /// Identity, which Windows on arm64 reads as "a hypervisor is present"
+    /// (patches/qemu/0005).
+    public static let hypervisorVendorID = QEMUFeatures(rawValue: 1 << 1)
 
     /// Parses `qemu-system-aarch64 -device nvme,help`.
     public static func parse(nvmeHelp: String) -> QEMUFeatures {
         nvmeHelp.contains("  model=") && nvmeHelp.contains("  firmware-rev=") ? .nvmeModel : []
+    }
+
+    /// Parses `qemu-system-aarch64 -machine virt,help`.
+    public static func parse(machineHelp: String) -> QEMUFeatures {
+        machineHelp.contains("  x-hypervisor-vendor-id=") ? .hypervisorVendorID : []
     }
 }
 
@@ -243,23 +249,26 @@ extension HostStack {
         Self.featureLock.lock()
         if let cached = Self.featureCache[key] { Self.featureLock.unlock(); return cached }
         Self.featureLock.unlock()
-        let p = Process()
-        p.executableURL = qemu
-        p.arguments = ["-device", "nvme,help"]
-        p.environment = QEMUCommand.processEnvironment(inherited: ProcessInfo.processInfo.environment, additions: [:])
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        var features: QEMUFeatures = []
-        if (try? p.run()) != nil {
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            features = QEMUFeatures.parse(nvmeHelp: String(decoding: data, as: UTF8.self))
-        }
+        let features = QEMUFeatures.parse(nvmeHelp: helpOutput(["-device", "nvme,help"]))
+            .union(QEMUFeatures.parse(machineHelp: helpOutput(["-machine", "virt,help"])))
         Self.featureLock.lock()
         Self.featureCache[key] = features
         Self.featureLock.unlock()
         return features
+    }
+
+    private func helpOutput(_ arguments: [String]) -> String {
+        let p = Process()
+        p.executableURL = qemu
+        p.arguments = arguments
+        p.environment = QEMUCommand.processEnvironment(inherited: ProcessInfo.processInfo.environment, additions: [:])
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
     }
 }
 
@@ -368,7 +377,10 @@ public struct QEMUCommand: Sendable {
         }
         if let v = identity {
             // ACPI table headers say this machine's OEM, not "BOCHS"/"BXPC".
-            a += ["-machine", "virt,highmem=on,x-oem-id=\(v.acpiOEMID),x-oem-table-id=\(v.acpiOEMTableID)"]
+            // With patch 0005 the FADT names no hypervisor vendor ("QEMU"),
+            // which is what makes Windows report "Virtual machine: Yes".
+            let hyp = features.contains(.hypervisorVendorID) ? ",x-hypervisor-vendor-id=" : ""
+            a += ["-machine", "virt,highmem=on,x-oem-id=\(v.acpiOEMID),x-oem-table-id=\(v.acpiOEMTableID)\(hyp)"]
         } else {
             a += ["-machine", "virt,highmem=on"]
         }
@@ -379,7 +391,15 @@ public struct QEMUCommand: Sendable {
         a += ["-drive", "if=pflash,format=raw,unit=0,readonly=on,file=\(p(stack.firmwareCode))"]
         a += ["-drive", "if=pflash,format=raw,unit=1,file=\(p(files.efiVars))"]
 
-        switch options.display {
+        // QEMU's own Cocoa window feeds AppKit events straight into QEMU,
+        // past Seemless's real-input checks: developer builds only
+        // (docs/spikes/real-input-only.md §5). Release builds export instead.
+        #if SEEMLESS_INPUT_AUTOMATION
+        let display = options.display
+        #else
+        let display = options.display == .cocoaWindow ? LaunchOptions.Display.exported : options.display
+        #endif
+        switch display {
         case .cocoaWindow:
             a += ["-device", "virtio-ramfb-gl,hostmem=8G,blob=true,venus=true,neptune=true,max_outputs=2"]
             a += ["-display", "cocoa,gl=es"]
@@ -457,10 +477,17 @@ public struct QEMUCommand: Sendable {
         }
         a += ["-qmp", "unix:\(p(run.qmpSocket)),server=on,wait=off"]
         a += ["-qmp", "unix:\(p(run.controlSocket)),server=on,wait=off"]
-        a += ["-qmp", "unix:\(p(run.inputSocket)),server=on,wait=off"]
+        // Guest input: a monitor on QEMU's stdin, a socket only the owning
+        // process holds (`VMProcess`), never a path. Patched QEMU
+        // (patches/qemu/0006) refuses input on every other monitor
+        // (docs/spikes/real-input-only.md §4).
+        a += ["-chardev", "socket,id=\(Self.inputChardev),fd=0", "-mon", "chardev=\(Self.inputChardev),mode=control"]
         if options.startPaused { a += ["-S"] }
         return a
     }
+
+    /// The chardev patches/qemu/0006 accepts guest input from.
+    public static let inputChardev = "seemless-input"
 
     /// Environment additions for the QEMU process (docs/02; S1 findings).
     public var environment: [String: String] {

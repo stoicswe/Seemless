@@ -39,6 +39,8 @@ Seemless.app/Contents/
 └── Resources/
     ├── qemu/       edk2-aarch64-code.fd, efi-virtio.rom, keymaps/, firmware/
     ├── image/      answer files, WinPE and guest scripts, recipes (no inventory)
+    ├── guest-tools/ agent/ (seemless-agent-svc.exe, seemless-agent.exe, seemless-tools-setup.exe,
+    │               install.cmd, version.txt), install.cmd, seemless-tools.iso (no drivers)
     └── Licenses/   THIRD-PARTY-NOTICES.md, Seemless-LICENSE.txt, each licence file
 ```
 
@@ -87,7 +89,19 @@ Seemless.app/Contents/
   dylib id that is not `@rpath/<leaf>`; anything naming `build/prefix`, a
   home directory or Homebrew; a minimum macOS newer than
   `LSMinimumSystemVersion`. It also fails on any Windows driver file
-  (`.inf`, `.sys`, `.cat`) or a `Resources/guest-drivers` folder.
+  (`.inf`, `.sys`, `.cat`) or a `Resources/guest-drivers` folder, and when
+  `Resources/guest-tools` lacks the agent, `seemless-tools-setup.exe`,
+  `install.cmd` or `seemless-tools.iso`, the ISO carries drivers, or the
+  agent is an `--msvc` build.
+- **Guest tools** (owner, 2026-12-15): `package-release.sh` builds them with
+  `guest/tools/build.sh --out build/release/guest-tools` (needs the
+  `aarch64-pc-windows-gnullvm` target and LLVM-MinGW: `scripts/bootstrap.sh
+  --fetch-llvm-mingw`), so every new VM gets the agent and VMs without one
+  get a tools CD built with the downloaded drivers (docs/06 "Installing
+  tools without an agent"). `scripts/release/agent_licenses.py` writes the
+  licences of the Rust crates, Rust std and the LLVM-MinGW runtime linked
+  into the exes for the notices; `source-archive.sh` adds `cargo vendor` of
+  the agent's crates (it may download from crates.io).
 
 ### Guest drivers: downloaded on the user's Mac, not bundled (Q13)
 
@@ -121,9 +135,14 @@ can be bumped alone). `GuestDrivers.locate()` looks there after an explicit fold
 and the bundle's `Resources/guest-drivers` (kept empty in releases) and
 before a developer's `build/guest-drivers`; a downloaded folder holding
 only NetKVM and vioserial (the graphics download failed) is still used when
-nothing else is found. Offline, the welcome flow says so under each
-driver's line and offers Try Again; Windows can still install without
-them (basic graphics, no network, no agent).
+nothing else is found. Every new VM waits for them (owner, 2026-12-15):
+the welcome flow and the New VM sheet start the download and keep Install
+Windows / Create disabled until it is done; offline they say so and offer
+Try Again; `createAutomatic` waits for a running download and refuses to
+build without the drivers (an alert, or Try Again in the welcome flow).
+`seemlessctl image build` downloads missing drivers first
+(`GuestDriverSetup.ensure`) and stops with "Try again once this Mac is
+online" if it cannot; `--no-drivers` builds without them on purpose.
 
 - `seemlessctl drivers [status]` prints each pin, its install and the folder
   installs would use; `seemlessctl drivers fetch [--root <dir>] [--release
@@ -268,7 +287,8 @@ from pinned source for macOS 26 and QEMU drops gnutls, SDL, libusb and zstd
 4. **Guest drivers** (Q13, decided 2026-12-14): never bundled; the app
    downloads UTM's signed release on the user's Mac (above). NetKVM and
    vioserial are downloaded from Fedora's virtio-win the same way (owner,
-   2026-12-14). Guest tools (the agent) wait for Q12.
+   2026-12-14). Guest tools (the agent): bundled since 2026-12-15 (Q12
+   settled: LLVM-MinGW build, no Microsoft CRT).
 5. QEMU logs `rom: file vgabios-ramfb.bin … No such file` at start: the
    ramfb device looks for SeaBIOS's legacy VGA ROM, which UEFI on aarch64
    does not use. Not bundled on purpose (SeaBIOS is LGPL-3.0); harmless.
