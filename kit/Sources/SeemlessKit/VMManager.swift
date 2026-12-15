@@ -174,6 +174,19 @@ public actor VMManager {
         return request
     }
 
+    /// Adds byte channel `channel` to the running VM, or returns the one it
+    /// has (runner contract §2A.9, `GuestChannels`). Uses the owner's QMP or
+    /// the control monitor, never the input monitor.
+    public func openChannel(_ name: String, channel: String) async throws -> GuestChannels.Channel {
+        let state = await status(of: name).state
+        guard state == .running || state == .paused else { throw GuestLaunch.LaunchError.notRunning(name) }
+        let config = try store.load(name)
+        let directory = store.files(for: name).directory
+        return try await withQMP(name) { qmp in
+            try await GuestChannels.open(name: channel, vmDirectory: directory, config: config, host: QMPChannelHost(qmp: qmp))
+        }
+    }
+
     /// A guest input connection for a VM this process started
     /// (`VMProcess.openGuestInput`). Nobody else can send guest input
     /// (docs/spikes/real-input-only.md §4), so a VM started elsewhere has none.

@@ -110,6 +110,8 @@ public enum RunnerMain {
             case .failure(let e): io.note("failed \(e.failure.rawValue): \(e.reason)"); return 125
             case .success(let fd): return await query(inv.command, fd: fd, io: io)
             }
+        case .channel(_, let target, _):
+            return await channel(target: target, inv: inv, root: root, executable: executable, io: io)
         case .launch, .runFile, .tool:
             return await runCommand(inv, root: root, executable: executable, io: io)
         }
@@ -184,7 +186,35 @@ public enum RunnerMain {
         }
     }
 
-    static func query(_ c: RunnerContract.Command, fd: Int32, io: IO) async -> Int32 {
+    /// `channel` (§2A.9): 126 for quarantine and the limit, 125 for an
+    /// unsafe socket folder or a VM failure.
+    static func channel(target: String, inv: RunnerContract.Invocation, root: URL, executable: URL, io: IO) async -> Int32 {
+        func failed(_ f: RunnerContract.Failure, _ why: String) -> Int32 {
+            let o = RunnerContract.Outcome.failed(f, why)
+            io.stderr(Data((o.finalLine + "\n").utf8))
+            return o.status
+        }
+        if let config = config(target, root: root), let why = GuestChannels.quarantineReason(config) {
+            return failed(.refused, why)
+        }
+        if let why = checkTarget(target, root: root) { return failed(.vm, why) }
+        do { try GuestChannels.prepareDirectory() } catch { return failed(.runner, error.description) }
+        switch await connect(root: root, executable: executable, io: io) {
+        case .failure(let e): return failed(e.failure, e.reason)
+        case .success(let fd): return await query(inv.command, fd: fd, io: io, failureStatus: true)
+        }
+    }
+
+    static func config(_ vm: String, root: URL) -> VMConfig? {
+        let files = VMFiles(directory: StorageLayout(root: root).vm(named: vm))
+        guard RunnerContract.checkText(vm) == nil, !vm.contains("/"), !vm.hasPrefix("."),
+              let data = FileManager.default.contents(atPath: files.config.path(percentEncoded: false)) else { return nil }
+        return try? JSONDecoder().decode(VMConfig.self, from: data)
+    }
+
+    /// `failureStatus`: a broker failure exits with its contract status
+    /// (126 refused, 127 usage) and a final `failed` line; otherwise 125.
+    static func query(_ c: RunnerContract.Command, fd: Int32, io: IO, failureStatus: Bool = false) async -> Int32 {
         defer { close(fd) }
         guard let req = RunnerWire.request(c), RunnerWire.send(req, fd: fd) else { io.note("failed runner: broker gone"); return 125 }
         for await line in RunnerWire.lines(fd: fd) {
@@ -195,8 +225,10 @@ public enum RunnerMain {
                 io.stdout(RunnerContract.encode(v["value"] ?? .object([:])))
                 return 0
             case "failed":
-                io.note("failed \(v["failure"]?.stringValue ?? "runner"): \(RunnerContract.oneLine(v["reason"]?.stringValue ?? ""))")
-                return 125
+                let f = v["failure"]?.stringValue.flatMap(RunnerContract.Failure.init(rawValue:)) ?? .runner
+                let o = RunnerContract.Outcome.failed(f, v["reason"]?.stringValue ?? "")
+                io.stderr(Data((o.finalLine + "\n").utf8))
+                return failureStatus ? o.status : 125
             default: continue
             }
         }
@@ -225,6 +257,11 @@ public enum RunnerMain {
         case .launch(let l): target = l.target
         case .runFile(_, let t, _, _, _, _), .tool(_, let t, _, _): target = t
         default: return fail(.usage, "not a run command")
+        }
+        // run-file moves a Mac file into the VM: quarantine's Files rule, as
+        // for `channel` (§2A.10).
+        if case .runFile = command, let config = config(target, root: root), let why = GuestChannels.quarantineReason(config) {
+            return fail(.refused, why)
         }
         if let why = checkTarget(target, root: root) { return fail(.vm, why) }
         // Signals: end the launch gracefully (the broker forces after 10 s).

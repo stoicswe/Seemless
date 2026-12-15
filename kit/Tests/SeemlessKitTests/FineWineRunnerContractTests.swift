@@ -51,6 +51,18 @@ private final class Rig: @unchecked Sendable {
         try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
         try JSONEncoder().encode(VMConfig(name: "Windows 11", cpuCount: 2, memoryMiB: 4096, macAddress: "02:00:00:00:00:01"))
             .write(to: files.config)
+        // §2A.10: Mac files for `run-file` ({dir}/…).
+        try Data("MZ".utf8).write(to: dir.appending(path: "fwsteam.exe"))
+        try Data("MZ".utf8).write(to: dir.appending(path: "con.EXE"))
+        try Data("MZ".utf8).write(to: dir.appending(path: "helper.dll"))
+        try FileManager.default.createDirectory(at: dir.appending(path: "folder.exe"), withIntermediateDirectories: true)
+        try? FileManager.default.createSymbolicLink(at: dir.appending(path: "link.exe"), withDestinationURL: dir.appending(path: "fwsteam.exe"))
+        // §2A.9: channels are refused here (agent on, Files off).
+        let qFiles = VMFiles(directory: layout.vm(named: "Quarantined (Files off)"))
+        try FileManager.default.createDirectory(at: qFiles.directory, withIntermediateDirectories: true)
+        var q = VMConfig(name: "Quarantined (Files off)", cpuCount: 2, memoryMiB: 4096, macAddress: "02:00:00:00:00:02")
+        q.quarantine = Quarantine(agent: true, files: false)
+        try JSONEncoder().encode(q).write(to: qFiles.config)
         agentSocket = URL(filePath: "/tmp/fw-contract-\(id).sock")
         let script = try MockAgentScript.load(fixtures.appending(path: "agent.json"))
         let log = mockLog
@@ -127,6 +139,15 @@ private func runRunner(_ exe: URL, _ argv: [String], cwd: URL,
     return Run(status: p.terminationStatus, stdout: outBox.all.joined(), stderr: errText.all.joined())
 }
 
+/// What arrives on `fd` within `timeout` seconds ("" for nothing).
+private func readSome(_ fd: Int32, timeout: Double) -> String {
+    var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+    guard poll(&p, 1, Int32(timeout * 1000)) > 0 else { return "" }
+    var buf = [UInt8](repeating: 0, count: 256)
+    let n = read(fd, &buf, buf.count)
+    return n > 0 ? String(decoding: buf[..<n], as: UTF8.self) : ""
+}
+
 @Suite(.serialized)
 struct FineWineRunnerContractTests {
     @Test func casesFromTheFixtureTable() async throws {
@@ -144,6 +165,7 @@ struct FineWineRunnerContractTests {
             var argv = (c["argv"]?.arrayValue ?? []).compactMap(\.stringValue).map {
                 $0.replacingOccurrences(of: "{prefix}", with: rig.prefix.path(percentEncoded: false))
                     .replacingOccurrences(of: "{result}", with: result)
+                    .replacingOccurrences(of: "{dir}", with: rig.dir.path(percentEncoded: false))
             }
             argv += ["--root", rig.root.path(percentEncoded: false)]
             let sig: Int32? = c["signal"]?.stringValue == "TERM" ? SIGTERM : nil
@@ -190,6 +212,48 @@ struct FineWineRunnerContractTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(await rig.broker.activeLaunches.isEmpty)
+    }
+
+    /// `channel` (§2A.9) end to end through the runner, with an echo "guest".
+    @Test func channelIsIdempotentLimitedPrivateAndOneClientAtATime() async throws {
+        guard let exe = runnerExecutable() else {
+            Issue.record("seemless-finewine-runner not built next to the tests")
+            return
+        }
+        let rig = try await Rig()
+        defer { Task { await rig.close() } }
+        let p = rig.prefix.path(percentEncoded: false), r = rig.root.path(percentEncoded: false)
+        func channel(_ name: String) async throws -> Run {
+            try await runRunner(exe, ["channel", "--prefix", p, "--target", "Windows 11", "--name", name, "--root", r], cwd: rig.prefix)
+        }
+        let first = try await channel("steam")
+        #expect(first.status == 0, "\(first.stderr)")
+        let v = try JSONDecoder().decode(JSONValue.self, from: Data(first.stdout.utf8))
+        let socket = try #require(v["socket"]?.stringValue)
+        #expect(v["port"]?.stringValue == "app.seemless.chan.steam")
+        #expect(socket.hasPrefix(GuestChannels.directory() + "/") && socket.utf8.count <= 100)
+        let again = try await channel("steam")
+        #expect(again.status == 0 && again.stdout == first.stdout, "\(again.stdout)")
+        var st = stat()
+        #expect(lstat(socket, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK && st.st_mode & 0o777 == 0o600)
+        #expect(lstat(GuestChannels.directory(), &st) == 0 && st.st_mode & 0o777 == 0o700 && st.st_uid == getuid())
+
+        for n in ["files", "c", "d"] { #expect(try await channel(n).status == 0) }
+        let fifth = try await channel("e")
+        #expect(fifth.status == 126, "\(fifth.stderr)")
+        #expect(fifth.finalLine.hasPrefix("seemless: failed refused: the VM already has 4 channels"), "\(fifth.finalLine)")
+
+        // Bytes go through; a second client waits and gets nothing until
+        // the first closes.
+        let c1 = try UnixSocket.connect(path: socket)
+        #expect(write(c1, "ping", 4) == 4)
+        #expect(readSome(c1, timeout: 2) == "ping")
+        let c2 = try UnixSocket.connect(path: socket)
+        defer { close(c2) }
+        #expect(write(c2, "pong", 4) == 4)
+        #expect(readSome(c2, timeout: 0.3) == "")
+        close(c1)
+        #expect(readSome(c2, timeout: 2) == "pong")
     }
 
     /// `stop --force` from a second runner ends a running launch (137).

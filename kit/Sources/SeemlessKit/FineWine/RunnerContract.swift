@@ -53,6 +53,8 @@ public enum RunnerContract {
         case programs(prefix: String, target: String, icons: String)
         case stop(prefix: String, target: String, force: Bool)
         case running(prefix: String)
+        /// §2A.9 (`channel.v1`): a named byte channel into the guest.
+        case channel(prefix: String, target: String, name: String)
 
         public var isRun: Bool {
             switch self {
@@ -94,7 +96,7 @@ public enum RunnerContract {
         var args: [String] = []
         var force = false
         var i = 1
-        let valued: Set<String> = ["prefix", "target", "app-key", "path", "cwd", "arg", "wait", "result", "file", "tool", "icons", "root"]
+        let valued: Set<String> = ["prefix", "target", "app-key", "path", "cwd", "arg", "wait", "result", "file", "tool", "icons", "root", "name"]
         // First pass for --result, so a later usage error can still write it.
         var resultSeen: String?
         do {
@@ -208,6 +210,10 @@ public enum RunnerContract {
             allowsForce = true
             command = .stop(prefix: try prefix(), target: try target(), force: force)
         case "running": command = .running(prefix: try prefix())
+        case "channel":
+            let p = try prefix(), t = try target(), n = try need("name")
+            if let why = GuestChannels.checkName(n) { throw fail("--name: \(why)") }
+            command = .channel(prefix: p, target: t, name: n)
         default: throw fail("unknown command \"\(clip(name))\"")
         }
         if let extra = options.keys.sorted().first(where: { !used.contains($0) }) {
@@ -357,8 +363,12 @@ public enum RunnerContract {
 
     // MARK: Query outputs (§2A.4)
 
+    /// Additive features this runner has (§2A.9: `hello` lists them).
+    public static let features = ["channel.v1"]
+
     public static func helloJSON(version: String) -> JSONValue {
-        ["protocol": .number(Double(protocolVersion)), "runner": .string(runnerName), "version": .string(version)]
+        ["protocol": .number(Double(protocolVersion)), "runner": .string(runnerName), "version": .string(version),
+         "features": .array(features.map { .string($0) })]
     }
 
     public struct Target: Sendable, Equatable {
@@ -417,4 +427,8 @@ public enum RunnerContract {
     }
 
     public static func stoppedJSON(_ n: Int) -> JSONValue { ["stopped": .number(Double(n))] }
+
+    public static func channelJSON(_ c: GuestChannels.Channel) -> JSONValue {
+        ["socket": .string(c.socket), "port": .string(c.port)]
+    }
 }

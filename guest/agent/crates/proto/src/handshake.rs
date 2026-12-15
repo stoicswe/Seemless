@@ -38,6 +38,10 @@ pub mod capability {
     /// ProcessStarted, ProcessOutput, ProcessExited, TerminateProcess
     /// (docs/06 "Session agent: processes"; the FineWine runner, WP6.9).
     pub const PROCESS: &str = "process.v1";
+    /// PrepareChannel: the service lets the signed-in user's programs open
+    /// a hot-added byte channel port (runner contract §2A.9; docs/06
+    /// "Service: byte channels"). Implemented by the service itself.
+    pub const CHANNEL: &str = "channel.v1";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -151,6 +151,7 @@ public actor VMProcess {
             }
             try? fm.removeItem(at: socket)
         }
+        GuestChannels.removeSockets(vmDirectory: files.directory)   // left by a crash
         try fm.createDirectory(at: files.tpmState, withIntermediateDirectories: true)
         try fm.createDirectory(at: files.logs, withIntermediateDirectories: true)
         // SMBIOS tables for "Present as a physical PC" (QEMUCommand.supportFiles).
@@ -377,6 +378,7 @@ public actor VMProcess {
         qemuLogHandle = nil
         try? FileManager.default.removeItem(at: files.runningRecord)
         for socket in run.sockets { try? FileManager.default.removeItem(at: socket) }
+        GuestChannels.removeSockets(vmDirectory: files.directory)   // §2A.9: channels end with QEMU
         // Keep the run directory only if something unexpected is still in it
         // (qemu.log is archived to the VM's logs directory first).
         try? FileManager.default.removeItem(at: run.qemuLog)

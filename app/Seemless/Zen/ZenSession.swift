@@ -179,7 +179,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// What the session asks the agent for.
     nonisolated static let capabilities = [AgentHandshake.Capability.core, AgentHandshake.Capability.windows,
                                            AgentHandshake.Capability.atlas, AgentHandshake.Capability.notifications,
-                                           AgentHandshake.Capability.process]
+                                           AgentHandshake.Capability.process, AgentHandshake.Capability.channel]
 
     /// Connects to a running VM. `agentSocket` is the VM's agent channel, or
     /// a `seemlessctl mock-agent` socket while the Windows agent does not exist.

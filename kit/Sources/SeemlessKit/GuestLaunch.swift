@@ -47,18 +47,33 @@ public enum GuestLaunch {
         }
     }
 
-    public static func isSupported(_ url: URL) -> Bool { allowedExtensions.contains(url.pathExtension.lowercased()) }
+    public static func isSupported(_ url: URL) -> Bool { allowedExtensions.contains(split(url).ext.lowercased()) }
 
-    /// A name Windows accepts: reserved characters become "_", the extension
-    /// is kept in lower case, at most 120 characters.
+    /// Stem and extension at the last ".", also for names URL treats as
+    /// having none (`..exe`).
+    static func split(_ url: URL) -> (stem: String, ext: String) {
+        let name = url.lastPathComponent
+        guard let dot = name.lastIndex(of: ".") else { return (name, "") }
+        return (String(name[..<dot]), String(name[name.index(after: dot)...]))
+    }
+
+    /// A name Windows accepts: reserved characters become "_", a reserved
+    /// device name (CON, NUL, COM1, …) gets a "_" in front, the extension
+    /// is kept in lower case, the stem is at most 120 characters.
     public static func guestFileName(for url: URL) -> String {
-        let ext = url.pathExtension.lowercased()
-        var stem = url.deletingPathExtension().lastPathComponent
+        let ext = split(url).ext.lowercased()
+        var stem = split(url).stem
         let bad = CharacterSet(charactersIn: "<>:\"/\\|?*").union(.controlCharacters)
         stem = String(stem.unicodeScalars.map { bad.contains($0) ? "_" : Character($0) })
         stem = stem.trimmingCharacters(in: CharacterSet(charactersIn: " ."))
         if stem.isEmpty { stem = "installer" }
-        return String(stem.prefix(120)) + "." + ext
+        stem = String(stem.prefix(120))
+        // Windows treats these as devices whatever the extension.
+        let device = stem.split(separator: ".", maxSplits: 1).first.map { $0.uppercased().trimmingCharacters(in: .whitespaces) } ?? ""
+        var reserved: Set<String> = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"]
+        for n in 1...9 { reserved.insert("COM\(n)"); reserved.insert("LPT\(n)") }
+        if reserved.contains(device) { stem = "_" + stem }
+        return stem + "." + ext
     }
 
     /// Builds the launch drive for `installer` in `directory`.
@@ -113,6 +128,34 @@ public enum GuestLaunch {
             throw error
         }
         return Request(id: id, fileName: name, image: image)
+    }
+
+    /// Finds the letter of a launch drive made with `autoRun: false`: a
+    /// `cmd.exe` probe (unelevated, `LaunchProcess`) looks for its marker
+    /// file on D:–Z:, once a second for up to `seconds`.
+    public static func findDriveLetter(_ request: Request, processes: GuestProcesses, seconds: Int = 30) async throws -> String? {
+        let marker = markerName(request.id)
+        let letters = "DEFGHIJKLMNOPQRSTUVWXYZ".map { String($0) }.joined(separator: " ")
+        let probe = GuestProcesses.Launch(
+            target: .path(#"C:\Windows\System32\cmd.exe"#),
+            args: ["/d", "/c", "for %d in (\(letters)) do @if exist %d:\\\(marker) echo %d"],
+            waitTree: false, captureOutput: true)
+        for _ in 0..<seconds {
+            try Task.checkCancellation()
+            let (_, events) = try await processes.launch(probe)
+            var out = Data()
+            for await e in events {
+                switch e {
+                case .output(let stderr, let d): if !stderr && out.count < 64 { out.append(d) }
+                case .exited: break
+                case .lost(let r): throw RunnerBrokerError(.vm, r)
+                }
+            }
+            let text = String(decoding: out.prefix(64), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.count == 1, let c = text.first, c.isASCII, ("D"..."Z").contains(String(c)) { return text }
+            try await Task.sleep(for: .seconds(1))
+        }
+        return nil
     }
 
     /// The marker on a drive made with `autoRun: false`.

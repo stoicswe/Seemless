@@ -44,6 +44,22 @@ and kernel drivers. It would not need Wine.
      dependencies");
    - **network** access for games ("Network").
 
+> **2026-12-15, owner decision (finewine-runner.md §3 Q11):** the generic
+> runner command `channel` (feature `channel.v1`, finewine-runner.md
+> §2A.9) **replaces `seemlessctl steam-run` and the `seemless.steam`
+> port** described below. Neither is built.
+> - Seemless provides only a named byte channel, `app.seemless.chan.<name>`:
+>   QEMU's socket chardev over a hot-added virtio-serial port.
+> - FineWine's Steam tool starts its own Mac proxy on that socket, and
+>   launches its guest helper through the runner's `launch`. Stop and exit
+>   work as for any runner launch.
+> - Game files reach the guest (PoC) through `run-file` and a second
+>   channel.
+>
+> The proof-of-concept code is in FineWine, under
+> `runtime-extras/steam-bridge/vm/`. Where this note and the text below
+> differ, this note wins.
+
 ## Verdict
 
 **Feasible as a proof of concept.**

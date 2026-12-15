@@ -148,6 +148,8 @@ pub enum Input {
     SessionClosed,
     /// The console session now (polled by the service every few seconds).
     SessionState(SessionState),
+    /// A `PrepareChannel` the loop ran on a worker thread finished.
+    ChannelPrepared { seq: u64, epoch: u64, result: Result<(), String> },
 }
 
 #[derive(Debug, PartialEq)]
@@ -158,6 +160,39 @@ pub enum Output {
     CloseSession(String),
     /// Something worth a line in the service log.
     Log(String),
+    /// Make byte channel `name` usable by the user's programs, on a worker
+    /// thread (it waits for Windows to publish the port), then hand back
+    /// `Input::ChannelPrepared` with the same seq and epoch.
+    PrepareChannel { seq: u64, epoch: u64, name: String },
+}
+
+/// Longest byte channel name (runner contract §2A.9).
+pub const MAX_CHANNEL_NAME: usize = 32;
+/// `PrepareChannel`s on worker threads at once.
+pub const MAX_CHANNEL_JOBS: usize = 4;
+
+/// Port-name prefix of byte channels; the agent's own ports
+/// (`app.seemless.agent.0`, `app.seemless.bulk.0`) never match it.
+pub const CHANNEL_PORT_PREFIX: &str = "app.seemless.chan.";
+
+/// The device path `PrepareChannel` may change: only
+/// `\\.\Global\app.seemless.chan.<name>` for a valid name. Nothing
+/// else (no other port, no path components) can come out of it.
+pub fn channel_port_path(name: &str) -> Result<String, String> {
+    validate_channel_name(name)?;
+    let port = format!("{CHANNEL_PORT_PREFIX}{name}");
+    Ok(format!(r"\\.\Global\{port}"))
+}
+
+/// A byte channel name: `[a-z0-9-]{1,32}` (the port is `app.seemless.chan.<name>`).
+pub fn validate_channel_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > MAX_CHANNEL_NAME {
+        return Err(format!("channel name must be 1-{MAX_CHANNEL_NAME} characters"));
+    }
+    if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        return Err("channel name may only hold a-z, 0-9 and '-'".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -186,6 +221,11 @@ pub struct Router {
     to_session: HashMap<u64, u64>,
     /// host seq of a forwarded session request → pipe seq.
     to_host: HashMap<u64, u64>,
+    /// Counts host connections: a finished `PrepareChannel` of an older
+    /// connection is not answered.
+    host_epoch: u64,
+    /// `PrepareChannel`s still running.
+    channel_jobs: usize,
 }
 
 impl Router {
@@ -203,6 +243,8 @@ impl Router {
             session_seq: 0,
             to_session: HashMap::new(),
             to_host: HashMap::new(),
+            host_epoch: 0,
+            channel_jobs: 0,
         }
     }
 
@@ -234,6 +276,20 @@ impl Router {
                 self.drop_session(&mut out, "replaced by a new session agent");
                 self.session = SessionLink::AwaitingHello;
                 self.session_seq = 0;
+            }
+            Input::ChannelPrepared { seq, epoch, result } => {
+                self.channel_jobs = self.channel_jobs.saturating_sub(1);
+                match &result {
+                    Ok(()) => out.push(Output::Log(format!("channel ready (request {seq})"))),
+                    Err(why) => out.push(Output::Log(format!("channel not ready (request {seq}): {why}"))),
+                }
+                if epoch == self.host_epoch && self.host_negotiated.is_some() {
+                    let body = match result {
+                        Ok(()) => Body::Ack(Ack {}),
+                        Err(why) => Body::Error(ProtoError { code: error::Code::Internal as i32, message: why }),
+                    };
+                    self.reply_host(&mut out, seq, body);
+                }
             }
             Input::Session(env) => self.on_session(env, &mut out),
             Input::SessionClosed => self.drop_session(&mut out, "session agent exited"),
@@ -279,6 +335,7 @@ impl Router {
 
     /// Forgets everything tied to the host connection (seqs, mappings).
     fn drop_host_connection(&mut self, out: &mut Vec<Output>) {
+        self.host_epoch += 1;
         self.host_hello = None;
         self.host_negotiated = None;
         // Host requests the session is still working on: their replies have
@@ -390,6 +447,21 @@ impl Router {
                 self.reply_host(out, env.seq, reply);
             }
             Body::RunCommand(_) => self.reply_host(out, env.seq, Self::unsupported("RunCommand")),
+            Body::PrepareChannel(p) => {
+                let negotiated = self.host_negotiated.as_ref().is_some_and(|n| n.capabilities.iter().any(|c| c == capability::CHANNEL));
+                if !negotiated {
+                    self.reply_host(out, env.seq, Self::unsupported("PrepareChannel without channel.v1"));
+                } else if let Err(why) = validate_channel_name(&p.name) {
+                    self.reply_host(out, env.seq, Body::Error(ProtoError { code: error::Code::Invalid as i32, message: why }));
+                } else if self.channel_jobs >= MAX_CHANNEL_JOBS {
+                    let e = Body::Error(ProtoError { code: error::Code::Busy as i32, message: "too many channels being prepared".into() });
+                    self.reply_host(out, env.seq, e);
+                } else {
+                    self.channel_jobs += 1;
+                    out.push(Output::Log(format!("preparing channel {} (request {})", p.name, env.seq)));
+                    out.push(Output::PrepareChannel { seq: env.seq, epoch: self.host_epoch, name: p.name });
+                }
+            }
             body if is_session_request(&body) => self.forward_to_session(env.seq, body, out),
             // Pong, or a guest→host message sent the wrong way.
             _ => {}
@@ -592,7 +664,7 @@ impl Router {
 /// What the service itself implements: core and the system family
 /// (GuestInfo, UpdateTools, TimeSync, Shutdown, SetHostInfo, SessionState).
 fn base_capabilities() -> Vec<String> {
-    let mut caps = vec![capability::CORE.to_owned(), capability::SYSTEM.to_owned()];
+    let mut caps = vec![capability::CORE.to_owned(), capability::SYSTEM.to_owned(), capability::CHANNEL.to_owned()];
     caps.sort();
     caps
 }
@@ -747,7 +819,7 @@ mod tests {
         assert_eq!((h[0].seq, h[0].reply_to), (1, 1));
         let Some(Body::Hello(ours)) = &h[0].body else { panic!() };
         assert_eq!(ours.role, Role::GuestService as i32);
-        assert_eq!(ours.capabilities, ["core.v1", "system.v1"]);
+        assert_eq!(ours.capabilities, ["channel.v1", "core.v1", "system.v1"]);
         assert_eq!(r.host().unwrap().capabilities, ["core.v1"]);
     }
 
@@ -850,7 +922,7 @@ mod tests {
         let mut r = router();
         let out = r.handle(Input::Host(env(1, 0, Body::Hello(host_hello()))));
         let Some(Body::Hello(h)) = &to_host(&out)[0].body else { panic!() };
-        assert_eq!(h.capabilities, vec!["core.v1".to_owned(), "system.v1".to_owned()]);
+        assert_eq!(h.capabilities, vec!["channel.v1".to_owned(), "core.v1".to_owned(), "system.v1".to_owned()]);
     }
 
     #[test]
@@ -950,6 +1022,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn channel_names_map_only_to_channel_ports() {
+        assert_eq!(channel_port_path("steam").unwrap(), r"\\.\Global\app.seemless.chan.steam");
+        assert_eq!(channel_port_path("a-9").unwrap(), r"\\.\Global\app.seemless.chan.a-9");
+        let x32 = "x".repeat(32);
+        assert!(channel_port_path(&x32).is_ok());
+        for bad in ["", "Steam", "agent.0", "..\\..\\app.seemless.agent.0", "../agent", "a/b", "a\\b", "a.b", "a:b", "a b",
+                    "a\0b", "ä", "x\u{202e}", &"x".repeat(33)] {
+            assert!(channel_port_path(bad).is_err(), "{bad:?} accepted");
+        }
+        // Whatever is accepted is a channel port, never one of the agent's.
+        for ok in ["agent", "bulk", "0", "-", "agent-0"] {
+            let p = channel_port_path(ok).unwrap();
+            assert!(p.starts_with(r"\\.\Global\app.seemless.chan."), "{p}");
+            assert_eq!(p.matches('\\').count(), 4, "{p}");
+            assert!(!p.contains("app.seemless.agent.") && !p.contains("app.seemless.bulk."), "{p}");
+        }
+    }
+
+    #[test]
+    fn prepare_channel_is_checked_then_run_and_answered_on_the_same_connection() {
+        use proto::v1::PrepareChannel;
+        let prep = |n: &str| Body::PrepareChannel(PrepareChannel { name: n.into() });
+        // A host that did not ask for channel.v1 is refused.
+        let mut r = router();
+        r.handle(Input::Host(env(1, 0, Body::Hello(host_hello()))));
+        let out = r.handle(Input::Host(env(2, 0, prep("steam"))));
+        let Some(Body::Error(e)) = &to_host(&out)[0].body else { panic!("{out:?}") };
+        assert_eq!(e.code, error::Code::Unsupported as i32);
+
+        let mut r = router();
+        let hello = handshake::hello(Role::Host, "host", &[capability::CORE, capability::CHANNEL]);
+        r.handle(Input::Host(env(1, 0, Body::Hello(hello.clone()))));
+        for (seq, bad) in [(2, ""), (3, "Steam"), (4, "a.b"), (5, "../x"), (6, &"x".repeat(33))] {
+            let out = r.handle(Input::Host(env(seq, 0, prep(bad))));
+            let Some(Body::Error(e)) = &to_host(&out)[0].body else { panic!("{bad:?} accepted") };
+            assert_eq!(e.code, error::Code::Invalid as i32, "{bad:?}");
+            assert!(!out.iter().any(|o| matches!(o, Output::PrepareChannel { .. })));
+        }
+        // Valid: handed to a worker, nothing sent yet.
+        let out = r.handle(Input::Host(env(10, 0, prep("steam"))));
+        assert!(to_host(&out).is_empty());
+        let Some(Output::PrepareChannel { seq, epoch, name }) = out.iter().find(|o| matches!(o, Output::PrepareChannel { .. })) else { panic!() };
+        assert_eq!((*seq, name.as_str()), (10, "steam"));
+        let out = r.handle(Input::ChannelPrepared { seq: 10, epoch: *epoch, result: Ok(()) });
+        let h = to_host(&out);
+        assert_eq!((h[0].reply_to, h[0].body.clone()), (10, Some(Body::Ack(Ack {}))));
+
+        // At most MAX_CHANNEL_JOBS at once.
+        let mut epochs = Vec::new();
+        for i in 0..MAX_CHANNEL_JOBS as u64 {
+            let out = r.handle(Input::Host(env(20 + i, 0, prep("files"))));
+            if let Some(Output::PrepareChannel { epoch, .. }) = out.iter().find(|o| matches!(o, Output::PrepareChannel { .. })) { epochs.push(*epoch) }
+        }
+        let out = r.handle(Input::Host(env(30, 0, prep("files"))));
+        let Some(Body::Error(e)) = &to_host(&out)[0].body else { panic!() };
+        assert_eq!(e.code, error::Code::Busy as i32);
+
+        // The host reconnects: an old job's result goes nowhere.
+        r.handle(Input::HostReset);
+        r.handle(Input::Host(env(1, 0, Body::Hello(hello))));
+        let out = r.handle(Input::ChannelPrepared { seq: 20, epoch: epochs[0], result: Err("late".into()) });
+        assert!(to_host(&out).is_empty(), "{out:?}");
+    }
+
     fn update(label: &str, version: &str) -> Body {
         Body::UpdateTools(UpdateTools { iso_volume_label: label.into(), version: version.into() })
     }
@@ -1018,7 +1155,7 @@ mod tests {
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].reply_to, 0);
         let Some(Body::Hello(again)) = &h[0].body else { panic!() };
-        assert_eq!(again.capabilities, ["core.v1", "system.v1", "windows.v1"]);
+        assert_eq!(again.capabilities, ["channel.v1", "core.v1", "system.v1", "windows.v1"]);
     }
 
     #[test]
@@ -1114,7 +1251,7 @@ mod tests {
         assert_eq!(h[0].reply_to, 7);
         assert!(matches!(&h[0].body, Some(Body::Error(e)) if e.code == error::Code::Internal as i32));
         let Some(Body::Hello(hello)) = &h[1].body else { panic!("capabilities changed: fresh Hello") };
-        assert_eq!(hello.capabilities, ["core.v1", "system.v1"]);
+        assert_eq!(hello.capabilities, ["channel.v1", "core.v1", "system.v1"]);
     }
 
     #[test]

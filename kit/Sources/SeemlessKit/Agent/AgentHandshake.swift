@@ -28,6 +28,9 @@ public enum AgentHandshake {
         /// LaunchProcess, ProcessStarted, ProcessOutput, ProcessExited,
         /// TerminateProcess (docs/06 "Session agent: processes"; WP6.9).
         public static let process = "process.v1"
+        /// PrepareChannel: the service lets the user's programs open a
+        /// hot-added byte channel port (runner contract §2A.9; agent 0.0.20).
+        public static let channel = "channel.v1"
     }
 
     public struct Negotiated: Sendable, Equatable {

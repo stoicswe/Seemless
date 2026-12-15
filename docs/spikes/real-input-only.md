@@ -268,34 +268,25 @@ With a release or developer build of Seemless and a VM with agent 0.0.19:
    or a click-counter page: after about 20 clicks they stop arriving until
    you let go for a second.
 
-## 11. Owner questions
+## 11. Owner decisions (2026-12-15)
 
-- **O1 Accessibility.** Voice Control, Switch Control, Keyboard Viewer,
-  Universal Control, Sidecar and remote-desktop tools no longer reach VMs
-  (§8). Options: (a) leave it blocked (*recommended*, the requirement says
-  real peripherals only, and any exception is exactly the path an
-  autoclicker would use: these tools post ordinary synthetic events);
-  (b) allow Apple-signed accessibility processes by pid (an autoclicker
-  can drive Voice Control's "click" commands and AppleScript can drive
-  Keyboard Viewer, so this reopens the hole). Docs/05 states the
-  limitation.
-- **O2 Firmware macros.** The cadence guard (§6) stops fixed-rate
-  autoclickers and anything above 30 presses/s per control. Further
-  options: (a) keep it as is (*recommended*); (b) tighten (run 12, SD 6 ms)
-  to catch slightly jittered macros, at a measurable false-positive rate
-  for fast steady human tapping (rhythm games); (c) block by vendor/product
-  ID of known macro-capable devices: a maintenance burden, blocks
-  ordinary gaming mice from Logitech/Razer/Corsair even with macros off,
-  and is defeated by any generic microcontroller; (d) require a USB or
-  Bluetooth device to have been seen on the Mac's setup screen: impossible
-  for us. None of these can stop a jittered firmware macro.
-- **O3 Boot-from-CD key.** Release builds still press Space at "Press any
-  key to boot from CD" for 40 s when Seemless itself attached install
-  media (first install, tools). It is pre-OS, before any user program can
-  run, and the user can't easily do it themselves at that moment. Keep it
-  (*recommended*) or require the user to press a key?
-- **Built-in keyboard and trackpad** count as real peripherals (they are).
-  Confirm.
+- **O1 Accessibility: decided, keep blocked.** No accessibility or
+  remote-tool exceptions: Voice Control, Switch Control, Keyboard Viewer,
+  Universal Control, Sidecar and remote-desktop tools do not reach VMs
+  (§8). An exception would be the path an autoclicker uses (these tools
+  post ordinary synthetic events, and can themselves be scripted).
+- **O2 Firmware macros: decided, keep as is.** The cadence guard (§6) stays
+  with its current limits (run 20, SD ≤ 4 ms, 30 presses/s, 1 s rest). Not
+  chosen: tighter limits (false positives for fast steady tapping), vendor
+  or product ID blocking (blocks ordinary gaming mice, beaten by any
+  microcontroller). A jittered firmware macro remains undetectable (§6).
+- **O3 Boot-from-CD key: decided, keep it.** Release builds press Space at
+  "Press any key to boot from CD" for 40 s, only when Seemless itself
+  attached the install media (first install, tools). It is pre-OS.
+- **Built-in keyboard and trackpad: decided, allowed** as real peripherals.
+
+Still open:
+
 - **Input goes only to VMs this app started.** A VM started by
   `seemlessctl vm run` gets no keyboard or mouse from the app (it can
   still be shown). Confirm that's acceptable, or the app should restart

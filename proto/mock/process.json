@@ -15,6 +15,8 @@
     "C:\\Tests\\forever.exe": {"untilTerminated": true},
     "C:\\Tests\\stubborn.exe": {"untilTerminated": true, "ignoreClose": true},
     "C:\\Tests\\denied.exe": {"refuse": "denied"},
+    "E:\\fwsteam.exe": {"exitCode": 5, "stdout": "installed\r\n"},
+    "E:\\_CON.exe": {"exitCode": 0},
     "C:\\Tests\\lost.exe": {"untilTerminated": true, "disconnectAfterMs": 300},
     "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App": {"untilTerminated": true}
   }

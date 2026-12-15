@@ -76,7 +76,7 @@ runs it).
   Major mismatch → host offers to update guest tools; minor only informs.
   Features are gated on capability strings (`core.v1`, `system.v1`,
   `windows.v1`, `apps.v1`, `clipboard.v1`, `dragdrop.v1`, `atlas.v1`,
-  `notifications.v1`), used only when
+  `notifications.v1`, `process.v1`, `channel.v1`), used only when
   both sides list them. Hello limits (the guest is untrusted): build ≤ 256
   bytes, ≤ 64 capabilities, each 1–64 bytes of `[a-z0-9._-]`; the role must
   be the opposite of ours.
@@ -530,6 +530,35 @@ Win32 side. Envelope 140–144.
   `GuestProcesses` (SeemlessKit) ends its streams with `.lost` when the
   agent restarts or the connection closes.
 
+### Service: byte channels (channel.v1, agent 0.0.20)
+
+FineWine's runner can ask for named byte channels (runner contract §2A.9,
+`docs/spikes/finewine-runner.md`). The host hot-adds a virtio-serial port
+`app.seemless.chan.<name>` over QMP (`GuestChannels`); the bytes go between
+QEMU's socket and the guest program, past the agent. The agent's only part:
+
+- **Why:** vioserial publishes each port as `\\.\Global\<name>` with a
+  device ACL that admits only SYSTEM and elevated administrators, so an
+  unelevated program (one started by `LaunchProcess`) gets
+  `ERROR_ACCESS_DENIED`, even when it asks for no access at all (seen on wp42, agent 0.0.19).
+- **`PrepareChannel { name } → Ack`**, answered by the service itself
+  (capability `channel.v1`, advertised by the service with or without a
+  session agent):
+  - The name is checked again (`[a-z0-9-]{1,32}`), at most 4 run at once
+    (`BUSY`), and each runs on its own thread; the router stays free.
+  - The thread waits up to 15 s for Windows to publish the port. It opens
+    it as SYSTEM with only `READ_CONTROL | WRITE_DAC` and sets the DACL
+    `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)` (protected; interactive
+    users read/write, as for the session pipe). Then it closes the port.
+  - A port already open in a program is left alone and answered `Ack`.
+  - A result for an earlier host connection is dropped.
+- **Lifetime:** the ACL lives on the device object. A Windows restart puts
+  vioserial's back (the port itself stays while QEMU runs), so the host
+  sends `PrepareChannel` on every runner `channel` call.
+- **Never:** the service doesn't read, write or log channel bytes, and
+  channels have nothing to do with guest input (patch 0006 checks monitors,
+  not serial ports).
+
 ## Message catalogue (v1)
 
 Direction: H→G host to guest, G→H guest to host. This table is the contract;
@@ -686,6 +715,7 @@ Window ids are agent-assigned `u64`s, not raw HWNDs (HWNDs get reused).
 | `ProcessOutput { launch_id, stderr, data }` | G→H | Captured console output, ≤ 4 KiB per chunk |
 | `ProcessExited { launch_id, exit_code, terminated, output_dropped, forced }` | G→H | The launch ended (exit code as Windows reports it, `u32`) |
 | `TerminateProcess { launch_id, force, grace_ms } → Ack` | H→G | End a launch: graceful (`WM_CLOSE`, forced after `grace_ms`, default 10 s) or forced |
+| `PrepareChannel { name } → Ack` | H→G | Service (channel.v1, agent 0.0.20): let interactive users open the hot-added port `app.seemless.chan.<name>` (see "Service: byte channels"); `INTERNAL` if it never appeared |
 
 ### Clipboard and drag and drop
 
@@ -736,6 +766,10 @@ host temp directory that is visible to the guest, and vice versa).
   before they are sent (`GuestProcessRules`), and the agent checks them
   again. The runner broker (WP6.9) re-validates every runner request and
   only launches app keys from the agent's latest `AppList`.
+- Byte channels (`GuestChannels`, channel.v1): names are `[a-z0-9-]{1,32}`
+  on the runner, in the broker and in the agent; at most 4 per VM; the
+  socket folder must be the user's own, 0700 and no symlink; a quarantined
+  VM needs both the agent and Files on. The host never reads channel bytes.
 - `OpenOnHost`: `http/https/mailto` URLs only by default, and only when the
   guest is foreground due to recent user input (within 2 s), otherwise ask.
   Paths must resolve inside a shared folder after symlink resolution.

@@ -143,48 +143,51 @@ extension AppModel {
         }
     }
 
-    /// `run-file`: the Mac file goes on a read-only launch drive (no
-    /// request file, so the guest's launcher task leaves it alone); a
-    /// `cmd.exe` probe finds the drive letter by its marker file.
-    func runnerStage(file: URL, vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> String {
-        let agent = try await runnerAgent(vm: vm, progress: progress)
+    /// `run-file` (§2A.10): the Mac file goes on a new read-only launch
+    /// drive (no request file, so the guest's launcher task leaves it
+    /// alone); a `cmd.exe` probe finds the drive letter by its marker file.
+    /// `keepDrives`: a run-file program still runs from an earlier drive, so
+    /// none is unplugged now.
+    func runnerStage(file: URL, vm: String, keepDrives: Bool, progress: @escaping @Sendable (String) -> Void) async throws -> String {
         guard let manager else { throw RunnerBrokerError(.runner, "Seemless can't find its host stack") }
+        await refresh()
+        guard let item = item(vm) else { throw RunnerBrokerError(.vm, "no VM named “\(vm)” in Seemless") }
+        if let why = GuestChannels.quarantineReason(item.config) { throw RunnerBrokerError(.refused, why) }
+        let agent = try await runnerAgent(vm: vm, progress: progress)
         progress("copying \(file.lastPathComponent) to \(vm)")
         let request: GuestLaunch.Request
         do {
-            request = try await manager.launch(vm, installer: file, autoRun: false)
+            request = try await manager.launch(vm, installer: file, replaceAfter: keepDrives ? .seconds(Int64.max / 4) : .seconds(120),
+                                               autoRun: false)
         } catch {
             throw RunnerBrokerError(.vm, "couldn’t give “\(vm)” the file: \(error)")
         }
-        let marker = GuestLaunch.markerName(request.id)
-        let letters = "DEFGHIJKLMNOPQRSTUVWXYZ".map { String($0) }.joined(separator: " ")
-        let probe = GuestProcesses.Launch(
-            target: .path(#"C:\Windows\System32\cmd.exe"#),
-            args: ["/d", "/c", "for %d in (\(letters)) do @if exist %d:\\\(marker) echo %d"],
-            waitTree: false, captureOutput: true)
-        for _ in 0..<30 {
-            try Task.checkCancellation()
-            if let letter = try await probeLetter(agent.processes, probe) {
-                return "\(letter):\\\(request.fileName)"
-            }
-            try await Task.sleep(for: .seconds(1))
+        guard let letter = try await GuestLaunch.findDriveLetter(request, processes: agent.processes) else {
+            throw RunnerBrokerError(.vm, "Windows didn’t show the launch drive within 30 seconds")
         }
-        throw RunnerBrokerError(.vm, "Windows didn’t show the launch drive within 30 seconds")
+        return "\(letter):\\\(request.fileName)"
     }
 
-    private func probeLetter(_ processes: GuestProcesses, _ probe: GuestProcesses.Launch) async throws -> String? {
-        let (_, events) = try await processes.launch(probe)
-        var out = Data()
-        for await e in events {
-            switch e {
-            case .output(let stderr, let d): if !stderr { out.append(d) }
-            case .exited: break
-            case .lost(let r): throw RunnerBrokerError(.vm, r)
-            }
+    /// `channel` (§2A.9): the VM is started as for a launch (Windows signed
+    /// in, agent up, so the guest's serial driver is loaded), then the port
+    /// is hot-added over the app's own QMP connection.
+    func runnerChannel(vm: String, name: String, progress: @escaping @Sendable (String) -> Void) async throws -> GuestChannels.Channel {
+        guard let manager else { throw RunnerBrokerError(.runner, "Seemless can't find its host stack") }
+        await refresh()
+        guard let item = item(vm) else { throw RunnerBrokerError(.vm, "no VM named “\(vm)” in Seemless") }
+        if let why = GuestChannels.quarantineReason(item.config) { throw GuestChannels.Failure.quarantined(why) }
+        let agent = try await runnerAgent(vm: vm, progress: progress)
+        let channel: GuestChannels.Channel
+        do {
+            channel = try await manager.openChannel(vm, channel: name)
+        } catch let e as GuestChannels.Failure {
+            throw e
+        } catch {
+            throw RunnerBrokerError(.vm, "couldn’t add the channel to “\(vm)”: \(error)")
         }
-        let text = String(decoding: out.prefix(64), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.count == 1, let c = text.first, c.isASCII, c.isUppercase else { return nil }
-        return text
+        progress("making channel \(name) usable in Windows")
+        try await GuestChannels.prepareInGuest(agent.client, name: name)
+        return channel
     }
 
     /// `tool settings`: the VM's Settings sheet in the library window.
@@ -211,11 +214,15 @@ struct AppRunnerBackend: RunnerBackend {
         try await app().runnerAgent(vm: vm, progress: progress)
     }
 
-    func stage(file: URL, vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> String {
-        try await app().runnerStage(file: file, vm: vm, progress: progress)
+    func stage(file: URL, vm: String, keepDrives: Bool, progress: @escaping @Sendable (String) -> Void) async throws -> String {
+        try await app().runnerStage(file: file, vm: vm, keepDrives: keepDrives, progress: progress)
     }
 
     func showSettings(vm: String) async throws {
         try await app().runnerShowSettings(vm: vm)
+    }
+
+    func channel(vm: String, name: String, progress: @escaping @Sendable (String) -> Void) async throws -> GuestChannels.Channel {
+        try await app().runnerChannel(vm: vm, name: name, progress: progress)
     }
 }

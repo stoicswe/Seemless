@@ -10,13 +10,16 @@ public actor DirectRunnerBackend: RunnerBackend {
     private let socketOverride: URL?
     private var agents: [String: RunnerAgent] = [:]
     private var connecting: [String: Task<RunnerAgent, Error>] = [:]
+    /// With a mock agent: each VM's channels echo (no QEMU behind them).
+    private var echoHosts: [String: EchoChannelHost] = [:]
 
     public init(layout: StorageLayout, socket: URL? = nil) {
         self.layout = layout
         self.socketOverride = socket
     }
 
-    public static let capabilities = [AgentHandshake.Capability.core, AgentHandshake.Capability.apps, AgentHandshake.Capability.process]
+    public static let capabilities = [AgentHandshake.Capability.core, AgentHandshake.Capability.apps, AgentHandshake.Capability.process,
+                                      AgentHandshake.Capability.channel]
 
     public func agent(for vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> RunnerAgent {
         if let a = agents[vm], await a.client.negotiated != nil, await a.client.isConnected { return a }
@@ -65,16 +68,86 @@ public actor DirectRunnerBackend: RunnerBackend {
         return a
     }
 
-    public func stage(file: URL, vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> String {
-        throw RunnerBrokerError(.runner, "run-file needs Seemless.app (this broker cannot attach files to the VM)")
+    /// Launch drives this broker attached, per VM (`keepDrives` aside, the
+    /// same 120 s rule as the app).
+    public func stage(file: URL, vm: String, keepDrives: Bool, progress: @escaping @Sendable (String) -> Void) async throws -> String {
+        let files = VMFiles(directory: layout.vm(named: vm))
+        guard let data = FileManager.default.contents(atPath: files.config.path(percentEncoded: false)),
+              let config = try? JSONDecoder().decode(VMConfig.self, from: data) else {
+            throw RunnerBrokerError(.vm, "no VM named '\(vm)'")
+        }
+        if let why = GuestChannels.quarantineReason(config) { throw RunnerBrokerError(.refused, why) }
+        if socketOverride != nil {
+            // Mock agent: no QEMU to attach a drive to; the mock runs E:\<name>.
+            return #"E:\"# + GuestLaunch.guestFileName(for: file)
+        }
+        let agent = try await self.agent(for: vm, progress: progress)
+        guard let remote = VMRemote.attach(files) else {
+            throw RunnerBrokerError(.vm, "VM '\(vm)' is not running (this broker does not start VMs; Seemless does)")
+        }
+        progress("copying \(file.lastPathComponent) to \(vm)")
+        let directory = files.directory.appending(path: "launch", directoryHint: .isDirectory)
+        let request = try await GuestLaunch.makeDrive(for: file, in: directory, autoRun: false)
+        let qmp: QMPClient
+        do { qmp = try await remote.connect() } catch {
+            try? FileManager.default.removeItem(at: request.image)
+            throw RunnerBrokerError(.vm, "can't reach QEMU of '\(vm)': \(error)")
+        }
+        do {
+            await GuestLaunch.removeStale(qmp: qmp, directory: directory, olderThan: keepDrives ? .seconds(Int64.max / 4) : .seconds(120))
+            try await GuestLaunch.attach(request, qmp: qmp)
+            await qmp.close()
+        } catch {
+            await qmp.close()
+            try? FileManager.default.removeItem(at: request.image)
+            throw RunnerBrokerError(.vm, "couldn't give '\(vm)' the file: \(error)")
+        }
+        guard let letter = try await GuestLaunch.findDriveLetter(request, processes: agent.processes) else {
+            throw RunnerBrokerError(.vm, "Windows didn't show the launch drive within 30 seconds")
+        }
+        return "\(letter):\\\(request.fileName)"
     }
 
     public func showSettings(vm: String) async throws {
         throw RunnerBrokerError(.runner, "tool settings needs Seemless.app")
     }
 
+    public func channel(vm: String, name: String, progress: @escaping @Sendable (String) -> Void) async throws -> GuestChannels.Channel {
+        let files = VMFiles(directory: layout.vm(named: vm))
+        guard let data = FileManager.default.contents(atPath: files.config.path(percentEncoded: false)),
+              let config = try? JSONDecoder().decode(VMConfig.self, from: data) else {
+            throw RunnerBrokerError(.vm, "no VM named '\(vm)'")
+        }
+        if socketOverride != nil {
+            let host = echoHosts[vm] ?? EchoChannelHost()
+            echoHosts[vm] = host
+            return try await GuestChannels.open(name: name, vmDirectory: files.directory, config: config, host: host)
+        }
+        guard let remote = VMRemote.attach(files) else {
+            throw RunnerBrokerError(.vm, "VM '\(vm)' is not running (this broker does not start VMs; Seemless does)")
+        }
+        if let why = GuestChannels.checkName(name) { throw GuestChannels.Failure.badName(why) }
+        if let why = GuestChannels.quarantineReason(config) { throw GuestChannels.Failure.quarantined(why) }
+        let agent = try await self.agent(for: vm, progress: progress)
+        let qmp: QMPClient
+        do { qmp = try await remote.connect() } catch { throw RunnerBrokerError(.vm, "can't reach QEMU of '\(vm)': \(error)") }
+        let channel: GuestChannels.Channel
+        do {
+            channel = try await GuestChannels.open(name: name, vmDirectory: files.directory, config: config, host: QMPChannelHost(qmp: qmp))
+            await qmp.close()
+        } catch {
+            await qmp.close()
+            throw error
+        }
+        progress("making channel \(name) usable in Windows")
+        try await GuestChannels.prepareInGuest(agent.client, name: name)
+        return channel
+    }
+
     public func close() async {
         for a in agents.values { await a.client.close() }
         agents = [:]
+        for h in echoHosts.values { await h.close() }
+        echoHosts = [:]
     }
 }

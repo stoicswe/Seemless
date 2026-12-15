@@ -304,7 +304,10 @@ device (built-in, USB, or Bluetooth from Apple's daemons; virtual HID
 devices such as Karabiner, G HUB, VNC and Universal Control are refused),
 and a press is dropped when one button or key repeats with machine
 regularity (`PressCadenceGuard`). Voice Control, Keyboard Viewer, Sidecar,
-Universal Control and remote-desktop tools therefore do not reach VMs.
+Universal Control and remote-desktop tools therefore do not reach VMs
+(owner decided 2026-12-15: keep them blocked, keep the cadence guard as
+is, built-in keyboard and trackpad count as real, and the boot-from-CD
+Space key stays for media Seemless attached).
 In the guest, agent 0.0.19 drops injected input (docs/06).
 
 Input still goes through the VM's virtual pointer and keyboard on display 1,

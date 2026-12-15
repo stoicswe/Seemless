@@ -898,6 +898,17 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     set {_uniqueStorage()._body = .terminateProcess(newValue)}
   }
 
+  /// Byte channels (channel.v1): 145-149. The service makes a hot-added
+  /// virtio-serial port usable by the signed-in user's programs (runner
+  /// contract §2A.9; docs/06 "Service: byte channels").
+  public var prepareChannel: Seemless_V1_PrepareChannel {
+    get {
+      if case .prepareChannel(let v)? = _storage._body {return v}
+      return Seemless_V1_PrepareChannel()
+    }
+    set {_uniqueStorage()._body = .prepareChannel(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Body: Equatable, Sendable {
@@ -969,6 +980,10 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     case processOutput(Seemless_V1_ProcessOutput)
     case processExited(Seemless_V1_ProcessExited)
     case terminateProcess(Seemless_V1_TerminateProcess)
+    /// Byte channels (channel.v1): 145-149. The service makes a hot-added
+    /// virtio-serial port usable by the signed-in user's programs (runner
+    /// contract §2A.9; docs/06 "Service: byte channels").
+    case prepareChannel(Seemless_V1_PrepareChannel)
 
   }
 
@@ -2724,6 +2739,26 @@ public nonisolated struct Seemless_V1_TerminateProcess: Sendable {
   public init() {}
 }
 
+/// Host → service, after the host hot-added the virtio-serial port
+/// `app.seemless.chan.<name>`. The service waits (bounded) for Windows to
+/// publish `\\.\Global\app.seemless.chan.<name>`, then lets interactive
+/// users read and write it: vioserial's own device ACL admits only SYSTEM and
+/// elevated administrators. Reply: Ack, or Error (INVALID for a bad name,
+/// INTERNAL when the port never appeared or its security could not be set).
+/// The service only changes the port's security; it never reads or writes it.
+public nonisolated struct Seemless_V1_PrepareChannel: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// [a-z0-9-]{1,32}.
+  public var name: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 /// Lazy: formats are announced, data is fetched on paste.
 public nonisolated struct Seemless_V1_ClipboardOffer: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -2887,7 +2922,7 @@ nonisolated extension Seemless_V1_DataFormat: SwiftProtobuf._ProtoNameProviding 
 
 nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Envelope"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}reply_to\0\u{2}\u{8}hello\0\u{1}ping\0\u{1}pong\0\u{1}error\0\u{1}ack\0\u{4}\u{6}session_state\0\u{3}set_host_info\0\u{3}time_sync\0\u{1}shutdown\0\u{3}get_guest_info\0\u{3}guest_info\0\u{3}update_tools\0\u{4}\u{e}window_snapshot\0\u{3}window_added\0\u{3}window_updated\0\u{3}window_removed\0\u{3}atlas_frame\0\u{3}foreground_changed\0\u{3}pointer_focus\0\u{1}activate\0\u{1}activated\0\u{1}deactivate\0\u{3}set_window_rect\0\u{3}window_command\0\u{3}hit_test\0\u{3}hit_test_result\0\u{3}cursor_state\0\u{3}fullscreen_state\0\u{3}cursor_shape\0\u{3}set_atlas\0\u{4}\u{d}list_apps\0\u{3}app_list\0\u{3}apps_changed\0\u{3}get_icon\0\u{3}bulk_offer\0\u{1}launch\0\u{3}open_on_host\0\u{1}notification\0\u{3}tray_items\0\u{3}tray_invoke\0\u{3}run_command\0\u{3}run_command_result\0\u{3}icon_image\0\u{4}\u{12}clipboard_offer\0\u{3}clipboard_request\0\u{3}drag_enter\0\u{3}drag_move\0\u{3}drag_leave\0\u{1}drop\0\u{3}drag_start\0\u{4}\u{e}watch_notifications\0\u{3}notification_list\0\u{3}notification_removed\0\u{3}activate_notification\0\u{3}dismiss_notification\0\u{4}\u{10}launch_process\0\u{3}process_started\0\u{3}process_output\0\u{3}process_exited\0\u{3}terminate_process\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}reply_to\0\u{2}\u{8}hello\0\u{1}ping\0\u{1}pong\0\u{1}error\0\u{1}ack\0\u{4}\u{6}session_state\0\u{3}set_host_info\0\u{3}time_sync\0\u{1}shutdown\0\u{3}get_guest_info\0\u{3}guest_info\0\u{3}update_tools\0\u{4}\u{e}window_snapshot\0\u{3}window_added\0\u{3}window_updated\0\u{3}window_removed\0\u{3}atlas_frame\0\u{3}foreground_changed\0\u{3}pointer_focus\0\u{1}activate\0\u{1}activated\0\u{1}deactivate\0\u{3}set_window_rect\0\u{3}window_command\0\u{3}hit_test\0\u{3}hit_test_result\0\u{3}cursor_state\0\u{3}fullscreen_state\0\u{3}cursor_shape\0\u{3}set_atlas\0\u{4}\u{d}list_apps\0\u{3}app_list\0\u{3}apps_changed\0\u{3}get_icon\0\u{3}bulk_offer\0\u{1}launch\0\u{3}open_on_host\0\u{1}notification\0\u{3}tray_items\0\u{3}tray_invoke\0\u{3}run_command\0\u{3}run_command_result\0\u{3}icon_image\0\u{4}\u{12}clipboard_offer\0\u{3}clipboard_request\0\u{3}drag_enter\0\u{3}drag_move\0\u{3}drag_leave\0\u{1}drop\0\u{3}drag_start\0\u{4}\u{e}watch_notifications\0\u{3}notification_list\0\u{3}notification_removed\0\u{3}activate_notification\0\u{3}dismiss_notification\0\u{4}\u{10}launch_process\0\u{3}process_started\0\u{3}process_output\0\u{3}process_exited\0\u{3}terminate_process\0\u{3}prepare_channel\0")
 
   fileprivate class _StorageClass {
     var _seq: UInt64 = 0
@@ -3706,6 +3741,19 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
             _storage._body = .terminateProcess(v)
           }
         }()
+        case 145: try {
+          var v: Seemless_V1_PrepareChannel?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .prepareChannel(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .prepareChannel(v)
+          }
+        }()
         default: break
         }
       }
@@ -3964,6 +4012,10 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
       case .terminateProcess?: try {
         guard case .terminateProcess(let v)? = _storage._body else { preconditionFailure() }
         try visitor.visitSingularMessageField(value: v, fieldNumber: 144)
+      }()
+      case .prepareChannel?: try {
+        guard case .prepareChannel(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 145)
       }()
       case nil: break
       }
@@ -6517,6 +6569,36 @@ nonisolated extension Seemless_V1_TerminateProcess: SwiftProtobuf.Message, Swift
     if lhs.launchID != rhs.launchID {return false}
     if lhs.force != rhs.force {return false}
     if lhs.graceMs != rhs.graceMs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_PrepareChannel: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".PrepareChannel"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_PrepareChannel, rhs: Seemless_V1_PrepareChannel) -> Bool {
+    if lhs.name != rhs.name {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

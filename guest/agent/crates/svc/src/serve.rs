@@ -6,6 +6,7 @@
 
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -23,6 +24,8 @@ pub enum Event {
     Session { id: u64, received: Received },
     /// The console session as polled by the platform.
     SessionState(proto::v1::SessionState),
+    /// A worker finished preparing a byte channel (`Output::PrepareChannel`).
+    ChannelPrepared { seq: u64, epoch: u64, result: Result<(), String> },
     /// Stop the service (SCM stop/shutdown, or a test).
     Stop,
 }
@@ -123,8 +126,19 @@ where
 /// The current session connection: id, writer, closer.
 type SessionConn = (u64, Writer, Box<dyn Fn() + Send>);
 
+/// Makes byte channel `name` usable by the user's programs; may block (it
+/// waits for Windows to publish the port). Runs on a worker thread.
+pub type PrepareChannel = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// What the loop hands work to: the event sender (workers post their result
+/// back) and the platform's channel preparer.
+pub struct Workers {
+    pub tx: Sender<Event>,
+    pub prepare_channel: PrepareChannel,
+}
+
 /// Runs the router until [`Event::Stop`].
-pub fn run(mut router: Router, rx: Receiver<Event>) {
+pub fn run(mut router: Router, rx: Receiver<Event>, workers: Workers) {
     let mut host: Option<Writer> = None;
     let mut last_close = String::new();
     let mut session: Option<SessionConn> = None;
@@ -132,6 +146,7 @@ pub fn run(mut router: Router, rx: Receiver<Event>) {
         let outputs = match event {
             Event::Stop => break,
             Event::SessionState(state) => router.handle(Input::SessionState(state)),
+            Event::ChannelPrepared { seq, epoch, result } => router.handle(Input::ChannelPrepared { seq, epoch, result }),
             Event::HostOpened(w) => {
                 host = Some(w);
                 router.start()
@@ -202,6 +217,17 @@ pub fn run(mut router: Router, rx: Receiver<Event>) {
                     }
                 }
                 Output::Log(line) => crate::log(&line),
+                Output::PrepareChannel { seq, epoch, name } => {
+                    let tx = workers.tx.clone();
+                    let prepare = workers.prepare_channel.clone();
+                    let spawned = thread::Builder::new().name("channel".into()).spawn(move || {
+                        let result = prepare(&name);
+                        let _ = tx.send(Event::ChannelPrepared { seq, epoch, result });
+                    });
+                    if let Err(e) = spawned {
+                        let _ = workers.tx.send(Event::ChannelPrepared { seq, epoch, result: Err(format!("no worker thread: {e}")) });
+                    }
+                }
             }
         }
     }
@@ -220,7 +246,7 @@ mod tests {
     use super::*;
     use proto::handshake::{self, capability};
     use proto::v1::envelope::Body;
-    use proto::v1::{Envelope, GetGuestInfo, GuestInfo, ListApps, Ping, Role};
+    use proto::v1::{Ack, Envelope, GetGuestInfo, GuestInfo, ListApps, Ping, PrepareChannel, Role};
     use std::os::unix::net::UnixStream;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
@@ -293,17 +319,36 @@ mod tests {
             unreachable!()
         })
         .unwrap();
-        let loop_thread = thread::spawn(move || run(Router::new("svc test", info), rx));
+        let prepared = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = prepared.clone();
+        let workers = Workers {
+            tx: tx.clone(),
+            prepare_channel: Arc::new(move |name: &str| {
+                seen.lock().unwrap().push(name.to_owned());
+                if name == "probe" { Ok(()) } else { Err("port never appeared".into()) }
+            }),
+        };
+        let loop_thread = thread::spawn(move || run(Router::new("svc test", info), rx, workers));
 
         // Host: the service's opening Hello, then the handshake.
         let mut host = Peer::new(host_theirs);
         assert!(matches!(host.recv().body, Some(Body::Hello(_))));
-        let hello = handshake::hello(Role::Host, "host", &[capability::CORE, capability::APPS]);
+        let hello = handshake::hello(Role::Host, "host", &[capability::CORE, capability::APPS, capability::CHANNEL]);
         let hs = host.send(0, Body::Hello(hello.clone()));
         assert_eq!(host.recv().reply_to, hs);
         let req = host.send(0, Body::GetGuestInfo(GetGuestInfo {}));
         let reply = host.recv_skipping_hellos();
         assert_eq!((reply.reply_to, reply.body), (req, Some(Body::GuestInfo(info()))));
+
+        // A byte channel is prepared on a worker thread, answered later.
+        let req = host.send(0, Body::PrepareChannel(PrepareChannel { name: "probe".into() }));
+        let reply = host.recv_skipping_hellos();
+        assert_eq!((reply.reply_to, reply.body), (req, Some(Body::Ack(Ack {}))));
+        let req = host.send(0, Body::PrepareChannel(PrepareChannel { name: "gone".into() }));
+        let reply = host.recv_skipping_hellos();
+        assert_eq!(reply.reply_to, req);
+        assert!(matches!(reply.body, Some(Body::Error(ref e)) if e.message.contains("never appeared")), "{reply:?}");
+        assert_eq!(*prepared.lock().unwrap(), ["probe", "gone"]);
 
         // Session agent connects and claims apps.v1.
         let mut sess = Peer::new(sess_theirs);
@@ -311,7 +356,7 @@ mod tests {
         assert_eq!(sess.recv().reply_to, sh);
         assert_eq!(sess.recv().body, Some(Body::Hello(hello)), "the host's Hello is forwarded");
         let Some(Body::Hello(again)) = host.recv().body else { panic!("fresh Hello to the host") };
-        assert_eq!(again.capabilities, ["apps.v1", "core.v1", "system.v1"]);
+        assert_eq!(again.capabilities, ["apps.v1", "channel.v1", "core.v1", "system.v1"]);
 
         // A host request travels to the session agent and back.
         let req = host.send(0, Body::ListApps(ListApps {}));
@@ -324,7 +369,7 @@ mod tests {
         // Session agent goes away: capabilities drop back to the service's own.
         sess.stream.shutdown(std::net::Shutdown::Both).unwrap();
         let Some(Body::Hello(after)) = host.recv().body else { panic!() };
-        assert_eq!(after.capabilities, ["core.v1", "system.v1"]);
+        assert_eq!(after.capabilities, ["channel.v1", "core.v1", "system.v1"]);
         let p = host.send(0, Body::Ping(Ping { nonce: 5 }));
         assert_eq!(host.recv().reply_to, p);
 

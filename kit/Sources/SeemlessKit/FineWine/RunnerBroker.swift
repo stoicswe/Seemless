@@ -61,10 +61,16 @@ public protocol RunnerBackend: Sendable {
     /// for the agent with `process.v1`. Progress lines go to the runner's
     /// stderr. Throws `RunnerBrokerError` (`.vm`, `.runner`).
     func agent(for vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> RunnerAgent
-    /// `run-file`: makes a Mac file visible in the guest; its guest path.
-    func stage(file: URL, vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> String
+    /// `run-file` (§2A.10): makes a Mac file visible in the guest on a new
+    /// read-only launch drive; its guest path. `keepDrives`: a run-file
+    /// launch still runs on `vm`, so no earlier drive may be unplugged.
+    func stage(file: URL, vm: String, keepDrives: Bool, progress: @escaping @Sendable (String) -> Void) async throws -> String
     /// `tool settings`: shows Seemless's VM Settings for `vm`.
     func showSettings(vm: String) async throws
+    /// `channel` (§2A.9): starts the VM as for `programs`, then adds the
+    /// channel (or finds it). Throws `GuestChannels.Failure` or
+    /// `RunnerBrokerError`.
+    func channel(vm: String, name: String, progress: @escaping @Sendable (String) -> Void) async throws -> GuestChannels.Channel
 }
 
 // MARK: Wire
@@ -121,6 +127,8 @@ public enum RunnerWire {
             return ["op": "stop", "prefix": .string(p), "target": .string(t), "force": .bool(force)]
         case .running(let p):
             return ["op": "running", "prefix": .string(p)]
+        case .channel(let p, let t, let n):
+            return ["op": "channel", "prefix": .string(p), "target": .string(t), "name": .string(n)]
         case .hello, .targets, .check:
             return nil
         }
@@ -159,6 +167,9 @@ public enum RunnerWire {
             return .success(.programs(prefix: prefix, target: target, icons: icons))
         case "stop":
             return .success(.stop(prefix: prefix, target: target, force: v["force"]?.boolValue ?? false))
+        case "channel":
+            guard let n = s("name"), GuestChannels.checkName(n) == nil else { return bad("bad name") }
+            return .success(.channel(prefix: prefix, target: target, name: n))
         default:
             return bad("unknown op")
         }
@@ -187,6 +198,9 @@ public actor RunnerBroker {
         public var vm: String
         public var name: String
         public var pid: UInt32?
+        /// A `run-file` launch: its program runs from a launch drive, which
+        /// must stay plugged in until it ends (§2A.10).
+        public var runFile = false
     }
 
     private let backend: RunnerBackend
@@ -281,6 +295,12 @@ public actor RunnerBroker {
                 let r = await activeLaunches.filter { $0.prefix == prefix }
                     .map { RunnerContract.Running(launch: String($0.id), name: $0.name, pid: $0.pid) }
                 reply(["ev": "result", "value": RunnerContract.runningJSON(r)])
+            case .channel(let prefix, let target, let name):
+                do {
+                    let c = try await backend.channel(vm: target, name: name, progress: progress)
+                    log("runner: channel \(name) of \(target) for \(prefix): \(c.socket)")
+                    reply(["ev": "result", "value": RunnerContract.channelJSON(c)])
+                } catch { reply(Self.failed(Self.brokerError(error))) }
             case .hello, .targets, .check:
                 reply(Self.failed(RunnerBrokerError(.usage, "not a broker request")))
             }
@@ -302,6 +322,12 @@ public actor RunnerBroker {
             }
         case let e as AgentError: return RunnerBrokerError(.vm, e.description)
         case let e as GuestProcesses.InvalidLaunch: return RunnerBrokerError(.usage, e.reason)
+        case let e as GuestChannels.Failure:
+            switch e {
+            case .badName: return RunnerBrokerError(.usage, e.description)
+            case .limit, .quarantined: return RunnerBrokerError(.refused, e.description)
+            case .unsafe: return RunnerBrokerError(.runner, e.description)
+            }
         default: return RunnerBrokerError(.runner, "\(error)")
         }
     }
@@ -324,7 +350,8 @@ public actor RunnerBroker {
         case .runFile(let p, let t, let file, let args, let wait, _):
             vm = t; prefix = p
             do {
-                let path = try await backend.stage(file: URL(fileURLWithPath: file), vm: t, progress: progress)
+                let keep = await activeLaunches.contains { $0.vm == t && $0.runFile }
+                let path = try await backend.stage(file: URL(fileURLWithPath: file), vm: t, keepDrives: keep, progress: progress)
                 launch = .init(target: .path(path), args: args, waitTree: wait == .tree)
                 name = (file as NSString).lastPathComponent
             } catch {
@@ -367,7 +394,9 @@ public actor RunnerBroker {
             return
         }
         let key = "\(vm)/\(started.launchID)"
-        await register(key, LaunchInfo(id: started.launchID, prefix: prefix, vm: vm, name: name, pid: started.pid), agent.processes)
+        var info = LaunchInfo(id: started.launchID, prefix: prefix, vm: vm, name: name, pid: started.pid)
+        if case .runFile = command { info.runFile = true }
+        await register(key, info, agent.processes)
         reply(["ev": "started", "launch": .string(String(started.launchID)), "pid": .number(Double(started.pid)),
                "exe": .string(started.exe), "capturing": .bool(started.capturing)])
         log("runner: \(vm) launch \(started.launchID) pid \(started.pid) \(started.exe) for \(prefix)")

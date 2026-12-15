@@ -144,13 +144,13 @@ grep -q '+msvc' "$gt/agent/version.txt" 2>/dev/null && problem "guest tools: an 
 echo "real input only (docs/spikes/real-input-only.md)"
 while IFS= read -r -d '' f; do
   file -b "$f" | grep -q 'Mach-O' || continue
-  if strings -a "$f" 2>/dev/null | grep -q 'input automation compiled in'; then
+  if strings -a "$f" 2>/dev/null | grep 'input automation compiled in' >/dev/null; then
     problem "${f#"$app"/}: built with input automation (a debug build): release builds must not inject input"
   fi
 done < <(find "$contents/MacOS" "$contents/Helpers" -type f -perm -u+x -print0 2>/dev/null)
 qemu="$(find "$contents" -type f -name 'qemu-system-aarch64' | head -1)"
 if [[ -n "$qemu" ]]; then
-  strings -a "$qemu" | grep -q "accepted only on Seemless's input channel" \
+  strings -a "$qemu" | grep "accepted only on Seemless's input channel" >/dev/null \
     || problem "QEMU lacks patches/qemu/0006 (any process could send guest input over QMP)"
 fi
 

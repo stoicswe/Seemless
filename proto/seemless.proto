@@ -104,6 +104,11 @@ message Envelope {
     ProcessOutput process_output = 142;
     ProcessExited process_exited = 143;
     TerminateProcess terminate_process = 144;
+
+    // Byte channels (channel.v1): 145-149. The service makes a hot-added
+    // virtio-serial port usable by the signed-in user's programs (runner
+    // contract §2A.9; docs/06 "Service: byte channels").
+    PrepareChannel prepare_channel = 145;
   }
 }
 
@@ -760,6 +765,21 @@ message TerminateProcess {
   uint64 launch_id = 1;
   bool force = 2;
   uint32 grace_ms = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Byte channels (channel.v1)
+
+// Host → service, after the host hot-added the virtio-serial port
+// `app.seemless.chan.<name>`. The service waits (bounded) for Windows to
+// publish `\\.\Global\app.seemless.chan.<name>`, then lets interactive
+// users read and write it: vioserial's own device ACL admits only SYSTEM and
+// elevated administrators. Reply: Ack, or Error (INVALID for a bad name,
+// INTERNAL when the port never appeared or its security could not be set).
+// The service only changes the port's security; it never reads or writes it.
+message PrepareChannel {
+  // [a-z0-9-]{1,32}.
+  string name = 1;
 }
 
 // ---------------------------------------------------------------------------

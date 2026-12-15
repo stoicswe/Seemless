@@ -169,6 +169,12 @@ and shows each Windows window as a native Mac window. The plan lives in
   `swift test --package-path kit --filter FineWineRunnerContractTests`
   (fixtures in `kit/Tests/SeemlessKitTests/Fixtures/finewine-runner-v1/`;
   mock agent script `proto/mock/process.json`).
+  Byte channels (WP6.9c, §2A.9, agent 0.0.20): runner `channel --prefix
+  --target --name <[a-z0-9-]>` hot-adds port `app.seemless.chan.<name>`
+  (QMP, kit `GuestChannels`), socket in `/tmp/seemless-<uid>/chan/`, at
+  most 4 per VM, gone when QEMU stops; the service's `PrepareChannel` lets
+  unelevated programs open it (call it before every use: a Windows restart
+  resets the ACL). Tests: `--filter GuestChannels`.
 - Real peripherals only (owner, non-optional; `docs/spikes/real-input-only.md`):
   guest input passes kit `RealInputGate` (HID-system events from real
   devices; no posted CGEvents, no virtual HID, no machine-regular clicking)

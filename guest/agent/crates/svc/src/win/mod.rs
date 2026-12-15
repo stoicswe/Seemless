@@ -10,6 +10,7 @@
 //! Install and remove with `guest/tools/agent/install.cmd` / `uninstall.cmd`
 //! (`sc.exe`; auto-start, restart on failure).
 
+pub mod channels;
 pub mod info;
 pub mod power;
 pub mod runtimes;
@@ -155,7 +156,8 @@ fn serve_until_stopped(supervise: bool) {
         }
     };
 
-    serve::run(router, rx);
+    let workers = serve::Workers { tx: tx.clone(), prepare_channel: Arc::new(channels::prepare) };
+    serve::run(router, rx, workers);
     if let Some(close) = host_close.lock().ok().and_then(|mut g| g.take()) {
         close();
     }

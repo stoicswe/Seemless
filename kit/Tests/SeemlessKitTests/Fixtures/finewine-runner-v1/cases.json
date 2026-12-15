@@ -1,5 +1,5 @@
 {
- "comment": "FineWine runner contract v1 (docs/spikes/finewine-runner.md §2A). Each case runs the runner with argv (after the command, {prefix} and {result} are replaced), a poisoned environment, stdin /dev/null and the prefix as cwd. The VM agent is proto/mock/process.json. signal: send it to the runner once 'started' has been seen (a progress line or the result file's pid).",
+ "comment": "FineWine runner contract v1 (docs/spikes/finewine-runner.md §2A). Each case runs the runner with argv (after the command, {prefix} and {result} are replaced), a poisoned environment, stdin /dev/null and the prefix as cwd. The VM agent is proto/mock/process.json. signal: send it to the runner once 'started' has been seen (a progress line or the result file's pid). Channel cases (§2A.9, channel.v1): the rig also has a VM 'Quarantined (Files off)', quarantined with its agent on and Files off; with a mock agent every channel is an echo socket. run-file cases (§2A.10): {dir} is the rig's folder with fwsteam.exe, con.EXE, helper.dll, a folder folder.exe and a symlink link.exe; with a mock agent the file runs as E:\\\\<guest name>.",
  "cases": [
   {
    "name": "exit code 7",
@@ -213,7 +213,10 @@
    "status": 0,
    "json": {
     "protocol": 1,
-    "runner": "seemless"
+    "runner": "seemless",
+    "features": [
+     "channel.v1"
+    ]
    }
   },
   {
@@ -237,6 +240,200 @@
    "jsonKeys": [
     "running"
    ]
+  },
+  {
+   "name": "channel",
+   "argv": [
+    "channel",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--name",
+    "steam"
+   ],
+   "status": 0,
+   "json": {
+    "port": "app.seemless.chan.steam"
+   },
+   "jsonKeys": [
+    "socket"
+   ]
+  },
+  {
+   "name": "channel name must be a-z 0-9 -",
+   "argv": [
+    "channel",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--name",
+    "Steam"
+   ],
+   "status": 127,
+   "finalPrefix": "seemless: failed usage:"
+  },
+  {
+   "name": "channel needs --name",
+   "argv": [
+    "channel",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11"
+   ],
+   "status": 127,
+   "finalPrefix": "seemless: failed usage:"
+  },
+  {
+   "name": "channel refused in quarantine",
+   "argv": [
+    "channel",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Quarantined (Files off)",
+    "--name",
+    "steam"
+   ],
+   "status": 126,
+   "final": "seemless: failed refused: the VM is quarantined with Files off"
+  },
+  {
+   "name": "channel to an unknown target",
+   "argv": [
+    "channel",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "No Such VM",
+    "--name",
+    "steam"
+   ],
+   "status": 125,
+   "finalPrefix": "seemless: failed vm:"
+  },
+  {
+   "name": "run-file",
+   "argv": [
+    "run-file",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--file",
+    "{dir}/fwsteam.exe",
+    "--arg",
+    "--install",
+    "--result",
+    "{result}"
+   ],
+   "status": 5,
+   "final": "seemless: exit 5 (0x00000005)",
+   "stdout": "installed",
+   "result": {
+    "status": "exited",
+    "exitCode": 5
+   }
+  },
+  {
+   "name": "run-file reserved name",
+   "argv": [
+    "run-file",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--file",
+    "{dir}/con.EXE"
+   ],
+   "status": 0,
+   "final": "seemless: exit 0 (0x00000000)"
+  },
+  {
+   "name": "run-file not a program",
+   "argv": [
+    "run-file",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--file",
+    "{dir}/helper.dll"
+   ],
+   "status": 127,
+   "finalPrefix": "seemless: failed usage:"
+  },
+  {
+   "name": "run-file folder",
+   "argv": [
+    "run-file",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--file",
+    "{dir}/folder.exe"
+   ],
+   "status": 127,
+   "finalPrefix": "seemless: failed usage:"
+  },
+  {
+   "name": "run-file symlink",
+   "argv": [
+    "run-file",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--file",
+    "{dir}/link.exe"
+   ],
+   "status": 127,
+   "finalPrefix": "seemless: failed usage:"
+  },
+  {
+   "name": "run-file missing",
+   "argv": [
+    "run-file",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--file",
+    "{dir}/nothing.exe"
+   ],
+   "status": 127,
+   "finalPrefix": "seemless: failed usage:"
+  },
+  {
+   "name": "run-file relative",
+   "argv": [
+    "run-file",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--file",
+    "fwsteam.exe"
+   ],
+   "status": 127,
+   "finalPrefix": "seemless: failed usage:"
+  },
+  {
+   "name": "run-file refused in quarantine",
+   "argv": [
+    "run-file",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Quarantined (Files off)",
+    "--file",
+    "{dir}/fwsteam.exe"
+   ],
+   "status": 126,
+   "final": "seemless: failed refused: the VM is quarantined with Files off"
   }
  ]
 }

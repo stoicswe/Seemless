@@ -113,10 +113,12 @@ Tags: **[seen]** in source or on disk; **[inferred]** needs the check named.
   Steam never reaches it unless FineWine is changed to allow it [seen].
 - Owner decision 2026-12-15 (Q10, §3): a Steam game's prefix (`steamAppID`
   set) **may choose the VM runner** in FineWine's runtime picker, like any
-  prefix. Steam itself still never gets the runner: it is not in Mac
-  Steam's compatibility tool list, `steamRuntime()` never returns it, and a
-  Steam run of a game whose prefix is on the runner is refused with a
-  message before anything is changed. The prefix's Wine side (`drive_c`,
+  prefix. The runner is never in Mac Steam's compatibility tool list, and
+  `steamRuntime()` never returns it. Since Q11 (2026-12-15), a Steam run of a game whose
+  prefix is on the runner goes through S9 shape B (FineWine's VM bridge over
+  a `channel.v1` byte channel, §2A.9). It is refused with a message, before
+  anything is changed, when the runner lacks `channel.v1` or the game has
+  not been copied into the guest. The prefix's Wine side (`drive_c`,
   registry, its Wine program list, `steamAppID`) is kept, so choosing Wine
   again restores it exactly (FineWine's `docs/finewine-runtime-format.md`,
   "A Steam prefix on a runner").
@@ -132,11 +134,13 @@ agent's `process.v1`, but entered from FineWine's own UI and shortcut apps,
 never from Steam. Nothing here touches `compatibilitytools.d`, the Steam
 bridge or `finewine-proton`. FineWine's Steam tool never makes a VM-runner
 prefix (it requires a runtime with the bridge, §1.5). Since 2026-12-15 (Q10)
-an existing Steam prefix may choose the VM runner in FineWine; while it does,
-its programs come from the VM and Steam can't start the game in it (refused,
-with a message), so this is still not S9's Steam-in-VM path. If S9 is resumed later, its `steam-run` proxy could reuse this
-runner's broker and `process.v1` (its "launch with an exit event" is the
-same thing), but that is S9's decision, not this work package's.
+an existing Steam prefix may choose the VM runner in FineWine, and its programs
+then come from the VM. Since Q11 (2026-12-15) S9's Steam-in-VM path is built on
+this runner instead of on `seemlessctl steam-run`:
+- Seemless adds only the generic byte channel (§2A.9).
+- FineWine starts its own Mac proxy and guest helper, through `channel` and
+  `launch`.
+- `steam-run` and S9's `seemless.steam` port are not built.
 
 ### 1.6 Licence
 
@@ -654,6 +658,171 @@ fixtures are what the FineWine side's tests can use (MIT data, usable in a
 GPL repo). `install-runner` output is checked against §2A.1 by its own
 test.
 
+### 2A.9 Named byte channels (`channel.v1`, additive, 2026-12-15)
+
+Added by owner decision Q11 (§3) for Steam games in a VM (S9 shape B), and
+agreed between the Seemless runner session and the S9 shape-B session
+(FineWine side). It is additive, so the protocol stays 1. Nothing in it is
+Steam- or FineWine-specific.
+
+**Feature.** A runner that has it lists it in `hello`:
+`{"protocol":1,"runner":"seemless","version":"…","features":["channel.v1"]}`.
+`features` is optional, and absent means `[]`. FineWine calls `channel`
+only when `channel.v1` is listed; otherwise it tells the user that the
+feature needs a newer Seemless.
+
+| Command and options | stdout | Exit |
+|---|---|---|
+| `channel --prefix P --target T --name N` | `{"socket":"/tmp/seemless-501/chan/…sock","port":"app.seemless.chan.N"}` | 0; 125 runner/VM failure (also: socket directory not owned by the user, not mode 0700, or a symlink); 126 refused; 127 usage |
+
+- **What it is:** a raw, ordered, reliable byte stream between a Unix
+  socket on the Mac and a virtio-serial port in the guest. Seemless carries
+  the bytes and never reads, keeps or logs them. No proxy sits in the path:
+  the socket is QEMU's socket chardev.
+- **`--name`:** `[a-z0-9-]{1,32}`. The guest opens
+  `\\.\Global\app.seemless.chan.<name>`.
+- **Starting:** `channel` is a query command, but like `programs` it may
+  start the target VM and take minutes, with progress on stderr. When it
+  returns, the port exists in the running guest, the signed-in user's
+  programs can open it, and QEMU is listening on the socket.
+- **Guest access (built 2026-12-15, agent 0.0.20):** vioserial's own
+  device ACL admits only SYSTEM and elevated administrators, so an
+  unelevated program, such as one started by `launch`, got
+  `ERROR_ACCESS_DENIED` even asking for no access at all. On every `channel` call
+  the broker sends the agent's service `PrepareChannel` (capability
+  `channel.v1`, docs/06 "Service: byte channels"). The service, as SYSTEM, sets
+  the port's DACL to `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)`
+  (interactive users read/write, as for the agent's own pipe). That change
+  lives on the device object: a Windows restart in the same QEMU puts the
+  driver's ACL back (seen on wp42), so **FineWine must call `channel`
+  before every launch**, not only once per VM run. Older guest tools: 125,
+  "the guest tools are too old for channels (needs 0.0.20 or later; …)".
+- **Lifetime:** a channel stays until the VM's QEMU process exits (stop,
+  crash, or Seemless stopping the VM). A reset inside the same QEMU process
+  keeps it: Seemless's `vm restart` and a reboot started in Windows are
+  both QMP `system_reset`. A cold start has no channels. Sockets are
+  removed when the VM stops.
+- **Idempotent:** while a channel exists, calling `channel` again with the
+  same target and name returns the same socket and port and adds nothing.
+  The socket path is built from the VM and the name, with no random part.
+  So FineWine calls `channel` before every launch, and reconnects when the
+  socket gives EOF.
+- **Refusals (126):** the VM already has 4 channels (v1 cannot remove one,
+  so the cap bounds the leak; the bus has 31 ports and Seemless uses 2).
+  Also refused when the VM is quarantined with the guest agent off, or with
+  Files off, because a channel is a data path as capable as file transfer
+  (docs/07). An unquarantined VM is always allowed. The final stderr line
+  says which case applies, as for the other commands.
+- **Socket:** in `/tmp/seemless-<uid>/chan/`. The runner checks that the
+  directory is owned by the user, mode 0700 and not a symlink, else it
+  exits 125. The socket is mode 0600 and its path stays under the
+  `sun_path` limit.
+- **Mac side:** QEMU serves one client at a time, and its chardev listens
+  with a queue of one. Once QEMU has taken the first client, a second
+  connection waits in the queue until the first closes, and gets no bytes
+  before then; a further one is refused (`ECONNREFUSED`, seen in the
+  integration test). FineWine must not open two connections at once.
+- **Guest side:** any guest program may open the port (one opener at a
+  time).
+  - Guest writes fail while no Mac client is connected (S9 E5: error
+    554); the guest program must retry.
+  - A read may return bytes left unread in the virtqueue from an earlier
+    Mac client.
+  - Reads and writes must stay at or under 4 KiB each: a 128 KiB
+    `ReadFile` failed with error 1450 (S9 E5).
+  - Open the port with `CreateFileW` (P/Invoke from .NET). .NET
+    Framework's `File.Open` refuses `\\.\Global\…` device paths (S9,
+    2026-12-15).
+  - When the guest isn't reading, a Mac sender blocks in `send`, and QEMU
+    holds the bytes without losing them. Whether a later guest opener gets
+    bytes left from an earlier, timed-out sender is not settled, so start
+    the guest side first and say hello, as FineWine does.
+- **Not part of v1:** framing, authentication beyond the socket's file
+  mode, removing a channel early, and any change to `launch`, `stop` or
+  `running`. `stop` does not close channels.
+- **Contract test (§2A.8; built, `FineWineRunnerContractTests`, fixture
+  cases `channel*`; real QEMU in `GuestChannelsIntegrationTests`):**
+  - `hello` lists `channel.v1`;
+  - `channel` JSON against a fixture;
+  - the same name gives the same socket;
+  - name validation gives 127;
+  - a fifth channel gives 126, and so does a quarantined VM with the agent
+    or Files off;
+  - socket and directory modes, with 125 for a bad directory;
+  - bytes echo through a mock guest end;
+  - a second client gets no bytes while the first is connected.
+
+**How FineWine uses it (for information).** For a Steam game whose prefix
+is on the runner:
+1. FineWine calls `channel --name steam` and starts its Mac proxy on the
+   socket. The proxy loads the runtime's lsteamclient bridge and Mac
+   Steam's client library, and is FineWine's trust boundary.
+2. FineWine calls `launch --path C:\FineWine\steam\fwsteam.exe --arg … --arg
+   -- --arg <game exe> …`. Its guest helper talks to the proxy over
+   `app.seemless.chan.steam`.
+3. To put its guest files and a copy of the game into the guest (PoC),
+   FineWine uses `run-file` and a second channel, `files`.
+
+All of that code is in FineWine (`runtime-extras/steam-bridge/vm/`).
+
+**Seemless side as built (2026-12-15; §6 has the run).** Kit
+`GuestChannels` (`kit/Sources/SeemlessKit/GuestChannels.swift`):
+- **Hot-add:** QMP `chardev-add` (id `seemless-chan-<name>`, a unix socket
+  server) and `device_add virtserialport` (id `seemless-chandev-<name>`).
+  This goes through the owner's QMP or the control monitor (`ctl.sock`),
+  never the input monitor. The chardev label is never `seemless-input`, so
+  a channel can't send guest input (QEMU patch 0006).
+- **Names:** existing channels are the `seemless-chan-*` chardevs
+  (`query-chardev`).
+- **Socket file:** `/tmp/seemless-<uid>/chan/<sha256(VM folder)[0..6]>-<name>.sock`.
+  An old socket of ours is replaced, and anything else in the way is
+  refused (125).
+- **Cleanup:** the VM's sockets are deleted when QEMU exits and before it
+  starts.
+- **Where it runs:** the app's broker (`AppModel.runnerChannel`) starts
+  the VM as for a launch and waits for the agent first. `seemlessctl
+  finewine broker` does the same on a running VM. With `--agent-socket`
+  (a mock agent) each channel is an echo socket.
+
+### 2A.10 `run-file` in detail (pinned 2026-12-15, WP6.9d)
+
+§2A.4's row stands; this pins what v1 left open. Nothing new on the
+command line, so no feature string.
+
+- **The Mac file (`--file M`):** absolute path to a regular file, not a
+  symlink or folder, ending `.exe` or `.msi` (any case), at most 4 GiB.
+  Anything else is 127 before anything starts. The broker checks it again.
+- **Where it lands:** at the root of a new read-only removable USB drive
+  per call (FAT32, the "Open in Seemless" drive without its auto-start
+  file). The drive letter varies; Seemless finds it by a marker file. The
+  guest file name is M's name made Windows-safe: `<>:"/\|?*` and control
+  characters become `_`, leading and trailing dots and spaces go, a
+  reserved device name (CON, NUL, COM1…) gets `_` in front, the extension
+  is lower-case, the stem at most 120 characters. Usually it is unchanged.
+- **How it runs:** like `launch` (§2A.4, §2A.5): `--arg`, `--wait`,
+  `--result` and every exit status. Unelevated, Explorer as parent. An
+  `.exe` runs directly, an `.msi` as `msiexec.exe /i <file> <args>`; an
+  `.msi` that needs administrator rights shows Windows' own consent prompt
+  in the guest. Seemless never elevates. The working folder is the drive's
+  root.
+- **Drive lifetime:** the drive stays while any `run-file` program on that
+  VM still runs. At a later `run-file`, drives at least 120 s old are
+  unplugged unless a `run-file` program still runs; all of them go when the
+  VM stops. A program that must outlive this copies itself to C: (fwsteam
+  `--install` does).
+- **Timing:** it may start Seemless and the VM like `launch`, then copies M
+  into a drive image (about disk speed) and waits up to 30 s for Windows to
+  show the drive, with progress lines on stderr.
+- **Refusals:** 126 when the VM is quarantined with Files or the agent off,
+  checked before anything starts (the `channel` rule). 125 when Windows
+  doesn't show the drive within 30 s or QEMU can't take it.
+- **Where it runs:** in Seemless.app's broker, and in `seemlessctl
+  finewine broker` (VM must be running; it does not start VMs). With a mock
+  agent the file runs as `E:\<guest name>`.
+- **Contract test:** `cases.json` cases `run-file*` (exit code and output,
+  a reserved name, `.dll`, a folder, a symlink, a missing or relative
+  file, quarantine).
+
 ## 3. Owner decisions (2026-12-14)
 
 Asked as open questions with recommendations; answered by the owner on
@@ -671,7 +840,8 @@ words as relayed.
 | Q7 | Auto-start the VM, and afterwards? | **Auto-start it and leave it running** (accepted) |
 | Q8 | How is the runner registered? | **A Settings toggle, off by default, plus `seemlessctl finewine install-runner`; never Steam** (accepted) |
 | Q9 | Stable VM ids? | **Not yet** (accepted): the VM name is the target id |
-| Q10 | (2026-12-15) Should Steam prefixes be able to choose the Seemless VM too? | **Yes**: "Yes, allow it". Runner runtimes stay out of Mac Steam's tool list and `steamRuntime()`; a Steam prefix on the runner lists the VM's programs, Steam can't start its game until Wine is chosen again, and its Wine side is kept untouched (§1.5). No contract change |
+| Q11 | (2026-12-15) For Steam games in the VM (S9 shape B): a generic runner `channel --name N` command, or S9's `seemless.steam` port plus `seemlessctl steam-run`? | **Generic channel**: "Generic channel (Recommended)". Additive contract change `channel.v1` (§2A.9), agreed by both sides; Seemless stays Steam-free; `steam-run` is not built |
+| Q10 | (2026-12-15) Should Steam prefixes be able to choose the Seemless VM too? | **Yes**: "Yes, allow it". Runner runtimes stay out of Mac Steam's tool list and `steamRuntime()`; a Steam prefix on the runner lists the VM's programs, and its Wine side is kept untouched (§1.5). Steam couldn't start its game until Wine was chosen again; since Q11 it can, through `channel.v1` once the game is copied into the guest (§2A.9). No contract change for Q10 itself |
 
 The once-provisional part, starting programs unelevated with Explorer as
 the parent process from the elevated session agent, was proven on
@@ -770,3 +940,55 @@ Not verified: anything by eye (Notepad's Mac window, the Settings toggle,
 the quit dialog with FineWine programs running); `run-file` and `tool
 settings` in a real VM (`run-file` finds the launch drive's letter with a
 `cmd.exe` probe); the joint check with FineWine's build.
+
+## 7. channel.v1 results (2026-12-15, WP6.9c)
+
+Seemless side of §2A.9, on VM `wp42` (Windows 11 ARM64, build 26300,
+4 vCPUs), with `seemlessctl finewine broker --root build/wp42/root` in place
+of the app and `seemless-finewine-runner --root …`. The guest end was an
+unelevated PowerShell (Medium integrity, Explorer as parent, started by
+`launch`) echoing through `CreateFile`/`ReadFile`/`WriteFile` on
+`\\.\Global\app.seemless.chan.probe`.
+
+- **Agent 0.0.19 (before):** hot-add worked, but the guest program got
+  error 5 for every access mask, 0 included: vioserial's device ACL. That
+  is why agent 0.0.20 adds `PrepareChannel` (§2A.9 "Guest access").
+- **Agent 0.0.20:**
+  - First `channel` call: 2.07 s, VM running (agent connect, hot-add,
+    `PrepareChannel`). Second call: the same JSON.
+  - The guest opened the port at once.
+  - Its first write failed 218 times with error 554 (no Mac client) until
+    the Mac client connected 15 s later; then it went through.
+  - Round trips, 2000 each, Mac client in Python, all bytes equal:
+    16 B p50 102 µs, p99 392 µs, max 1.06 ms; 4 KiB p50 89 µs, p99 227 µs,
+    max 430 µs (S9 E5 measured 94/527 and 86/175 µs elevated).
+- **Restart in the same QEMU** (`seemlessctl vm restart`, same QEMU pid):
+  - the socket stayed;
+  - an unelevated open then failed with error 5;
+  - after one more `channel` it worked.
+- **VM stop:** the channel sockets were gone.
+- **Through the app** (`build/app/Seemless.app`, its bundled runner,
+  Seemless not running, wp42 stopped): `channel` started Seemless and wp42
+  and answered in 14 s. The same echo through the app's broker:
+  16 B p50 97.8 µs, p99 374 µs; 4 KiB p50 94.5 µs, p99 238 µs; all bytes
+  equal.
+- **FineWine end to end (S9 session, owner's OK, wp42, through
+  `seemlessctl finewine broker`):**
+  - `channel` took 0.5 s per call on a running VM.
+  - `fwsteam.exe --install` got steamclient64.dll (2.47 MB) in about 1 s
+    over `files`, and `--receive` copied the stand-in game.
+  - Over `steam`, with fwsteam-proxy and a fake Mac Steam, the x64
+    stand-in game ran in the ARM64 guest: 26/26 checks, 38 calls, 0
+    refused. The proxy ended with the game.
+  - Found on the way: a PowerShell `-EncodedCommand` bootstrap runs into
+    the 4096-byte `--arg` cap (§2A.4), and the test broker has no
+    `run-file`, so the app path still needs `run-file` for FineWine's guest
+    files.
+
+Real QEMU without Windows (`GuestChannelsIntegrationTests`, firmware only):
+- the port is under `/machine/peripheral` with the right `name`;
+- the socket is mode 0600;
+- the same name adds nothing, and the fifth name gives `limit(4)`;
+- a reset keeps all four, while a stop and cold start has none;
+- one client is served, one more waits, a third is refused;
+- a quarantined VM with Files off is refused.

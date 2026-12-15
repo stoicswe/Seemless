@@ -209,7 +209,9 @@ struct FineWineCommand: AsyncParsableCommand {
             discussion: """
                 Listens where seemless-finewine-runner looks for the root (`/tmp/seemless-<uid>/runner*.sock`) and \
                 passes run requests to the VM's agent, or to --agent-socket for every target (a mock agent). \
-                Does not start VMs, enter Zen, or support run-file and tool settings.
+                Does not start VMs, enter Zen, or support run-file and tool settings. `channel` hot-adds the \
+                port through the VM's control monitor; with --agent-socket each channel is an echo socket instead \
+                (no QEMU).
                 """)
         @Option(help: ArgumentHelp("Storage root (the one the runner gets with --root).", valueName: "dir")) var root: String?
         @Option(name: .customLong("agent-socket"), help: ArgumentHelp("Use this agent socket for every target.", valueName: "path")) var agentSocket: String?
