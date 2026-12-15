@@ -54,10 +54,19 @@ public struct HostStack: Sendable, Equatable {
         layout == .prefix ? prefix.appending(path: "ANGLE.xcarchive/Products/usr/local/lib")
                           : libDirectory
     }
+    /// DXMT's umbrella (D3c, WP7.10; `build-deps.sh dxmt`): D3D11, DXGI and
+    /// D3D12 on Metal in one dylib. Apple's Metal Shader Converter, when
+    /// present, sits next to it (the bundle) or in /usr/local/lib.
+    public var dxmtLibrary: URL { libDirectory.appending(path: "libdxmt-native.dylib") }
     /// vkd3d-proton built for macOS on MoltenVK (WP7.5, `build-deps.sh vkd3d`):
-    /// the D3D12 library Neptune loads. It finds its d3d12core and
+    /// the fallback D3D12 library. It finds its d3d12core and
     /// `libMoltenVK.dylib` next to itself.
-    public var d3d12Library: URL { libDirectory.appending(path: "libvkd3d-proton-d3d12.dylib") }
+    public var vkd3dLibrary: URL { libDirectory.appending(path: "libvkd3d-proton-d3d12.dylib") }
+
+    /// The D3D12 library Neptune loads for a VM's setting.
+    public func d3d12Library(for implementation: VMConfig.D3D12Implementation) -> URL {
+        implementation == .dxmt ? dxmtLibrary : vkd3dLibrary
+    }
 
     /// Finds the stack, in this order:
     /// 1. `explicit` (a prefix-layout directory: `seemlessctl --prefix`);
@@ -199,6 +208,59 @@ public struct RunPaths: Sendable, Equatable {
     public var networkLink: URL { directory.appending(path: "network-link") }
 
     public var sockets: [URL] { [qmpSocket, controlSocket, inputSocket, agentSocket, bulkSocket, swtpmSocket] }
+    /// SMBIOS tables written for "Present as a physical PC"
+    /// (`QEMUCommand.supportFiles`).
+    public var smbiosType0: URL { directory.appending(path: "smbios-type0.bin") }
+    public var smbiosType3: URL { directory.appending(path: "smbios-type3.bin") }
+}
+
+/// Optional abilities of the QEMU binary, found by asking it
+/// (`HostStack.qemuFeatures`). Lets kit use a patch's options only where the
+/// stack carries the patch.
+public struct QEMUFeatures: OptionSet, Sendable, Hashable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    /// `nvme,model=…,firmware-rev=…` (patches/qemu/0004).
+    public static let nvmeModel = QEMUFeatures(rawValue: 1 << 0)
+
+    /// Parses `qemu-system-aarch64 -device nvme,help`.
+    public static func parse(nvmeHelp: String) -> QEMUFeatures {
+        nvmeHelp.contains("  model=") && nvmeHelp.contains("  firmware-rev=") ? .nvmeModel : []
+    }
+}
+
+extension HostStack {
+    nonisolated(unsafe) private static var featureCache: [String: QEMUFeatures] = [:]
+    private static let featureLock = NSLock()
+
+    /// What this stack's QEMU supports beyond the pinned upstream, asked
+    /// once per binary (path and modification date) and cached.
+    public var qemuFeatures: QEMUFeatures {
+        let path = qemu.path(percentEncoded: false)
+        let date = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date)?
+            .timeIntervalSince1970 ?? 0
+        let key = "\(path)@\(date)"
+        Self.featureLock.lock()
+        if let cached = Self.featureCache[key] { Self.featureLock.unlock(); return cached }
+        Self.featureLock.unlock()
+        let p = Process()
+        p.executableURL = qemu
+        p.arguments = ["-device", "nvme,help"]
+        p.environment = QEMUCommand.processEnvironment(inherited: ProcessInfo.processInfo.environment, additions: [:])
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        var features: QEMUFeatures = []
+        if (try? p.run()) != nil {
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            features = QEMUFeatures.parse(nvmeHelp: String(decoding: data, as: UTF8.self))
+        }
+        Self.featureLock.lock()
+        Self.featureCache[key] = features
+        Self.featureLock.unlock()
+        return features
+    }
 }
 
 /// Files that belong to one VM on disk (docs/02 storage layout).
@@ -227,13 +289,55 @@ public struct QEMUCommand: Sendable {
     public var files: VMFiles
     public var run: RunPaths
     public var options: LaunchOptions
+    /// What the QEMU binary supports beyond upstream (`HostStack.qemuFeatures`).
+    public var features: QEMUFeatures
+    /// The host chip's name, for the hardware identity's SMBIOS processor.
+    public var hostCPUBrand: String
 
-    public init(config: VMConfig, stack: HostStack, files: VMFiles, run: RunPaths, options: LaunchOptions) {
+    public init(config: VMConfig, stack: HostStack, files: VMFiles, run: RunPaths, options: LaunchOptions,
+                features: QEMUFeatures = [], hostCPUBrand: String = HardwareIdentity.hostCPUBrand) {
         self.config = config
         self.stack = stack
         self.files = files
         self.run = run
         self.options = options
+        self.features = features
+        self.hostCPUBrand = hostCPUBrand
+    }
+
+    /// The hardware identity's values when "Present as a physical PC" is on.
+    public var identity: HardwareIdentity.Values? {
+        config.hardwareIdentity.enabled ? config.hardwareIdentity.values(cpuBrand: hostCPUBrand) : nil
+    }
+
+    /// Files QEMU reads that the launcher writes into the run directory
+    /// first (`VMProcess`): the SMBIOS tables QEMU's options cannot express.
+    public var supportFiles: [(url: URL, contents: Data)] {
+        guard let v = identity else { return [] }
+        return [
+            (run.smbiosType0, SMBIOSBlob.type0(vendor: v.manufacturer, version: v.biosVersion, date: v.biosDate,
+                                               major: v.biosMajor, minor: v.biosMinor)),
+            (run.smbiosType3, SMBIOSBlob.type3(manufacturer: v.manufacturer, chassisType: v.chassisType,
+                                               version: v.version, serial: v.systemSerial, asset: "", sku: v.sku)),
+        ]
+    }
+
+    /// `-smbios` and machine options for the hardware identity. QEMU option
+    /// values double their commas.
+    var identityArguments: [String] {
+        guard let v = identity else { return [] }
+        let p = { (url: URL) in url.path(percentEncoded: false) }
+        func q(_ s: String) -> String { s.replacingOccurrences(of: ",", with: ",,") }
+        return [
+            "-smbios", "file=\(p(run.smbiosType0))",
+            "-smbios", "type=1,manufacturer=\(q(v.manufacturer)),product=\(q(v.product)),version=\(v.version)"
+                + ",serial=\(v.systemSerial),uuid=\(v.uuid),sku=\(v.sku),family=\(q(v.family))",
+            "-smbios", "type=2,manufacturer=\(q(v.manufacturer)),product=\(v.boardProduct),version=\(v.boardVersion)"
+                + ",serial=\(v.boardSerial)",
+            "-smbios", "file=\(p(run.smbiosType3))",
+            "-smbios", "type=4,manufacturer=\(q(v.cpuManufacturer)),version=\(q(v.cpuVersion))",
+            "-smbios", "type=17,manufacturer=\(q(v.memoryManufacturer)),loc_pfx=LPDDR5",
+        ]
     }
 
     /// The VM's persisted media (`VMConfig.media`, ids `m0`, `m1`, ...)
@@ -262,7 +366,12 @@ public struct QEMUCommand: Sendable {
             // does not have (Contents/Resources/qemu instead).
             a += ["-L", p(stack.dataDirectory)]
         }
-        a += ["-machine", "virt,highmem=on"]
+        if let v = identity {
+            // ACPI table headers say this machine's OEM, not "BOCHS"/"BXPC".
+            a += ["-machine", "virt,highmem=on,x-oem-id=\(v.acpiOEMID),x-oem-table-id=\(v.acpiOEMTableID)"]
+        } else {
+            a += ["-machine", "virt,highmem=on"]
+        }
         a += ["-accel", "hvf,ipa-granule-size=0x1000"]
         a += ["-cpu", "host"]
         a += ["-smp", "cpus=\(config.cpuCount),sockets=1,cores=\(config.cpuCount),threads=1"]
@@ -287,7 +396,14 @@ public struct QEMUCommand: Sendable {
         let drives = removableDrives
         let removableFirst = config.boot.order == .removableFirst
         let diskIndex = removableFirst ? drives.count + 1 : 1
-        a += ["-device", "nvme,drive=sys,serial=seemless0,bootindex=\(diskIndex)"]
+        if let v = identity {
+            // The disk's name and serial (model and firmware revision need
+            // patches/qemu/0004; without it the disk still says "QEMU NVMe Ctrl").
+            let model = features.contains(.nvmeModel) ? ",model=\(v.diskModel.replacingOccurrences(of: ",", with: ",,")),firmware-rev=\(v.diskFirmware)" : ""
+            a += ["-device", "nvme,drive=sys,serial=\(v.diskSerial)\(model),bootindex=\(diskIndex)"]
+        } else {
+            a += ["-device", "nvme,drive=sys,serial=seemless0,bootindex=\(diskIndex)"]
+        }
         a += ["-drive", "if=none,id=sys,file=\(p(files.systemDisk)),format=qcow2,discard=unmap,cache=writethrough,aio=threads"]
         if config.boot.firmwareTimeoutSeconds > 0 {
             a += ["-boot", "menu=on,splash-time=\(config.boot.firmwareTimeoutSeconds * 1000)"]
@@ -310,10 +426,10 @@ public struct QEMUCommand: Sendable {
                 .map { ",hostfwd=\($0.proto.rawValue):127.0.0.1:\($0.hostPort)-:\($0.guestPort)" }
                 .joined()
             a += ["-netdev", "user,id=n0\(forwards)"]
-            a += ["-device", "virtio-net-pci,netdev=n0,mac=\(config.macAddress)"]
+            a += ["-device", "virtio-net-pci,netdev=n0,mac=\(config.effectiveMACAddress)"]
         case .vmnetShared:
             a += ["-netdev", "vmnet-shared,id=n0"]
-            a += ["-device", "virtio-net-pci,netdev=n0,mac=\(config.macAddress)"]
+            a += ["-device", "virtio-net-pci,netdev=n0,mac=\(config.effectiveMACAddress)"]
         case .none:
             break
         }
@@ -334,6 +450,7 @@ public struct QEMUCommand: Sendable {
         if config.allows(.audio) {
             a += ["-audiodev", "coreaudio,id=a0", "-device", "usb-audio,bus=usb.0,audiodev=a0"]
         }
+        a += identityArguments
         a += ["-rtc", "base=localtime"]
         if let serial = options.serialLog {
             a += ["-serial", "file:\(p(serial))"]
@@ -366,16 +483,22 @@ public struct QEMUCommand: Sendable {
             // build/prefix; this override is read with getenv.
             env["RENDER_SERVER_EXEC_PATH"] = p(stack.renderServer)
         }
-        // D3D11/DXGI stay on DXMT, which has no D3D12; D3D12 comes from
-        // vkd3d-proton (D3a, WP7.5). D3DMetal provides its own D3D12, so its
+        // D3D11 and DXGI come from DXMT's umbrella. D3D12 comes from it too
+        // (D3c, WP7.10) unless the VM's setting picks the vkd3d-proton
+        // fallback (D3a, WP7.5). D3DMetal provides its own D3D12, so its
         // default is kept.
         if config.graphicsBackend == .dxmt {
-            env["NPT_D3D12_LIBRARY_PATH"] = p(stack.d3d12Library)
-            env["VKD3D_SHADER_CACHE_PATH"] = p(files.shaderCache)
-            // The VM's "Direct3D 12 submission" setting (WP7.10d), read by
-            // DXMT's D3D12 when it is the D3D12 library. Always set, so the
-            // renderer never falls back to a default of its own.
-            env["DXMT_D3D12_METAL4"] = config.d3d12Submission == .metal4 ? "1" : "0"
+            env["NPT_D3D11_LIBRARY_PATH"] = p(stack.dxmtLibrary)
+            env["NPT_DXGI_LIBRARY_PATH"] = p(stack.dxmtLibrary)
+            env["NPT_D3D12_LIBRARY_PATH"] = p(stack.d3d12Library(for: config.d3d12Implementation))
+            switch config.d3d12Implementation {
+            case .dxmt:
+                // The VM's "Direct3D 12 submission" setting (WP7.10d). Always
+                // set, so the renderer never falls back to a default of its own.
+                env["DXMT_D3D12_METAL4"] = config.d3d12Submission == .metal4 ? "1" : "0"
+            case .vkd3dProton:
+                env["VKD3D_SHADER_CACHE_PATH"] = p(files.shaderCache)
+            }
         }
         env.merge(options.environmentOverrides) { $1 }
         return env

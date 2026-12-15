@@ -1,0 +1,79 @@
+From: Seemless contributors
+Subject: [PATCH] virtio-serial-bus: give a throttled port's buffer back on close
+
+Why: when the guest writes to a port while the host socket is going away,
+virtio-console's flush_buf() gets -1 from the chardev and throttles the port
+with the element half sent (port->elem). The CLOSED event then calls
+virtio_serial_close() -> discard_throttle_data(), which *detaches* that
+element: it is never marked used, so the guest's write never completes.
+Windows' vioserial keeps the write IRP pending forever. The Seemless agent's
+writer thread waits on it, so the guest stops answering; and when the agent
+service restarts, the old file object cannot close while its IRP is pending,
+so the exclusive port answers "Access is denied" until the VM is reset. Seen
+on every few `seemlessctl tools update` cycles (QEMU trace: flush_buf
+out_len -1, throttle_port 1, chr_event 4, then no guest output again).
+See docs/06 "Tools update hang".
+
+What: discard_throttle_data() pushes the element back as used with length 0
+(what discard_vq_data() already does for the rest of the queue) when the
+port closes or is removed. Device reset keeps the detach: the guest is
+abandoning its rings then.
+
+Upstream: applies to utmapp/qemu and upstream QEMU's
+hw/char/virtio-serial-bus.c; kept local (CLAUDE.md).
+---
+diff --git a/hw/char/virtio-serial-bus.c b/hw/char/virtio-serial-bus.c
+index 0c18064..bb58f4e 100644
+--- a/hw/char/virtio-serial-bus.c
++++ b/hw/char/virtio-serial-bus.c
+@@ -148,10 +148,21 @@ static void discard_vq_data(VirtQueue *vq, VirtIODevice *vdev)
+     virtio_notify(vdev, vq);
+ }
+ 
+-static void discard_throttle_data(VirtIOSerialPort *port)
++/*
++ * Drops the buffer a throttled port left off mid-way. give_back returns it to
++ * the guest as used (length 0), like discard_vq_data() does for the rest of
++ * the queue: a detached buffer is never completed, so the guest's write never
++ * finishes. Device reset passes false (the guest is abandoning its rings).
++ */
++static void discard_throttle_data(VirtIOSerialPort *port, bool give_back)
+ {
+     if (port->elem) {
+-        virtqueue_detach_element(port->ovq, port->elem, 0);
++        if (give_back && virtio_queue_ready(port->ovq)) {
++            virtqueue_push(port->ovq, port->elem, 0);
++            virtio_notify(VIRTIO_DEVICE(port->vser), port->ovq);
++        } else {
++            virtqueue_detach_element(port->ovq, port->elem, 0);
++        }
+         g_free(port->elem);
+         port->elem = NULL;
+     }
+@@ -282,7 +293,7 @@ int virtio_serial_close(VirtIOSerialPort *port)
+      * consume, reset the throttling flag and discard the data.
+      */
+     port->throttled = false;
+-    discard_throttle_data(port);
++    discard_throttle_data(port, true);
+     discard_vq_data(port->ovq, VIRTIO_DEVICE(port->vser));
+ 
+     send_control_event(port->vser, port->id, VIRTIO_CONSOLE_PORT_OPEN, 0);
+@@ -591,7 +602,7 @@ static void guest_reset(VirtIOSerial *vser)
+     QTAILQ_FOREACH(port, &vser->ports, next) {
+         vsc = VIRTIO_SERIAL_PORT_GET_CLASS(port);
+ 
+-        discard_throttle_data(port);
++        discard_throttle_data(port, false);
+ 
+         if (port->guest_connected) {
+             port->guest_connected = false;
+@@ -900,7 +911,7 @@ static void remove_port(VirtIOSerial *vser, uint32_t port_id)
+     assert(port);
+ 
+     /* Flush out any unconsumed buffers first */
+-    discard_throttle_data(port);
++    discard_throttle_data(port, true);
+     discard_vq_data(port->ovq, VIRTIO_DEVICE(port->vser));
+ 
+     send_control_event(vser, port->id, VIRTIO_CONSOLE_PORT_REMOVE, 1);

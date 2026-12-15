@@ -125,6 +125,20 @@ import Testing
         }
     }
 
+    /// Windows' own sounds are off from the first boot (the agent keeps them off).
+    @Test(arguments: recipes) func windowsSystemSoundsAreOff(_ recipe: String) throws {
+        let text = try String(contentsOf: repoAssets.recipe(recipe).appending(path: "registry/sounds.reg"), encoding: .utf8)
+        #expect(text.contains("LogonUI\\BootAnimation]\n\"DisableStartupSound\"=dword:00000001"))
+        for hive in ["zSEEMLESS_NTUSER", "zSEEMLESS_DEFAULT"] {
+            #expect(text.contains("[HKEY_LOCAL_MACHINE\\\(hive)\\AppEvents\\Schemes]\n@=\".None\""), "\(hive) scheme")
+            #expect(text.contains("[HKEY_LOCAL_MACHINE\\\(hive)\\AppEvents\\Schemes\\Apps\\.Default\\WindowsLogon\\.Current]\n@=\"\""), "\(hive) logon")
+            #expect(text.contains("[HKEY_LOCAL_MACHINE\\\(hive)\\Control Panel\\Sound]\n\"Beep\"=\"no\""), "\(hive) beep")
+        }
+        // Volumes and devices are never touched.
+        let keys = text.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix(";") }.joined(separator: "\n")
+        #expect(!keys.localizedCaseInsensitiveContains("volume") && !keys.contains("MMDevices"))
+    }
+
     /// seemless-gaming = seemless-default minus the Xbox apps and legacy WMP.
     @Test func gamingDiffersFromDefaultOnlyByTheGamingKeeps() throws {
         let appxDiff = Set(Self.list("seemless-default", "remove-appx.txt")).subtracting(Self.list("seemless-gaming", "remove-appx.txt"))
@@ -135,7 +149,7 @@ import Testing
         for f in ["disable-features.txt", "delete-paths.txt"] {
             #expect(Self.list("seemless-default", f) == Self.list("seemless-gaming", f), "\(f) differs")
         }
-        for f in ["registry/policies.reg", "registry/default-user.reg"] {
+        for f in ["registry/policies.reg", "registry/default-user.reg", "registry/sounds.reg"] {
             let a = try Data(contentsOf: repoAssets.recipe("seemless-default").appending(path: f))
             let b = try Data(contentsOf: repoAssets.recipe("seemless-gaming").appending(path: f))
             #expect(a == b, "\(f) differs")
@@ -159,7 +173,7 @@ import Testing
     @Test(arguments: recipes) func recipeRendersIntoThePayloadWithCRLF(_ recipe: String) throws {
         let files = try SetupPayload(assets: repoAssets, settings: settings { $0.recipeName = recipe }).render()
         for name in ["remove-appx.txt", "remove-capabilities.txt", "disable-features.txt", "delete-paths.txt",
-                     "registry/policies.reg", "registry/default-user.reg"] {
+                     "registry/policies.reg", "registry/default-user.reg", "registry/sounds.reg"] {
             let data = try #require(files["seemless/recipe/\(name)"], "\(recipe)/\(name)")
             let text = String(decoding: data, as: UTF8.self)
             #expect(!text.replacingOccurrences(of: "\r\n", with: "").contains("\n"), "\(name) must be CRLF in the payload")

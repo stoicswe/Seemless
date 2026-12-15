@@ -22,11 +22,14 @@ open -n build/app/Seemless.app --args --root /tmp/sl-p2 --open welcome --firstru
 | `SEEMLESS_FIRSTRUN_ISO/_PROFILE/_GO=1` | `--firstrun-iso <path>`, `--firstrun-profile lean\|leanXbox\|fat`, `--firstrun-go` | one-shot launch argument |
 | `SEEMLESS_DISPLAY_TYPE/_RESIZE/_FULLSCREEN=1/_KEYS/_DELAY` | `--display-type <script>`, `--display-resize WxH`, `--display-fullscreen`, `--display-keys <combo>`, `--display-delay <s>` | one-shot launch argument |
 | `SEEMLESS_DISPLAY_SCALE` | `--display-scale <points per guest pixel>` (the VM's display preference otherwise) | one-shot launch argument |
+| (new, 2026-12-14) | `--open-program <name>` with `--open select:<vm>`: start that program from the VM's Programs grid once it loads, as a click does (docs/05 "Programs view") | one-shot launch argument |
+| (new, 2026-12-14) | `--zen-bench-out <dir>` with `--open zen:<vm>`: each Zen process (and per-app host) writes one `ZenBenchSample` line per display frame to `<dir>/zen-<pid>.jsonl` (`seemlessctl bench zen`, docs/testing/zen-bench.md) | one-shot launch argument |
 | `SEEMLESS_DISPLAY_LOG` | Settings ▸ Developer ▸ Log display size requests, or `--display-log` | setting + launch override |
 | `SEEMLESS_ROOT` | Settings ▸ General ▸ Storage folder (next launch), or `--root <dir>` | setting + launch override |
 | `SEEMLESS_SCREENSHOT_DIR` | Settings ▸ General ▸ Screenshots, or `--screenshot-dir <dir>` | setting + launch override |
 | `SEEMLESS_PREFIX`, `SEEMLESS_IMAGE_ASSETS`, `SEEMLESS_GUEST_DRIVERS` | Settings ▸ Developer ▸ Host stack / Image assets / Guest drivers folder, or `--prefix`, `--image-assets`, `--guest-drivers` | setting + launch override |
 | `SEEMLESS_DRIVERS_URL` | Settings ▸ Developer ▸ Driver download URL, or `--drivers-url <url>` | setting + launch override |
+| (new, 2026-12-14) | Settings ▸ Developer ▸ virtio-win download URL, or `--virtio-drivers-url <url>` (the pinned virtio-win RPM from a local server) | setting + launch override |
 
 Why the split: the automation hooks act once and are never stored, so a
 test run cannot leave the app opening a sheet or installing Windows at
@@ -102,3 +105,31 @@ the progress bar and error text on screen were not seen.
 
 Resume, hash mismatch, HTTP errors, an oversize body and a bad archive are
 covered by `GuestDriverDownloadTests` (a fixture HTTP server on 127.0.0.1).
+
+### NetKVM + vioserial from virtio-win (owner, 2026-12-14)
+
+The welcome flow now has a second driver line, "Network and Seemless
+agent drivers for Windows", and downloads Fedora's virtio-win 0.1.302-1
+RPM after the graphics driver (283 MB, SHA-256 `2f58eea0…`), keeping only
+`netkvm` and `vioserial` for Windows 11 ARM64. Each line shows its own
+progress or error with Try Again; Install Windows waits while either runs.
+
+**How it was driven:** `build/app/Seemless.app` copied outside the
+repository, `--root <new empty dir> --open welcome --prefix … --image-assets
+… --drivers-url … --virtio-drivers-url …`, both pointing at a local
+`python3 -m http.server` serving S2's zip and the RPM downloaded on
+2026-12-14 with the owner's OK (`build/virtio-win-0.1.302/`). Results from
+the log and the root's files; **not visually checked** (no screen
+permission in this session).
+
+| Check | Result |
+|-------|--------|
+| Clean root, both served | `installed neptune-drivers v0.6 (sha256 723131a1…c75425f verified)`, then `downloading virtio-win 0.1.302-1` and 12 s later `installed virtio-win 0.1.302-1 (sha256 2f58eea0…6616c9 verified)`; `guest-drivers/` holds `viogpu3d`, `netkvm` (inf, sys, cat, netkvmco.exe, netkvmp.exe, Readme.md), `vioserial`, `virtio-win_license.txt`, `.release`, `.release-virtio-win`; cache empty; 11 MB |
+| Clean root, virtio-win offline (`--virtio-drivers-url http://127.0.0.1:1/…`) | viogpu3d installed; `virtio-win download failed: Seemless could not reach 127.0.0.1 to download the Windows drivers (the server could not be reached). Check that this Mac is online, then try again.`; one attempt; nothing of virtio-win left |
+| `seemlessctl drivers fetch --release virtio-win --url <local>` on the real RPM | 10.5 s to verify and unpack; `drivers status` shows both releases `(current)`, `download not needed` |
+| From GitHub and Fedora, app (owner's OK, 2026-12-14): bundle copy outside the repo, clean root, no URL overrides | `installed neptune-drivers v0.6 (… verified)` 0.5 s after the start, then `downloading virtio-win 0.1.302-1 from https://fedorapeople.org/…/virtio-win-0.1.302-1.noarch.rpm` and 51 s later `installed virtio-win 0.1.302-1 (sha256 2f58eea0…6616c9 verified)`; cache empty, 11 MB; `netkvm` and `vioserial` identical (`diff -r`) to the local-copy install |
+
+`GuestDriverDownloadTests` adds an RPM-shaped cpio fixture with hard links
+(install keeps only the two ARM64 folders, the hard link's data, no
+`.pdb`; a missing component is rejected; both releases share one store;
+the store with only NetKVM/vioserial is still found; offline).

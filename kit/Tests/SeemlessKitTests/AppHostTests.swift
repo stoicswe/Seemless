@@ -438,6 +438,72 @@ private func png(width: Int, height: Int) -> Data {
         _ = try? await server.value
     }
 
+    @Test func agentRelayDeliversNotificationsToTheirProgramsHostOnly() async throws {
+        let dir = try tempDir("sln")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = try JSONDecoder().decode(MockAgentScript.self, from: Data("""
+            {"capabilities": ["core.v1", "windows.v1", "notifications.v1"],
+             "steps": [{"send": {"windowSnapshot": {"windows": [
+                 {"id": "1", "kind": "WINDOW_KIND_NORMAL", "rect": {"x": 0, "y": 0, "width": 300, "height": 200}, "appKey": "notepad"}]}}}]}
+            """.utf8))
+        let mock = MockAgent(script: script)
+        let server = Task { try await mock.serve(socket: dir.appending(path: "up.sock")) }
+        let upstream = try await AgentClient.connect(socket: dir.appending(path: "up.sock"),
+                                                     options: .init(capabilities: ["core.v1", "windows.v1", "notifications.v1"]),
+                                                     connectTimeout: .seconds(5))
+        let relay = ZenAgentRelay(upstream: upstream)
+        await relay.start()
+        _ = try await relay.openPort(socket: dir.appending(path: "n.agent"), appKey: "notepad")
+        _ = try await relay.openPort(socket: dir.appending(path: "e.agent"), appKey: "explorer")
+        let opts = AgentClient.Options(capabilities: ["core.v1", "windows.v1", "notifications.v1"])
+        let notepad = try await AgentClient.connect(socket: dir.appending(path: "n.agent"), options: opts, connectTimeout: .seconds(5))
+        let explorer = try await AgentClient.connect(socket: dir.appending(path: "e.agent"), options: opts, connectTimeout: .seconds(5))
+        // Both hosts are connected once their first snapshot arrived.
+        var nEvents = notepad.events.makeAsyncIterator()
+        var eEvents = explorer.events.makeAsyncIterator()
+        _ = await nEvents.next()
+        _ = await eEvents.next()
+
+        let toast = Seemless_V1_Notification.with { $0.id = 42; $0.title = "Saved"; $0.programKey = "notepad" }
+        #expect(await relay.deliver(toast, toAppKey: "Notepad"), "program keys compare without case")
+        #expect(await relay.deliver(.with { $0.id = 43 }, toAppKey: "calc") == false, "no host for it")
+        // The next notification-family event (window feed events may come between).
+        func nextNotice() async -> Seemless_V1_Envelope? {
+            while let e = await nEvents.next() {
+                switch e.body { case .notification, .notificationRemoved: return e; default: continue }
+            }
+            return nil
+        }
+        let got = try #require(await nextNotice())
+        guard case .notification(let n) = got.body else { Issue.record("got \(got.bodyName)"); return }
+        #expect(n.id == 42)
+
+        // Another program's host may not act on it; its own may, once.
+        await #expect(throws: AgentError.remote(.denied, "notification 42 belongs to another app")) {
+            _ = try await explorer.request(.activateNotification(.with { $0.id = 42 }))
+        }
+        var actions = relay.notificationActions.makeAsyncIterator()
+        _ = try await notepad.request(.activateNotification(.with { $0.id = 42 }))
+        let action = try #require(await actions.next())
+        #expect(action.id == 42 && action.activated)
+        await #expect(throws: AgentError.remote(.invalid, "unknown notification 42")) {
+            _ = try await notepad.request(.dismissNotification(.with { $0.id = 42 }))
+        }
+        #expect(await mock.messages.map(\.bodyName).filter { $0.hasSuffix("Notification") } == ["activateNotification"])
+
+        // A withdrawal reaches the host that has it.
+        #expect(await relay.deliver(.with { $0.id = 44; $0.title = "x" }, toAppKey: "notepad"))
+        _ = await nextNotice()
+        await relay.withdraw(44)
+        let removed = try #require(await nextNotice())
+        guard case .notificationRemoved(let r) = removed.body else { Issue.record("got \(removed.bodyName)"); return }
+        #expect(r.id == 44)
+
+        await relay.stop()
+        await upstream.close()
+        _ = try? await server.value
+    }
+
     @Test func qmpRelayPassesInputAndNothingElse() async throws {
         let dir = try tempDir("slq")
         defer { try? FileManager.default.removeItem(at: dir) }

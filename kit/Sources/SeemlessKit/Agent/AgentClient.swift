@@ -210,10 +210,12 @@ public actor AgentClient {
     public static let maxGuestInfoText = 256
     /// Most driver entries kept from GuestInfo.
     public static let maxGuestInfoDrivers = 64
+    /// The runtimes the guest service installs (docs/10 Q7); others are dropped.
+    public static let knownRuntimes = ["webview2", "vcredist-arm64", "vcredist-x64", "directx"]
 
     /// The guest is untrusted (docs/06 "Host-side validation rules"):
-    /// GuestInfo strings lose control characters and are capped, and the
-    /// driver list is capped.
+    /// GuestInfo strings lose control characters and are capped, the
+    /// driver list is capped, and runtimes are kept only under known names.
     public static func sanitized(_ info: Seemless_V1_GuestInfo) -> Seemless_V1_GuestInfo {
         func text(_ s: String) -> String {
             String(String.UnicodeScalarView(s.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
@@ -227,6 +229,17 @@ public actor AgentClient {
             var v = Seemless_V1_DriverVersion()
             v.name = text(d.name)
             v.version = text(d.version)
+            return v
+        }
+        // Known names only, each once; an unknown state reads as unspecified.
+        var seen = Set<String>()
+        out.runtimes = info.runtimes.prefix(4 * knownRuntimes.count).compactMap { r in
+            guard knownRuntimes.contains(r.name), seen.insert(r.name).inserted else { return nil }
+            var v = Seemless_V1_RuntimeStatus()
+            v.name = r.name
+            if case .UNRECOGNIZED = r.state { v.state = .unspecified } else { v.state = r.state }
+            v.version = String(text(r.version).prefix(64))
+            v.detail = text(r.detail)
             return v
         }
         return out

@@ -275,6 +275,12 @@ public struct BenchReport: Codable, Sendable, Equatable {
         public var test: String
         public var step: String
         public var hr: String?
+
+        public init(test: String, step: String, hr: String? = nil) {
+            self.test = test
+            self.step = step
+            self.hr = hr
+        }
     }
 
     public var schema: String
@@ -285,7 +291,8 @@ public struct BenchReport: Codable, Sendable, Equatable {
     public var quick: Bool
     public var environment: Environment
     public var adapter: String
-    public var device: D3D12BenchRaw.Device
+    /// D3D12 runs only.
+    public var device: D3D12BenchRaw.Device?
     public var config: [String: UInt64]
     /// Keyed by test id (`frame_time.dxbc`); rates add `_rate`
     /// (`batch_time_rate.dxbc`, `upload_gpu_copy_rate`).
@@ -295,8 +302,10 @@ public struct BenchReport: Codable, Sendable, Equatable {
     public var hashes: [String: String]
     public var errors: [TestError]
     public var host: HostData?
-    /// The workload's own output, kept for re-analysis.
-    public var raw: D3D12BenchRaw
+    /// The workload's own output, kept for re-analysis (D3D12 runs).
+    public var raw: D3D12BenchRaw?
+    /// Zen runs: the scenarios and what each measured (`ZenBench`).
+    public var zen: ZenBenchInfo?
 
     /// Builds a report from validated raw output.
     public static func make(raw: D3D12BenchRaw, label: String, environment: Environment,
@@ -326,7 +335,7 @@ public struct BenchReport: Codable, Sendable, Equatable {
                            createdAt: ISO8601DateFormatter().string(from: createdAt), target: raw.target,
                            quick: raw.quick, environment: environment, adapter: raw.adapter.name,
                            device: raw.device, config: raw.config ?? [:], metrics: metrics, hashes: hashes,
-                           errors: errors, host: host, raw: raw)
+                           errors: errors, host: host, raw: raw, zen: nil)
     }
 
     static func rateUnit(_ name: String) -> String? {
@@ -350,8 +359,8 @@ public struct BenchReport: Codable, Sendable, Equatable {
     /// Metric ids in a stable, readable order: the workload's test order,
     /// each followed by its rate.
     public var orderedMetricIDs: [String] {
-        var ids: [String] = []
-        for t in raw.tests {
+        var ids: [String] = zen?.orderedMetricIDs.filter { metrics[$0] != nil } ?? []
+        for t in raw?.tests ?? [] {
             if metrics[t.id] != nil { ids.append(t.id) }
             let rate = t.variant.isEmpty ? "\(t.name)_rate" : "\(t.name)_rate.\(t.variant)"
             if metrics[rate] != nil { ids.append(rate) }
@@ -362,6 +371,7 @@ public struct BenchReport: Codable, Sendable, Equatable {
 
     /// A text table for the terminal and for STATUS.
     public func text() -> String {
+        if let zen { return zenText(zen) }
         var lines: [String] = []
         let vm = environment.vm.map { " · VM \($0.name) (\($0.cpus) vCPU, \($0.memoryMiB) MiB)" } ?? ""
         lines.append("bench d3d12 · \(target)\(quick ? " (quick)" : "") · \(label)\(vm)")
@@ -369,19 +379,15 @@ public struct BenchReport: Codable, Sendable, Equatable {
         lines.append("host \(environment.hostModel), macOS \(environment.macOS)"
                      + (environment.powerSource.map { ", \($0)" } ?? "")
                      + (environment.seemlessRevision.map { ", checkout \($0)" } ?? ""))
-        var caps = "device hr \(device.hr)"
-        if let fl = device.featureLevel { caps += ", FL \(fl)" }
-        if let sm = device.shaderModel { caps += ", SM \(sm)" }
-        if let b = device.bindingTier { caps += ", binding tier \(b)" }
-        if let t = device.tiledTier { caps += ", tiled tier \(t)" }
-        lines.append("adapter \(adapter); \(caps)")
-        lines.append(Self.row(["metric", "unit", "n", "p50", "p95", "p99", "min", "max"]))
-        for id in orderedMetricIDs {
-            guard let m = metrics[id] else { continue }
-            let s = m.summary
-            lines.append(Self.row([id, m.unit, "\(s.count)", Self.fmt(s.p50), Self.fmt(s.p95), Self.fmt(s.p99),
-                                   Self.fmt(s.min), Self.fmt(s.max)]))
+        if let device {
+            var caps = "device hr \(device.hr)"
+            if let fl = device.featureLevel { caps += ", FL \(fl)" }
+            if let sm = device.shaderModel { caps += ", SM \(sm)" }
+            if let b = device.bindingTier { caps += ", binding tier \(b)" }
+            if let t = device.tiledTier { caps += ", tiled tier \(t)" }
+            lines.append("adapter \(adapter); \(caps)")
         }
+        lines.append(contentsOf: metricRows())
         if !hashes.isEmpty {
             lines.append("frame hashes: " + hashes.keys.sorted().map { "\($0) \(hashes[$0]!)" }.joined(separator: ", "))
         }
@@ -395,6 +401,18 @@ public struct BenchReport: Codable, Sendable, Equatable {
             for m in h.logMarkers { lines.append("log: \(m)") }
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// The metric table (header and one row per metric).
+    func metricRows() -> [String] {
+        var lines = [Self.row(["metric", "unit", "n", "p50", "p95", "p99", "min", "max"])]
+        for id in orderedMetricIDs {
+            guard let m = metrics[id] else { continue }
+            let s = m.summary
+            lines.append(Self.row([id, m.unit, "\(s.count)", Self.fmt(s.p50), Self.fmt(s.p95), Self.fmt(s.p99),
+                                   Self.fmt(s.min), Self.fmt(s.max)]))
+        }
+        return lines
     }
 
     static func row(_ cells: [String]) -> String {
@@ -478,8 +496,9 @@ public struct BenchComparison: Sendable, Equatable {
         return BenchComparison(statistic: statistic, thresholdPercent: thresholdPercent, rows: rows, warnings: warnings)
     }
 
-    static func caps(_ d: D3D12BenchRaw.Device) -> String {
-        "FL \(d.featureLevel ?? "?") SM \(d.shaderModel ?? "?") binding \(d.bindingTier.map(String.init) ?? "?") tiled \(d.tiledTier.map(String.init) ?? "?")"
+    static func caps(_ d: D3D12BenchRaw.Device?) -> String {
+        guard let d else { return "none" }
+        return "FL \(d.featureLevel ?? "?") SM \(d.shaderModel ?? "?") binding \(d.bindingTier.map(String.init) ?? "?") tiled \(d.tiledTier.map(String.init) ?? "?")"
     }
 
     public var worse: [Row] { rows.filter { $0.verdict == .worse } }

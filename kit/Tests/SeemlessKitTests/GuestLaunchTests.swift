@@ -45,6 +45,21 @@ import Testing
             #expect(try Data(contentsOf: root.appending(path: "Firefox Setup.exe")) == Data("MZ fake installer".utf8))
         }
     }
+
+    /// FineWine's `run-file` (WP6.9): no request file, so the guest's
+    /// launcher task leaves the drive alone; a marker names it instead.
+    @Test func runnerDriveHasAMarkerAndNoRequest() async throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let installer = dir.appending(path: "setup.msi")
+        try Data("msi".utf8).write(to: installer)
+        let request = try await GuestLaunch.makeDrive(for: installer, in: dir.appending(path: "launch"), autoRun: false)
+        try await FATImage.withMounted(request.image, readOnly: true) { root in
+            let names = try FileManager.default.contentsOfDirectory(atPath: root.path(percentEncoded: false))
+            #expect(names.contains("setup.msi") && names.contains(GuestLaunch.markerName(request.id)))
+            #expect(!names.contains(GuestLaunch.requestFile))
+        }
+    }
 }
 
 /// Hot-plugging into real QEMU (firmware only; no Windows needed).

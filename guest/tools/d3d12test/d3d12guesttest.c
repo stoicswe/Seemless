@@ -187,6 +187,34 @@ static void rung3(ID3D12Device *device, int use_dxil)
     check(r.fnv1a == RUNG3_HOST_FNV1A, "rung3 image differs from the host reference", 0);
 }
 
+/* ---- SM 6.6 compute (WP7.10b part 2, shared code) ---- */
+#include "ladder_sm66.h"
+
+static void sm66(ID3D12Device *device)
+{
+    D3D12_FEATURE_DATA_SHADER_MODEL sm = { D3D_SHADER_MODEL_6_6 };
+    struct sm66_result r;
+    unsigned int i;
+
+    if (FAILED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)))
+            || sm.HighestShaderModel < D3D_SHADER_MODEL_6_6)
+    {
+        puts_("sm66: skipped, device reports SM below 6.6\r\n");
+        return;
+    }
+    sm66_compute(device, (PFN_rung3_serialize)D3D12SerializeRootSignature, &r);
+    if (FAILED(r.hr))
+    {
+        puts_("sm66: failed at "); puts_(r.failed_step); puts_("\r\n");
+        check(0, "sm66", r.hr);
+        return;
+    }
+    puts_("sm66: cs_6_6 pack_u8 over uint16_t4 via a descriptor table:");
+    for (i = 0; i < 4; i++) { puts_(" "); putu(r.got[i], 16); }
+    puts_(r.bad ? " WRONG\r\n" : " = expected\r\n");
+    check(r.bad == 0, "sm66 results differ", 0);
+}
+
 /* ---- rung 1 ---- */
 /* First adapter that is not Microsoft's software one (vendor 0x1414,
  * device 0x8c: Basic Render Driver / WARP). */
@@ -403,6 +431,7 @@ void start(void)
         rung2_clear_readback(device);
         rung3(device, 0);
         rung3(device, 1);
+        sm66(device);
         ID3D12Device_Release(device);
     }
     if (adapter) IDXGIAdapter_Release(adapter);

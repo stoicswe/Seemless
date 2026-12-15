@@ -43,11 +43,29 @@ version_gt() { # a > b for dotted versions
   [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" == "$1" && "$1" != "$2" ]]
 }
 
+# Apple's Metal Shader Converter ships as Apple built and signed it
+# (docs/10 Q14, owner 2026-12-14: no thinning, no relinking): universal, with
+# Apple's own rpaths, which are inert (it loads only system libraries). It is
+# exempt from the checks below only when it matches the pinned SHA-256.
+msc_rel="Contents/Frameworks/libmetalirconverter.dylib"
+msc_pin="$(awk '$1 == "metal-shader-converter" { print $NF }' "$(dirname "$0")/../versions.lock")"
+
 while IFS= read -r -d '' f; do
   head -c 4 "$f" 2>/dev/null | xxd -p | grep -qE '^(cffaedfe|cafebabe|feedfacf)$' || continue
   files=$((files + 1))
   rel="${f#"$app"/}"
   echo "$rel"
+  if [[ "$rel" == "$msc_rel" ]]; then
+    sum="$(shasum -a 256 "$f" | awk '{print $1}')"
+    if [[ -n "$msc_pin" && "$sum" == "$msc_pin" ]]; then
+      echo "  Apple's Metal Shader Converter, unmodified (pinned SHA-256 ${sum:0:12}): universal and Apple-signed by design"
+      signature="$(codesign -dvv "$f" 2>&1 || true)" # captured: grep -q would SIGPIPE codesign under pipefail
+      grep -q '^Authority=Software Signing$' <<<"$signature" || problem "not Apple-signed any more (re-signed?)"
+    else
+      problem "SHA-256 $sum does not match versions.lock metal-shader-converter ($msc_pin)"
+    fi
+    continue
+  fi
   archs="$(lipo -archs "$f" 2>/dev/null || echo '?')"
   [[ "$archs" == "arm64" ]] || problem "architectures: $archs (want arm64)"
   minos="$(otool -l "$f" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}')"

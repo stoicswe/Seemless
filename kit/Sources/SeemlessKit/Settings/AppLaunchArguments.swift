@@ -10,7 +10,7 @@ import Foundation
 ///   never stored, so a test run cannot leave the app opening a sheet or
 ///   installing Windows at every later launch;
 /// - per-launch overrides of a setting (`--root`, `--prefix`,
-///   `--image-assets`, `--guest-drivers`, `--drivers-url`,
+///   `--image-assets`, `--guest-drivers`, `--drivers-url`, `--virtio-drivers-url`,
 ///   `--screenshot-dir`): the same values as Settings (`AppPreferences`),
 ///   for scripts that need a throwaway root or a relocated bundle.
 ///
@@ -66,6 +66,7 @@ public struct AppLaunchArguments: Sendable, Equatable {
     public var imageAssets: URL?
     public var guestDrivers: URL?
     public var driversURL: URL?
+    public var virtioDriversURL: URL?
     public var screenshotDirectory: URL?
 
     // One-shot automation.
@@ -92,6 +93,17 @@ public struct AppLaunchArguments: Sendable, Equatable {
     public var displayScale: Double?
     /// `--display-log`: log every guest size request (also a Developer setting).
     public var displayLog = false
+    /// `--zen-bench-out <dir>`: every Zen process writes one sample per
+    /// display frame there (`seemlessctl bench zen`, `ZenBenchSample`).
+    public var zenBenchOut: URL?
+    /// `--open-program <name>`: with `--open select:<vm>`, start the program
+    /// of that name from the VM's Programs grid once it has loaded, as a
+    /// click on its tile does (docs/05 "Programs view").
+    public var openProgram: String?
+    /// `--runner-broker`: started by `seemless-finewine-runner` (WP6.9). The
+    /// app opens no library window and does not come forward; the runner
+    /// broker (always on) serves the launch.
+    public var runnerBroker = false
 
     /// Unknown or invalid arguments, as messages (the app logs them).
     public var problems: [String] = []
@@ -108,11 +120,12 @@ public struct AppLaunchArguments: Sendable, Equatable {
 
     /// Options that take a value.
     static let valued: Set<String> = [
-        "root", "prefix", "image-assets", "guest-drivers", "drivers-url", "screenshot-dir",
+        "root", "prefix", "image-assets", "guest-drivers", "drivers-url", "virtio-drivers-url", "screenshot-dir",
         "open", "firstrun-iso", "firstrun-profile",
         "display-type", "display-resize", "display-keys", "display-delay", "display-scale",
+        "zen-bench-out", "open-program",
     ]
-    static let flags: Set<String> = ["firstrun-go", "display-fullscreen", "display-log"]
+    static let flags: Set<String> = ["firstrun-go", "display-fullscreen", "display-log", "runner-broker"]
 
     public static func parse(_ arguments: [String],
                              currentDirectory: URL = URL(filePath: FileManager.default.currentDirectoryPath,
@@ -138,6 +151,7 @@ public struct AppLaunchArguments: Sendable, Equatable {
                 switch name {
                 case "firstrun-go": out.firstRunGo = true
                 case "display-fullscreen": out.displayFullScreen = true
+                case "runner-broker": out.runnerBroker = true
                 default: out.displayLog = true
                 }
                 continue
@@ -162,9 +176,10 @@ public struct AppLaunchArguments: Sendable, Equatable {
             return URL(filePath: value, directoryHint: .isDirectory, relativeTo: currentDirectory).standardizedFileURL
         }
         switch name {
-        case "root", "prefix", "image-assets", "guest-drivers", "screenshot-dir", "firstrun-iso":
+        case "root", "prefix", "image-assets", "guest-drivers", "screenshot-dir", "firstrun-iso", "zen-bench-out":
             guard var url = path() else { return "needs a path" }
             switch name {
+            case "zen-bench-out": zenBenchOut = url
             case "root": root = url
             case "prefix": prefix = url
             case "image-assets": imageAssets = url
@@ -177,6 +192,9 @@ public struct AppLaunchArguments: Sendable, Equatable {
         case "drivers-url":
             guard let u = AppPreferences.checkedURL(value) else { return "must be an http(s) URL" }
             driversURL = u
+        case "virtio-drivers-url":
+            guard let u = AppPreferences.checkedURL(value) else { return "must be an http(s) URL" }
+            virtioDriversURL = u
         case "open":
             guard let a = OpenAction(value) else { return "unknown action \(value.debugDescription)" }
             open = a
@@ -204,6 +222,9 @@ public struct AppLaunchArguments: Sendable, Equatable {
                 return "seconds, \(Self.displayDelayRange.lowerBound)–\(Self.displayDelayRange.upperBound)"
             }
             displayDelay = d
+        case "open-program":
+            guard let n = GuestPrograms.cleanName(value) else { return "a program name, 1–\(GuestPrograms.maxNameBytes) bytes" }
+            openProgram = n
         case "display-scale":
             guard let s = Double(value), Self.displayScaleRange.contains(s) else {
                 return "points per guest pixel, \(Self.displayScaleRange.lowerBound)–\(Self.displayScaleRange.upperBound)"

@@ -3,8 +3,11 @@ rem ==========================================================================
 rem Seemless first boot (docs/03 stage 6). Runs as SYSTEM from SetupComplete.cmd.
 rem
 rem Records success on the payload disk and shuts down, so the host knows the
-rem install has finished. Later stages (runtimes, seal) are
-rem added here as they are built.
+rem install has finished. Later stages (seal) are added here as they are
+rem built. Microsoft runtimes (WebView2, VC++ ARM64/x64, DirectX; Q7) are not
+rem installed here: the image build has no network and shuts down right
+rem after. The agent service this script installs downloads them from
+rem Microsoft at every start until they are there (svc/src/runtimes.rs).
 rem
 rem S4 (build 26300): this runs BEFORE OOBE. It must not delete
 rem Panther\unattend.xml: OOBE still needs it for auto-logon. A SYSTEM task

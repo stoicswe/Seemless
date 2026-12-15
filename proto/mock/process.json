@@ -1,0 +1,21 @@
+{
+  "build": "seemless-mock-agent process",
+  "capabilities": ["core.v1", "apps.v1", "process.v1"],
+  "replies": {
+    "listApps": {"appList": {"apps": [
+      {"appKey": "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "name": "Notepad", "source": "SOURCE_UWP"},
+      {"appKey": "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe", "name": "Command Prompt", "exe": "C:\\Windows\\System32\\cmd.exe"}
+    ]}}
+  },
+  "processes": {
+    "C:\\Windows\\System32\\cmd.exe": {"exitCode": 7, "stdout": "seven\r\n", "stderr": "to stderr\r\n"},
+    "C:\\Tests\\ok.exe": {"exitCode": 0},
+    "C:\\Tests\\partial.exe": {"exitCode": 1, "stderr": "no newline at the end"},
+    "C:\\Tests\\crash.exe": {"exitCode": 3221225477},
+    "C:\\Tests\\forever.exe": {"untilTerminated": true},
+    "C:\\Tests\\stubborn.exe": {"untilTerminated": true, "ignoreClose": true},
+    "C:\\Tests\\denied.exe": {"refuse": "denied"},
+    "C:\\Tests\\lost.exe": {"untilTerminated": true, "disconnectAfterMs": 300},
+    "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App": {"untilTerminated": true}
+  }
+}

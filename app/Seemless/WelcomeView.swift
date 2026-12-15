@@ -41,13 +41,14 @@ struct WelcomeView: View {
                 facts = FirstRun.HostFacts.current(storageRoot: model.layout.root, stack: model.manager?.stack,
                                                    assets: model.assets, drivers: model.drivers)
             }
-            // Owner Q13: the 3D driver comes from UTM's signed release,
-            // downloaded here rather than shipped in the app.
+            // Owner Q13 (and 2026-12-14 for virtio-win): the drivers come
+            // from UTM's and Fedora's signed releases, downloaded here
+            // rather than shipped in the app.
             model.downloadGuestDriversIfNeeded()
             await runSwitches()
         }
-        .onChange(of: model.driverDownload) { _, state in
-            if state == .done { facts?.drivers = model.drivers }
+        .onChange(of: model.driverDownloads) { _, _ in
+            facts?.drivers = model.drivers
         }
     }
 
@@ -143,16 +144,17 @@ struct WelcomeView: View {
                     Link("Get Windows 11 for Arm from Microsoft", destination: FirstRun.windowsDownloadPage)
                         .font(.callout)
                 }
-                if r.id == .graphicsDriver, !r.met { driverDownloadStatus }
+                if r.id == .graphicsDriver, !r.met { driverDownloadStatus(.pinned) }
+                if r.id == .virtioDrivers, !r.met { driverDownloadStatus(.virtioWin) }
             }
         }
     }
 
-    /// The driver download under its requirement: progress, or the error
+    /// A driver download under its requirement: progress, or the error
     /// with Try Again.
     @ViewBuilder
-    private var driverDownloadStatus: some View {
-        switch model.driverDownload {
+    private func driverDownloadStatus(_ release: GuestDriverRelease) -> some View {
+        switch model.driverDownload(release) {
         case .running(let p):
             VStack(alignment: .leading, spacing: 4) {
                 if let p, p.phase == .downloading, p.total > 0 {
@@ -161,7 +163,8 @@ struct WelcomeView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     ProgressView().controlSize(.small)
-                    Text(p?.phase == .installing ? "Installing…" : p?.phase == .verifying ? "Checking the download…" : "Connecting…")
+                    Text(p?.phase == .installing ? "Installing…" : p?.phase == .verifying ? "Checking the download…"
+                         : p == nil && model.isDownloadingDrivers ? "Waiting…" : "Connecting…")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -228,19 +231,20 @@ struct WelcomeView: View {
                 }
             }
             if model.isDownloadingDrivers {
-                Label("Downloading the 3D graphics driver. Install Windows becomes available when it is done.",
+                Label("Downloading the Windows drivers. Install Windows becomes available when they are done.",
                       systemImage: "arrow.down.circle")
                     .foregroundStyle(.secondary)
-            } else if model.drivers == nil {
+            } else if model.needsDriverDownload {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("The 3D graphics driver is not downloaded, so Windows installs with basic graphics only (no 3D, no resizing).",
+                    Label("Some Windows drivers are not downloaded: without the 3D driver Windows has basic graphics only; without the network and agent drivers it has no network and Seemless cannot talk to it.",
                           systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
-                    if case .failed(let message) = model.driverDownload {
-                        Text(message).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(model.driverDownloadFailures, id: \.title) { f in
+                        Text("\(f.title): \(f.message)").font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Button("Download the Driver") { model.downloadGuestDrivers() }
+                    Button("Download the Drivers") { model.downloadGuestDrivers() }
                         .buttonStyle(.glass).controlSize(.small)
                 }
             }

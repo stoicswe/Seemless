@@ -29,6 +29,16 @@ public struct GuestDrivers: Sendable, Equatable {
 
     public var hasGraphicsDriver: Bool { infFiles.contains(Self.graphicsINF) }
 
+    /// INFs of the network and agent-channel drivers (virtio-win).
+    public static let networkINF = "netkvm.inf"
+    public static let agentChannelINF = "vioser.inf"
+
+    /// NetKVM and vioserial are both there.
+    public var hasNetworkAndAgentDrivers: Bool {
+        let infs = infFiles
+        return infs.contains(Self.networkINF) && infs.contains(Self.agentChannelINF)
+    }
+
     /// Driver names for display ("viogpu3d", "netkvm", …).
     public var driverNames: [String] { infFiles.map { String($0.dropLast(4)) } }
 
@@ -38,7 +48,10 @@ public struct GuestDrivers: Sendable, Equatable {
     /// else `supportDirectory` (the downloaded drivers,
     /// `GuestDriverStore.directory`), else `build/guest-drivers` in the
     /// repository containing the executable or the current directory. Only
-    /// folders holding the 3D driver count. Never reads the environment (D17).
+    /// folders holding the 3D driver count, except that a downloaded folder
+    /// holding other drivers (NetKVM, vioserial without viogpu3d, when the
+    /// graphics download failed) is used when nothing else is found. Never
+    /// reads the environment (D17).
     public static func locate(explicit: URL? = nil,
                               supportDirectory: URL? = nil,
                               executable: URL = URL(filePath: CommandLine.arguments.first ?? ""),
@@ -65,6 +78,10 @@ public struct GuestDrivers: Sendable, Equatable {
                 if candidate.hasGraphicsDriver { return candidate }
                 dir.deleteLastPathComponent()
             }
+        }
+        if let supportDirectory {
+            let partial = GuestDrivers(root: supportDirectory)
+            if !partial.infFiles.isEmpty { return partial }
         }
         return nil
     }

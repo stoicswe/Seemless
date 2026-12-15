@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Extract the rung-3 shaders from vkd3d-proton's test sources.
+"""Extract the rung-3 and SM 6.6 test shaders from vkd3d-proton's test sources.
 
 Writes a C header with the shaders of the first test in
 tests/d3d12_geometry_shader.c: a pass-through vertex shader (SV_POSITION +
 COLOR) and a pixel shader returning COLOR, each as a signed DXIL container
-and as DXBC (SM 4/5) from the same HLSL. The bytes
+and as DXBC (SM 4/5) from the same HLSL. Also the SM 6.6 compute shader of
+the WP7.10b part 2 test (ladder_sm66.h): tests/shaders/sm_advanced/
+headers/cs_pack_u16_u8.h, `pack_u8` over a `StructuredBuffer<uint16_t4>`
+(cs_6_6, 16-bit types). The bytes
 are vkd3d-proton test data (LGPL-2.1); the header is generated into build/
 and never committed.
 
@@ -14,8 +17,9 @@ import re
 import sys
 
 src = open(f"{sys.argv[1]}/tests/d3d12_geometry_shader.c").read()
+sm66_src = open(f"{sys.argv[1]}/tests/shaders/sm_advanced/headers/cs_pack_u16_u8.h").read()
 
-def grab(name):
+def grab(name, src=src):
     m = re.search(r"static const (BYTE|DWORD) %s\[\] =\s*\{(.*?)\};" % name, src, re.S)
     if not m:
         sys.exit(f"{name} not found")
@@ -37,4 +41,9 @@ with open(sys.argv[2], "w") as out:
         for i in range(0, len(data), 16):
             out.write("    " + ", ".join(f"0x{b:02x}" for b in data[i:i + 16]) + ",\n")
         out.write("};\n")
+    data = grab("cs_pack_u16_u8_code_dxil", sm66_src)
+    out.write(f"static const unsigned char sm66_cs_dxil[{len(data)}] = {{\n")
+    for i in range(0, len(data), 16):
+        out.write("    " + ", ".join(f"0x{b:02x}" for b in data[i:i + 16]) + ",\n")
+    out.write("};\n")
 print(f"wrote {sys.argv[2]}")

@@ -10,7 +10,7 @@ struct SeemlessCtl: AsyncParsableCommand {
         abstract: "Headless control of the Seemless Windows runtime.",
         version: Seemless.version,
         subcommands: [VMCommand.self, ImageCommand.self, DiskCommand.self, StackCommand.self, AgentCommand.self, ToolsCommand.self,
-                      MockAgentCommand.self, ScreenshotCommand.self, DisplayCommand.self, BenchCommand.self, DriversCommand.self, ZenCommand.self, DeveloperCommand.self, Paths.self]
+                      MockAgentCommand.self, ScreenshotCommand.self, DisplayCommand.self, BenchCommand.self, DriversCommand.self, ZenCommand.self, DeveloperCommand.self, FineWineCommand.self, Paths.self]
     )
 }
 
@@ -104,7 +104,8 @@ struct AgentTarget: ParsableArguments {
         }
         var options = AgentClient.Options(capabilities: [AgentHandshake.Capability.core, AgentHandshake.Capability.system,
                                                          AgentHandshake.Capability.windows, AgentHandshake.Capability.apps,
-                                                         AgentHandshake.Capability.clipboard, AgentHandshake.Capability.atlas])
+                                                         AgentHandshake.Capability.clipboard, AgentHandshake.Capability.atlas,
+                                                         AgentHandshake.Capability.notifications, AgentHandshake.Capability.process])
         options.helloTimeout = .milliseconds(Int(timeout * 1000))
         return try await AgentClient.connect(socket: url, options: options, connectTimeout: .seconds(2))
     }
@@ -114,7 +115,7 @@ struct AgentCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "agent",
         abstract: "Talk to the guest agent (docs/06).",
-        subcommands: [Hello.self, Info.self, Windows.self, Atlas.self, HitTest.self, Icon.self, Programs.self, Activate.self, Deactivate.self, Sync.self, Shutdown.self])
+        subcommands: [Hello.self, Info.self, Windows.self, Atlas.self, HitTest.self, Icon.self, Programs.self, AgentLaunchCommand.self, Notifications.self, Activate.self, Deactivate.self, Close.self, Sync.self, Shutdown.self])
 
     struct Hello: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Exchange Hello and print what was negotiated.")
@@ -130,7 +131,7 @@ struct AgentCommand: AsyncParsableCommand {
     }
 
     struct Info: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Print GuestInfo (Windows build, drivers, agent version, GPU).")
+        static let configuration = CommandConfiguration(abstract: "Print GuestInfo (Windows build, drivers, agent version, GPU, Microsoft runtimes).")
         @OptionGroup var target: AgentTarget
         func run() async throws {
             let client = try await target.connect()
@@ -140,6 +141,18 @@ struct AgentCommand: AsyncParsableCommand {
             print("agent:    \(info.agentVersion)")
             print("gpu:      \(info.gpuAdapter)")
             for d in info.driverVersions { print("driver:   \(d.name) \(d.version)") }
+            for r in info.runtimes {
+                let state: String
+                switch r.state {
+                case .installed: state = "installed"
+                case .pending: state = "pending"
+                case .installing: state = "installing"
+                case .failed: state = "FAILED"
+                default: state = "?"
+                }
+                let detail = r.detail.isEmpty ? "" : " (\(r.detail))"
+                print("runtime:  \(r.name) \(state)\(r.version.isEmpty ? "" : " " + r.version)\(detail)")
+            }
         }
     }
 
@@ -264,6 +277,107 @@ struct AgentCommand: AsyncParsableCommand {
         }
     }
 
+    struct Notifications: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "List the guest's Windows notifications (notifications.v1), then follow them as the app would post them.",
+            discussion: """
+                Prints Windows' notification access and every toast in the notification centre: its id, age, \
+                sender (name, AUMID, program key) and text, after the host's checks. With --follow it then prints \
+                what the app would do: `post` (a new Mac notification), `withdraw` (the toast left Windows), and \
+                refusals (validation, duplicates, rate limit). --activate opens a toast's sender in the guest and \
+                removes the toast, as a click on the Mac notification does; --dismiss only removes it. While this \
+                runs it holds the VM's agent channel.
+                """)
+        @OptionGroup var target: AgentTarget
+        @Option(help: "Seconds to keep following after the list (0: list only).") var follow: Double = 0
+        @Option(help: "Open this toast's sender in the guest and remove the toast (its id).") var activate: UInt64?
+        @Option(help: "Remove this toast from Windows' notification centre (its id).") var dismiss: UInt64?
+        @Option(help: "Save each toast's sender icon (GetIcon, 64 px) into this folder as <id>.png.") var icons: String?
+
+        func run() async throws {
+            setvbuf(stdout, nil, _IOLBF, 0) // --follow output reaches a log file as it happens
+            let client = try await target.connect()
+            defer { Task { await client.close() } }
+            guard let n = await client.negotiated, n.capabilities.contains(AgentHandshake.Capability.notifications) else {
+                throw ValidationError("the agent does not offer notifications.v1 (no session agent signed in, or tools older than the notifications build)")
+            }
+            let t0 = ContinuousClock.now
+            let watch = try await GuestNotifications.watch(client)
+            let took = ContinuousClock.now - t0
+            let detail = watch.detail.isEmpty ? "" : " (\(watch.detail))"
+            print("access: \(GuestNotifications.describe(watch.access))\(detail); \(watch.notifications.count) notifications in \(took.formatted(.units(allowed: [.milliseconds])))")
+            var listed: [GuestNotification] = []
+            for raw in watch.notifications {
+                do {
+                    let v = try GuestNotifications.validate(raw)
+                    listed.append(v)
+                    print(Self.line(v))
+                } catch {
+                    print("! \(raw.id): refused: \(error)")
+                }
+            }
+            if let icons {
+                try FileManager.default.createDirectory(atPath: icons, withIntermediateDirectories: true)
+                var fetched: [UInt64: String] = [:] // one GetIcon per sender, not per toast
+                for v in listed where v.iconID != 0 {
+                    if let seen = fetched[v.iconID] { print("icon \(v.id): same as \(seen)"); continue }
+                    fetched[v.iconID] = "\(v.id)"
+                    do {
+                        let reply = try await client.request(.getIcon(.with { $0.iconID = v.iconID; $0.size = 64 }), timeout: .seconds(5))
+                        guard case .iconImage(let icon)? = reply.body, icon.iconID == v.iconID else { throw ValidationError("unexpected reply \(reply.bodyName)") }
+                        _ = try AppHostIcon.decode(png: icon.png)
+                        let url = URL(fileURLWithPath: icons).appending(path: "\(v.id).png")
+                        try icon.png.write(to: url)
+                        print("icon \(v.id): \(icon.png.count) bytes -> \(url.path(percentEncoded: false))")
+                    } catch {
+                        print("icon \(v.id): \(error)")
+                    }
+                }
+            }
+            if let id = activate {
+                let t = ContinuousClock.now
+                try await GuestNotifications.activate(client, id: id)
+                print("activated \(id) in \((ContinuousClock.now - t).formatted(.units(allowed: [.milliseconds])))")
+            }
+            if let id = dismiss {
+                try await GuestNotifications.dismiss(client, id: id)
+                print("dismissed \(id)")
+            }
+            guard follow > 0 else { return }
+            // From here on the app's rules: what is listed now is the baseline.
+            var center = GuestNotificationCenter()
+            _ = center.list(watch, now: Date().addingTimeInterval(3600))
+            let timer = Task { try? await Task.sleep(for: .milliseconds(Int(follow * 1000))); await client.close() }
+            defer { timer.cancel() }
+            print("following for \(Int(follow)) s…")
+            for await env in client.events {
+                let (rejected, limited, dupes) = (center.rejected, center.rateLimited, center.duplicates)
+                let changes: [GuestNotificationCenter.Change]
+                switch env.body {
+                case .notification(let raw): changes = center.added(raw)
+                case .notificationRemoved(let r): changes = center.removed(r.id)
+                default: continue
+                }
+                for c in changes {
+                    switch c {
+                    case .post(let v): print("post \(Self.line(v))")
+                    case .withdraw(let id): print("withdraw \(id)")
+                    }
+                }
+                if center.rejected > rejected { print("refused by host validation (\(center.rejected) so far)") }
+                if center.rateLimited > limited { print("not posted: rate limit (\(center.rateLimited) so far)") }
+                if center.duplicates > dupes { print("not posted: duplicate (\(center.duplicates) so far)") }
+            }
+        }
+
+        static func line(_ v: GuestNotification) -> String {
+            let age = max(0, Int(Date().timeIntervalSince(v.created)))
+            let body = v.body.replacingOccurrences(of: "\n", with: " / ")
+            let program = v.programKey.isEmpty ? "" : " program=\(v.programKey)"
+            return "\(v.id)  \(age)s ago  \(v.programName) [\(v.appKey)]\(program) icon=\(String(format: "%016llx", v.iconID))\(v.imagePNG.map { " logo=\($0.count)B" } ?? "")\n    \(v.title)\(body.isEmpty ? "" : " — " + body)"
+        }
+    }
+
     struct Activate: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Make a window the guest's foreground window (Activate, WP5.3), as Zen does before a click.",
@@ -279,6 +393,23 @@ struct AgentCommand: AsyncParsableCommand {
             let took = ContinuousClock.now - start
             guard case .activated(let a)? = reply.body else { throw ValidationError("unexpected reply \(reply.bodyName)") }
             print("activated \(a.id) in \(took.formatted(.units(allowed: [.milliseconds])))")
+        }
+    }
+
+    struct Close: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Close guest windows (WindowCommand close, WM_CLOSE), as Zen's close button does.")
+        @OptionGroup var target: AgentTarget
+        @Option(help: "Window id, as `agent windows` prints it (repeatable).") var id: [UInt64]
+
+        func run() async throws {
+            guard !id.isEmpty else { throw ValidationError("give at least one --id") }
+            let client = try await target.connect()
+            defer { Task { await client.close() } }
+            for i in id {
+                let reply = try await client.request(.windowCommand(.with { $0.id = i; $0.cmd = .close }), timeout: .seconds(2))
+                print("close \(i): \(reply.bodyName)")
+            }
         }
     }
 
@@ -648,7 +779,8 @@ struct VMCommand: AsyncParsableCommand {
         commandName: "vm",
         abstract: "Create, run and control the VM.",
         subcommands: [Create.self, Show.self, Set.self, Run.self, Status.self, Pause.self, Resume.self, Restart.self,
-                      Stop.self, Delete.self, Media.self, Firmware.self, Screendump.self, Open.self, Network.self, QuarantineCommand.self]
+                      Stop.self, Delete.self, Media.self, Firmware.self, Screendump.self, Open.self, Network.self, QuarantineCommand.self,
+                      ProbeIdentity.self]
     )
 
     struct Create: AsyncParsableCommand {
@@ -754,6 +886,9 @@ struct VMCommand: AsyncParsableCommand {
                 // Debugging: --agent-link-skip time / hostinfo.
                 c.sendTime = !agentLinkSkip.contains(.time)
                 c.sendHostInfo = !agentLinkSkip.contains(.hostinfo)
+                // "Windows system sounds", read each tick (`vm set` from another shell).
+                c.systemSounds = { [store = manager.store] in (try? store.load(name))?.systemSounds ?? false }
+                c.muteToastSounds = { [store = manager.store] in DisplayPreferences.load(store.files(for: name)).notifications }
                 c.keepRunning = { [weak process] in
                     guard let process else { return false }
                     switch await process.state { case .stopped, .crashed: return false; default: return true }
@@ -786,7 +921,7 @@ struct VMCommand: AsyncParsableCommand {
 
     struct Set: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Change a stopped VM's settings.",
+            abstract: "Change a stopped VM's settings (--system-sounds also while it runs).",
             discussion: "A bigger --disk grows the disk image; Windows still has to extend its partition. Disks cannot shrink.")
         @OptionGroup var vm: VMSelection
         @Option(help: "vCPUs.") var cpus: Int?
@@ -796,16 +931,38 @@ struct VMCommand: AsyncParsableCommand {
         @Option(help: "Graphics backend: dxmt or d3dmetal.") var graphics: String?
         @Option(help: ArgumentHelp("Direct3D 12 submission with dxmt: metal4 (default) or metal3.", valueName: "api"))
         var d3d12Submission: String?
+        @Option(name: .customLong("d3d12"),
+                help: ArgumentHelp("Direct3D 12 library with dxmt: dxmt (default) or vkd3d-proton (fallback).", valueName: "lib"))
+        var d3d12Implementation: String?
         @Option(help: "Boot order: disk-first or removable-first.") var bootOrder: String?
         @Option(help: "TPM 2.0: on or off (Windows 11 needs it).") var tpm: String?
         @Option(help: "Seconds the firmware waits for a key (0-30).") var firmwareTimeout: Int?
         @Option(help: ArgumentHelp("Port forward proto:host:guest, e.g. tcp:3389:3389 (repeatable; replaces the list).", valueName: "fwd"))
         var forward: [String] = []
         @Flag(help: "Remove all port forwards.") var clearForwards = false
+        @Option(name: .customLong("physical-pc"),
+                help: ArgumentHelp("Present as a physical PC: on or off (default off). \(HardwareIdentity.summary)", valueName: "on|off"))
+        var physicalPC: String?
+        @Option(help: ArgumentHelp("Physical PC profile: laptop (default) or desktop.", valueName: "profile"))
+        var identityProfile: String?
+        @Option(help: ArgumentHelp("Physical PC manufacturer instead of the fictional \"Contoso\" (\"\" for the default).", valueName: "name"))
+        var identityManufacturer: String?
+        @Option(help: ArgumentHelp("Physical PC model name (\"\" for the profile's).", valueName: "name"))
+        var identityModel: String?
+        @Option(help: ArgumentHelp("NIC MAC OUI with the physical PC identity, six hex digits you may use (\"\" keeps the VM's 02:… MAC).", valueName: "hex"))
+        var identityMacOui: String?
+        @Flag(help: "New random serial numbers and UUID for the physical PC identity.") var identityNewSerials = false
+        @Option(help: ArgumentHelp("Windows system sounds: on (Windows' default scheme) or off (default; only programs make sound). Works while the VM runs.", valueName: "on|off"))
+        var systemSounds: String?
 
         func run() async throws {
             let manager = VMManager(layout: vm.layout, stack: try vm.stack())
-            var c = try manager.store.load(vm.name)
+            if let systemSounds {
+                guard systemSounds == "on" || systemSounds == "off" else { throw ValidationError("--system-sounds must be on or off") }
+                try await manager.setSystemSounds(vm.name, systemSounds == "on")
+            }
+            let loaded = try manager.store.load(vm.name)
+            var c = loaded
             if let cpus { c.cpuCount = cpus }
             if let memory { c.memoryMiB = memory }
             if let disk { c.diskSizeGiB = disk }
@@ -823,6 +980,12 @@ struct VMCommand: AsyncParsableCommand {
                 }
                 c.d3d12Submission = s
             }
+            if let d3d12Implementation {
+                guard let i = VMConfig.D3D12Implementation(rawValue: d3d12Implementation) else {
+                    throw ValidationError("--d3d12 must be dxmt or vkd3d-proton")
+                }
+                c.d3d12Implementation = i
+            }
             if let bootOrder {
                 guard let o = VMConfig.BootSettings.Order(rawValue: bootOrder) else { throw ValidationError("--boot-order must be disk-first or removable-first") }
                 c.boot.order = o
@@ -834,7 +997,27 @@ struct VMCommand: AsyncParsableCommand {
             if let firmwareTimeout { c.boot.firmwareTimeoutSeconds = firmwareTimeout }
             if clearForwards { c.portForwards = [] }
             if !forward.isEmpty { c.portForwards = try forward.map(parseForward) }
-            try await manager.update(c)
+            if let physicalPC {
+                guard physicalPC == "on" || physicalPC == "off" else { throw ValidationError("--physical-pc must be on or off") }
+                c.hardwareIdentity.enabled = physicalPC == "on"
+            }
+            if let identityProfile {
+                guard let p = HardwareIdentity.Profile(rawValue: identityProfile) else {
+                    throw ValidationError("--identity-profile must be laptop or desktop")
+                }
+                c.hardwareIdentity.profile = p
+            }
+            if let identityManufacturer { c.hardwareIdentity.manufacturer = identityManufacturer.isEmpty ? nil : identityManufacturer }
+            if let identityModel { c.hardwareIdentity.model = identityModel.isEmpty ? nil : identityModel }
+            if let identityMacOui { c.hardwareIdentity.macOUI = identityMacOui.isEmpty ? nil : identityMacOui.lowercased() }
+            if identityNewSerials { c.hardwareIdentity.seed = HardwareIdentity.randomSeed() }
+            let identityChanged = c.hardwareIdentity.enabled
+                && c.hardwareIdentity != (try? manager.store.load(vm.name))?.hardwareIdentity
+            // Only --system-sounds given: no stopped-VM update needed.
+            if c != loaded || systemSounds == nil { c = try await manager.update(c) }
+            if identityChanged {
+                print("note: Windows sees different hardware from the next start; an activated Windows may ask to reactivate. Snapshot the disk first (seemlessctl disk snapshot).")
+            }
             printConfig(c)
         }
 
@@ -845,6 +1028,43 @@ struct VMCommand: AsyncParsableCommand {
                 throw ValidationError("--forward must look like tcp:3389:3389")
             }
             return .init(proto: proto, hostPort: host, guestPort: guest)
+        }
+    }
+
+    struct ProbeIdentity: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "probe-identity",
+            abstract: "Boot a stopped VM, record what Windows reports about its hardware, power it off.",
+            discussion: """
+                Checks "Present as a physical PC" (docs/spikes/vm-identity.md): WMI (computer system, BIOS, \
+                board, enclosure, CPU, memory, disk, NIC, video, monitors), the TPM, the registry, raw ACPI \
+                and SMBIOS headers, PnP devices and services with VM names, and systeminfo. Needs a VM that \
+                signs in by itself; types into cmd over QMP like `bench d3d12`. Read-only in the guest.
+                """)
+        @OptionGroup var vm: VMSelection
+        @Option(help: ArgumentHelp("Write the guest's report here.", valueName: "file")) var out: String
+        @Option(help: "Seconds to wait for the desktop.") var bootTimeout = 420
+        @Option(help: "Seconds to wait for the probe and power-off.") var timeout = 240
+
+        func run() async throws {
+            try vm.requireStopped()
+            let stack = try vm.stack()
+            let config = try vm.store().load(vm.name)
+            let outURL = URL(filePath: out).standardizedFileURL
+            let work = outURL.deletingPathExtension().appendingPathExtension("run")
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            let say: @Sendable (String) -> Void = { print("[\(Date().formatted(date: .omitted, time: .standard))] \($0)") }
+            say("identity: \(config.hardwareIdentity.enabled ? "physical PC (\(config.hardwareIdentity.profile.rawValue))" : "QEMU (physical PC off)")")
+            let driver = QEMUBenchGuestDriver(
+                config: config, stack: stack, files: vm.files, runDirectory: vm.layout.runDirectory(pid: getpid()),
+                diskImage: work.appending(path: "probe-disk.img"), scratch: work,
+                bootTimeout: .seconds(bootTimeout), log: say)
+            let text = try await IdentityProbe.run(driver, timeout: .seconds(timeout), log: say)
+            try text.write(to: outURL, atomically: true, encoding: .utf8)
+            say("report: \(outURL.path(percentEncoded: false))")
+            let findings = IdentityProbe.findings(text)
+            print("lines naming a VM (\(findings.count)):")
+            for line in findings { print("  " + line.trimmingCharacters(in: .whitespaces)) }
         }
     }
 
@@ -1401,7 +1621,7 @@ func printConfig(_ c: VMConfig) {
     print("memory   \(c.memoryMiB) MiB")
     print("disk     \(c.diskSizeGiB) GiB")
     print("network  \(c.network.rawValue)\(c.portForwards.isEmpty ? "" : ", forwards " + c.portForwards.map { "\($0.proto.rawValue) \($0.hostPort)->\($0.guestPort)" }.joined(separator: ", "))")
-    print("graphics \(c.graphicsBackend.rawValue)\(c.graphicsBackend == .dxmt ? ", d3d12 \(c.d3d12Submission.rawValue)" : "")")
+    print("graphics \(c.graphicsBackend.rawValue)\(c.graphicsBackend == .dxmt ? ", d3d12 \(c.d3d12Implementation.rawValue)\(c.d3d12Implementation == .dxmt ? " on \(c.d3d12Submission.rawValue)" : "")" : "")")
     print("mac      \(c.macAddress)")
     print("boot     \(c.boot.order.rawValue), tpm \(c.boot.tpm ? "on" : "off"), firmware wait \(c.boot.firmwareTimeoutSeconds) s")
     for m in c.media { print("media    \(m.kind.rawValue) \(m.path)\(m.exists ? "" : " (missing)")") }
@@ -1411,6 +1631,15 @@ func printConfig(_ c: VMConfig) {
     }
     if c.offlineUntilSetupDone { print("network  offline until Windows' first setup reaches the desktop") }
     if let w = c.wacos { print("shell    WacOS \(w.tag) (experimental; Zen mode off)") }
+    print("sounds   Windows system sounds \(c.systemSounds ? "on (Windows default)" : "off (programs only)")")
+    let id = c.hardwareIdentity
+    if id.enabled {
+        let v = id.values(cpuBrand: HardwareIdentity.hostCPUBrand)
+        print("identity physical PC (\(id.profile.rawValue)): \(v.manufacturer) \(v.product), serial \(v.systemSerial), uuid \(v.uuid)")
+        if c.effectiveMACAddress != c.macAddress { print("         NIC MAC \(c.effectiveMACAddress)") }
+    } else {
+        print("identity QEMU (physical PC off)")
+    }
 }
 
 func gib(_ bytes: UInt64) -> String { String(format: "%.2f GiB", Double(bytes) / 1_073_741_824) }

@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use proto::handshake::{self, capability, Negotiated};
 use proto::v1::envelope::Body;
 use proto::v1::{
-    error, shutdown, Ack, Envelope, Error as ProtoError, GuestInfo, Hello, Pong, Role, SessionState, SetHostInfo, TimeSync,
+    error, set_host_info, shutdown, Ack, Envelope, Error as ProtoError, GuestInfo, Hello, Pong, Role, SessionState, SetHostInfo, TimeSync,
     UpdateTools,
 };
 
@@ -67,6 +67,14 @@ pub trait System {
         let _ = mode;
         Err("shutdown is not supported here".into())
     }
+
+    /// Windows' own sounds on (Windows' default scheme) or off; with
+    /// `mute_toasts` the toast sound stays off either way. Returns log
+    /// lines; nothing when the settings did not change.
+    fn set_system_sounds(&mut self, on: bool, mute_toasts: bool) -> Vec<String> {
+        let _ = (on, mute_toasts);
+        Vec::new()
+    }
 }
 
 /// A closure that returns `GuestInfo` is a `System` with nothing else (tests).
@@ -102,6 +110,9 @@ pub fn validate_host_info(h: &SetHostInfo) -> Result<(), String> {
     }
     if !(h.scale == 0.0 || (0.5..=8.0).contains(&h.scale)) {
         return Err("scale must be 0 (unknown) or 0.5-8".into());
+    }
+    if set_host_info::SystemSounds::try_from(h.system_sounds).is_err() {
+        return Err(format!("unknown system_sounds {}", h.system_sounds));
     }
     Ok(())
 }
@@ -358,8 +369,18 @@ impl Router {
             Body::SetHostInfo(h) => {
                 let reply = match validate_host_info(&h) {
                     Ok(()) => {
-                        // Applied by the session agent (theme is per user);
-                        // kept for the next one if none is running.
+                        // Windows' sounds: the service's (machine-wide and
+                        // every user), stored for the next start.
+                        let sounds = match set_host_info::SystemSounds::try_from(h.system_sounds) {
+                            Ok(set_host_info::SystemSounds::Off) => Some(false),
+                            Ok(set_host_info::SystemSounds::On) => Some(true),
+                            _ => None,
+                        };
+                        if let Some(on) = sounds {
+                            out.extend(self.system.set_system_sounds(on, h.mute_toast_sounds).into_iter().map(Output::Log));
+                        }
+                        // The rest is applied by the session agent (theme is
+                        // per user); kept for the next one if none is running.
                         self.host_info = Some(h);
                         self.send_host_info(out);
                         Body::Ack(Ack {})
@@ -578,7 +599,7 @@ fn base_capabilities() -> Vec<String> {
 
 /// Capabilities the session agent may claim. Others are not forwarded.
 fn session_capabilities() -> Vec<&'static str> {
-    vec![capability::WINDOWS, capability::APPS, capability::CLIPBOARD, capability::DRAG_DROP, capability::ATLAS]
+    vec![capability::WINDOWS, capability::APPS, capability::CLIPBOARD, capability::DRAG_DROP, capability::ATLAS, capability::NOTIFICATIONS, capability::PROCESS]
 }
 
 /// Host requests the session agent answers.
@@ -596,6 +617,11 @@ fn is_session_request(body: &Body) -> bool {
             | Body::GetIcon(_)
             | Body::Launch(_)
             | Body::TrayInvoke(_)
+            | Body::WatchNotifications(_)
+            | Body::ActivateNotification(_)
+            | Body::DismissNotification(_)
+            | Body::LaunchProcess(_)
+            | Body::TerminateProcess(_)
             | Body::ClipboardOffer(_)
             | Body::ClipboardRequest(_)
             | Body::DragEnter(_)
@@ -609,7 +635,15 @@ fn is_session_request(body: &Body) -> bool {
 fn is_session_reply(body: &Body) -> bool {
     matches!(
         body,
-        Body::Ack(_) | Body::Error(_) | Body::HitTestResult(_) | Body::AppList(_) | Body::BulkOffer(_) | Body::Activated(_) | Body::IconImage(_)
+        Body::Ack(_)
+            | Body::Error(_)
+            | Body::HitTestResult(_)
+            | Body::AppList(_)
+            | Body::BulkOffer(_)
+            | Body::Activated(_)
+            | Body::IconImage(_)
+            | Body::NotificationList(_)
+            | Body::ProcessStarted(_)
     )
 }
 
@@ -628,6 +662,9 @@ fn is_session_event(body: &Body) -> bool {
             | Body::FullscreenState(_)
             | Body::AppsChanged(_)
             | Body::Notification(_)
+            | Body::NotificationRemoved(_)
+            | Body::ProcessOutput(_)
+            | Body::ProcessExited(_)
             | Body::TrayItems(_)
             | Body::ClipboardOffer(_)
             | Body::DragStart(_)
@@ -770,6 +807,28 @@ mod tests {
             self.0.lock().unwrap().push(format!("shutdown {}", mode.as_str_name()));
             Ok(())
         }
+        fn set_system_sounds(&mut self, on: bool, mute_toasts: bool) -> Vec<String> {
+            self.0.lock().unwrap().push(if mute_toasts { format!("sounds {on} toasts muted") } else { format!("sounds {on}") });
+            vec![format!("sounds set {on}")]
+        }
+    }
+
+    #[test]
+    fn host_info_system_sounds_reach_the_system() {
+        use proto::v1::set_host_info::SystemSounds;
+        let (mut r, calls) = with_calls();
+        // Unspecified (an older host): nothing.
+        r.handle(Input::Host(env(2, 0, Body::SetHostInfo(SetHostInfo::default()))));
+        assert!(calls.0.lock().unwrap().is_empty());
+        let out = r.handle(Input::Host(env(3, 0, Body::SetHostInfo(SetHostInfo { system_sounds: SystemSounds::Off as i32, ..Default::default() }))));
+        assert!(matches!(to_host(&out)[0].body, Some(Body::Ack(_))));
+        assert!(out.iter().any(|o| matches!(o, Output::Log(l) if l == "sounds set false")));
+        r.handle(Input::Host(env(4, 0, Body::SetHostInfo(SetHostInfo { system_sounds: SystemSounds::On as i32, mute_toast_sounds: true, ..Default::default() }))));
+        assert_eq!(*calls.0.lock().unwrap(), vec!["sounds false".to_string(), "sounds true toasts muted".to_string()]);
+        // An unknown value is refused and not applied.
+        let out = r.handle(Input::Host(env(5, 0, Body::SetHostInfo(SetHostInfo { system_sounds: 9, ..Default::default() }))));
+        assert_eq!(error_code(&out), Some(error::Code::Invalid as i32));
+        assert_eq!(calls.0.lock().unwrap().len(), 2);
     }
 
     fn with_calls() -> (Router, Calls) {
@@ -991,6 +1050,59 @@ mod tests {
         assert_eq!(h[0].body, Some(Body::AppList(Default::default())));
         // A second reply to the same request is dropped.
         assert!(r.handle(Input::Session(env(6, fwd.seq, Body::Ack(Ack {})))).is_empty());
+    }
+
+    #[test]
+    fn notifications_pass_both_ways() {
+        use proto::v1::{ActivateNotification, Notification, NotificationList, NotificationRemoved, WatchNotifications};
+        let mut r = with_session(&[capability::NOTIFICATIONS]);
+        let out = r.handle(Input::Host(env(3, 0, Body::Hello(host_hello()))));
+        let caps: Vec<String> = to_host(&out).iter().filter_map(|e| if let Some(Body::Hello(h)) = &e.body { Some(h.capabilities.clone()) } else { None }).flatten().collect();
+        assert!(caps.iter().any(|c| c == "notifications.v1"), "{out:?}");
+        for (seq, body) in [
+            (7, Body::WatchNotifications(WatchNotifications { enabled: true })),
+            (8, Body::ActivateNotification(ActivateNotification { id: 5 })),
+            (9, Body::DismissNotification(Default::default())),
+        ] {
+            let out = r.handle(Input::Host(env(seq, 0, body.clone())));
+            let fwd = to_session(&out)[0].clone();
+            assert_eq!(fwd.body, Some(body));
+            let reply = if seq == 7 { Body::NotificationList(NotificationList::default()) } else { Body::Ack(Ack {}) };
+            let out = r.handle(Input::Session(env(20 + seq, fwd.seq, reply.clone())));
+            assert_eq!(to_host(&out)[0].reply_to, seq);
+            assert_eq!(to_host(&out)[0].body, Some(reply));
+        }
+        for body in [Body::Notification(Notification { id: 5, ..Default::default() }), Body::NotificationRemoved(NotificationRemoved { id: 5 })] {
+            let out = r.handle(Input::Session(env(40, 0, body.clone())));
+            assert_eq!(to_host(&out)[0].body, Some(body));
+        }
+    }
+
+    #[test]
+    fn processes_pass_both_ways() {
+        use proto::v1::{LaunchProcess, ProcessExited, ProcessOutput, ProcessStarted, TerminateProcess};
+        let mut r = with_session(&[capability::PROCESS]);
+        let out = r.handle(Input::Host(env(3, 0, Body::Hello(host_hello()))));
+        let caps: Vec<String> = to_host(&out).iter().filter_map(|e| if let Some(Body::Hello(h)) = &e.body { Some(h.capabilities.clone()) } else { None }).flatten().collect();
+        assert!(caps.iter().any(|c| c == "process.v1"), "{out:?}");
+        for (seq, body, reply) in [
+            (7, Body::LaunchProcess(LaunchProcess { launch_id: 1, ..Default::default() }), Body::ProcessStarted(ProcessStarted { launch_id: 1, pid: 9, ..Default::default() })),
+            (8, Body::TerminateProcess(TerminateProcess { launch_id: 1, force: true, grace_ms: 0 }), Body::Ack(Ack {})),
+        ] {
+            let out = r.handle(Input::Host(env(seq, 0, body.clone())));
+            let fwd = to_session(&out)[0].clone();
+            assert_eq!(fwd.body, Some(body));
+            let out = r.handle(Input::Session(env(20 + seq, fwd.seq, reply.clone())));
+            assert_eq!(to_host(&out)[0].reply_to, seq);
+            assert_eq!(to_host(&out)[0].body, Some(reply));
+        }
+        for body in [Body::ProcessOutput(ProcessOutput { launch_id: 1, stderr: false, data: b"hi".to_vec() }), Body::ProcessExited(ProcessExited { launch_id: 1, exit_code: 7, ..Default::default() })] {
+            let out = r.handle(Input::Session(env(40, 0, body.clone())));
+            assert_eq!(to_host(&out)[0].body, Some(body));
+        }
+        // ProcessStarted is only a reply, never an unsolicited event.
+        let out = r.handle(Input::Session(env(41, 0, Body::ProcessStarted(ProcessStarted::default()))));
+        assert!(to_host(&out).is_empty());
     }
 
     #[test]

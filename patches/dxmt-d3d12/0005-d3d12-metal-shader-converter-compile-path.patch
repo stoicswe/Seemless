@@ -1,0 +1,1523 @@
+d3d12: DXIL through Apple's Metal Shader Converter, SM 6.6
+
+Seemless WP7.10b part 2, on top of 0004 (docs/spikes/WP7.6-d3d12-metal4.md
+§10). When Apple's converter is loaded (next to libdxmt-native.dylib or in
+/usr/local/lib; never a D3DMetal copy), DXIL pipelines are compiled by it
+and the device reports SM 6.6 and native 16-bit ops. Without it, DXIL stays
+on airconv at SM 6.1, as before. DXBC always uses airconv.
+
+- d3d12_msc: the converter's C API resolved with dlsym (types from
+  metal_irconverter.h, a build-time-only header from Apple's package; built
+  with -idirafter /usr/local/include; without the header the path compiles
+  out). DXIL + the PSO's serialized root signature -> metallib + reflection
+  (compute threadgroup size, vertex inputs, draw-parameter use, render
+  target count). Integer-RT mask and SampleMask passed to the compiler.
+- Graphics PSOs: DXIL VS (+ DXIL PS) go through the converter as a whole;
+  dual-source blending stays on airconv. The input layout becomes a Metal
+  vertex descriptor ([[attribute(11 + reflected index)]], vertex buffer n at
+  buffer 6 + n, dynamic strides). GS/tessellation pipelines stay on airconv.
+- Compute PSOs: DXIL through the converter.
+- Binding (command lists): a converter pipeline reads the root arguments at
+  buffer 2 (the converter lays root parameters out like DXMT's qword slots),
+  with descriptor-table pointers translated to shadow heaps; per draw, the
+  draw parameters at buffer 4 and the index type at buffer 5; vertex buffers
+  via the new WMTRenderCommandSetVertexBufferWithStride. airconv pipelines
+  bind as before; switching kinds re-binds.
+- Shadow heaps: every CBV/SRV/UAV and sampler heap entry is mirrored in the
+  converter's 24-byte IRDescriptorTableEntry format on write and copy.
+  Typed buffer views past element 255 and UAV counters are not wired yet
+  (logged once).
+- winemetal: WMTRenderPipelineInfo.vertex_descriptor
+  (WMTVertexDescriptorInfo) and WMTRenderCommandSetVertexBufferWithStride,
+  in the Metal 3 encoder and the Metal 4 one (vertex argument table with
+  attribute strides, 31 slots).
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index d233f40..b83c875 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -16,6 +16,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include "d3d12_msc.hpp"
+ #include "d3d12_command_allocator.hpp"
+ #include "d3d12_occlusion_query.hpp"
+ #include "com/com_pointer.hpp"
+@@ -225,6 +226,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
+ 
+   Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
++  /* SetDescriptorHeaps: for the converter's shadow tables (WP7.10b part 2). */
++  MTLD3D12DescriptorHeap *bound_resource_heap_ = nullptr;
++  MTLD3D12SamplerDescriptorHeap *bound_sampler_heap_ = nullptr;
+   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
+   uint64_t rootarg_graphics_staging_[64];
+ 
+@@ -279,6 +283,8 @@ public:
+ 
+     rootsig_compute_ = nullptr;
+     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
++    bound_resource_heap_ = nullptr;
++    bound_sampler_heap_ = nullptr;
+ 
+     memset(vertex_buffers_.data(), 0, sizeof(vertex_buffers_));
+ 
+@@ -529,6 +535,24 @@ public:
+                   : pso_graphics_->is_tess   ? DrawCallStatus::Tessellation
+                                              : DrawCallStatus::Ordinary;
+ 
++    if (dirty_state_.test(DirtyState::VertexBuffer) && pso_graphics_->uses_msc) {
++      /* Apple's converter: Metal vertex fetch, vertex buffer n at buffer
++       * 6 + n with its stride (WP7.10b part 2). */
++      for (uint32_t slots = pso_graphics_->slot_mask; slots; slots &= slots - 1) {
++        unsigned slot = __builtin_ctz(slots);
++        auto &state = vertex_buffers_[slot];
++        uint64_t offset = 0;
++        auto allocation = state.BufferLocation ? device_->LookupBufferByVA(state.BufferLocation, &offset) : nullptr;
++        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer_stride>();
++        cmd.type = WMTRenderCommandSetVertexBufferWithStride;
++        cmd.buffer = allocation ? allocation->buffer().handle : NULL_OBJECT_HANDLE;
++        cmd.offset = offset;
++        cmd.stride = state.StrideInBytes;
++        cmd.index = msc::kVertexBufferBaseIndex + slot;
++      }
++      dirty_state_.clr(DirtyState::VertexBuffer);
++    }
++
+     if (dirty_state_.test(DirtyState::VertexBuffer)) {
+       auto [Offset, Stride] = PopulateVertexBufferTable(1);
+       if (Stride) {
+@@ -546,6 +570,27 @@ public:
+       dirty_state_.clr(DirtyState::VertexBuffer);
+     }
+ 
++    if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding && pso_graphics_->uses_msc) {
++      /* Apple's converter reads the root arguments as its top-level
++       * argument buffer at buffer 2; the layouts match (d3d12_msc.hpp). */
++      if (rootsig_graphics_) {
++        auto Offset = EncodeRootArgumentMSC(rootsig_graphics_.ptr(), rootarg_graphics_staging_);
++        auto &cmd_vs = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++        cmd_vs.type = WMTRenderCommandSetVertexBuffer;
++        cmd_vs.buffer = allocator_->gpu_heap_buffer_;
++        cmd_vs.offset = Offset;
++        cmd_vs.index = msc::kTopLevelArgumentBufferIndex;
++        auto &cmd_fs = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++        cmd_fs.type = WMTRenderCommandSetFragmentBuffer;
++        cmd_fs.buffer = allocator_->gpu_heap_buffer_;
++        cmd_fs.offset = Offset;
++        cmd_fs.index = msc::kTopLevelArgumentBufferIndex;
++      }
++      dirty_state_.clr(DirtyState::GraphicsRootArguments);
++    }
++    if (pso_graphics_->uses_msc)
++      dirty_state_.clr(DirtyState::GraphicsRootSignature); /* static samplers are compiled in */
++
+     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
+       if (rootsig_graphics_) {
+         auto Offset = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_);
+@@ -736,6 +781,8 @@ public:
+       return;
+     }
+ 
++    if (pso_graphics_->uses_msc && pso_graphics_->msc_needs_draw_params)
++      EncodeDrawParamsMSC(false, VertexCountPerInstance, InstanceCount, StartVertexLocation, 0, StartInstanceLocation, 0);
+     auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
+     cmd_draw.type = WMTRenderCommandDraw;
+     cmd_draw.primitive_type = primitive_type;
+@@ -819,6 +866,10 @@ public:
+       return;
+     }
+ 
++    if (pso_graphics_->uses_msc && pso_graphics_->msc_needs_draw_params)
++      EncodeDrawParamsMSC(true, IndexCountPerInstance, InstanceCount,
++                          index_offset + StartVertexLocation * (index_type == WMTIndexTypeUInt32 ? 4 : 2),
++                          BaseVertexLocation, StartInstanceLocation, index_type == WMTIndexTypeUInt32 ? 2 : 1);
+     auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed>();
+     cmd_draw.type = WMTRenderCommandDrawIndexed;
+     cmd_draw.primitive_type = primitive_type;
+@@ -831,6 +882,66 @@ public:
+     cmd_draw.base_instance = StartInstanceLocation;
+   };
+ 
++  /* The root arguments for a converter-compiled pipeline: the same slots,
++   * with descriptor-table pointers moved to the shadow heaps' entries. */
++  uint64_t
++  EncodeRootArgumentMSC(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64]) {
++    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * std::max(1u, pRootSig->UploadQwords), 64);
++    auto qwords = reinterpret_cast<uint64_t *>(Ptr);
++    memcpy(qwords, pStaging, pRootSig->UploadQwords * sizeof(uint64_t));
++    for (unsigned i = 0; i < pRootSig->ParameterSlots; i++) {
++      if (!pRootSig->IsDescriptorTable(i))
++        continue;
++      auto &slot = qwords[pRootSig->SlotQwordOffsets[i]];
++      slot = TranslateDescriptorTablePointer(slot, pRootSig->IsSamplerTable(i));
++    }
++    return Offset;
++  }
++
++  /* A descriptor-table base (a GPU handle into DXMT's 32-byte entries) as a
++   * pointer into the bound heap's shadow (24-byte IRDescriptorTableEntry). */
++  uint64_t
++  TranslateDescriptorTablePointer(uint64_t handle, bool sampler) {
++    if (!handle)
++      return 0;
++    if (sampler)
++      return bound_sampler_heap_ ? bound_sampler_heap_->TranslateToShadow(handle) : 0;
++    return bound_resource_heap_ ? bound_resource_heap_->TranslateToShadow(handle) : 0;
++  }
++
++  void
++  EncodeDrawParamsMSC(bool indexed, uint32_t count, uint32_t instances, uint32_t start, int32_t base_vertex,
++                      uint32_t base_instance, uint16_t index_type) {
++    /* Apple's converter: draw parameters at buffer 4, the index type at 5
++     * (0 = not indexed, 1 = 16-bit, 2 = 32-bit). */
++    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(32, 16);
++    auto *u = reinterpret_cast<uint32_t *>(Ptr);
++    memset(u, 0, 32);
++    if (indexed) {
++      u[0] = count;
++      u[1] = instances;
++      u[2] = start;
++      reinterpret_cast<int32_t *>(u)[3] = base_vertex;
++      u[4] = base_instance;
++    } else {
++      u[0] = count;
++      u[1] = instances;
++      u[2] = start;
++      u[3] = base_instance;
++    }
++    reinterpret_cast<uint16_t *>(u)[12] = index_type; /* byte 24 */
++    auto &cmd_args = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++    cmd_args.type = WMTRenderCommandSetVertexBuffer;
++    cmd_args.buffer = allocator_->gpu_heap_buffer_;
++    cmd_args.offset = Offset;
++    cmd_args.index = msc::kDrawArgumentsIndex;
++    auto &cmd_uniforms = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++    cmd_uniforms.type = WMTRenderCommandSetVertexBuffer;
++    cmd_uniforms.buffer = allocator_->gpu_heap_buffer_;
++    cmd_uniforms.offset = Offset + 24;
++    cmd_uniforms.index = msc::kUniformsIndex;
++  }
++
+   uint64_t
+   EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64], UINT Count = 1) {
+     auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * pRootSig->UploadQwords * Count, 64);
+@@ -869,6 +980,21 @@ public:
+       dirty_state_.clr(DirtyState::ComputePipelineState);
+     }
+ 
++    if (dirty_state_.test(DirtyState::ComputeRootArguments) && !SkipResourceBinding && pso_compute_->uses_msc) {
++      /* Apple's converter: top-level argument buffer at buffer 2. */
++      if (rootsig_compute_) {
++        auto Offset = EncodeRootArgumentMSC(rootsig_compute_.ptr(), rootarg_compute_staging_);
++        auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
++        cmd_argbuf.type = WMTComputeCommandSetBuffer;
++        cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
++        cmd_argbuf.offset = Offset;
++        cmd_argbuf.index = msc::kTopLevelArgumentBufferIndex;
++      }
++      dirty_state_.clr(DirtyState::ComputeRootArguments);
++    }
++    if (pso_compute_->uses_msc)
++      dirty_state_.clr(DirtyState::ComputeRootSignature); /* static samplers are compiled in */
++
+     if (dirty_state_.test(DirtyState::ComputeRootArguments) && !SkipResourceBinding) {
+       if (rootsig_compute_) {
+         auto Offset = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_);
+@@ -1294,6 +1420,8 @@ public:
+       auto compute_pso = static_cast<MTLD3D12ComputePipelineState *>(pPSO);
+       if (pso_compute_.ptr() == compute_pso)
+         return;
++      if (!pso_compute_ || pso_compute_->uses_msc != compute_pso->uses_msc)
++        dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+       pso_compute_ = compute_pso;
+       pso_graphics_ = nullptr;
+       dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
+@@ -1303,9 +1431,12 @@ public:
+     auto graphics_pso = static_cast<MTLD3D12GraphicsPipelineState *>(pPSO);
+     if (pso_graphics_.ptr() == graphics_pso)
+       return;
++    bool kind_changed = !pso_graphics_ || pso_graphics_->uses_msc != graphics_pso->uses_msc;
+     pso_graphics_ = graphics_pso;
+     pso_compute_ = nullptr;
+     dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState, DirtyState::VertexBuffer);
++    if (kind_changed) /* airconv and the converter bind root arguments differently */
++      dirty_state_.set(DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
+   };
+ 
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+@@ -1316,7 +1447,21 @@ public:
+   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME_VOID };
+ 
+   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
+-    // no need to do anything here because because we encode the full descriptor table address in root argument
++    /* airconv reads full descriptor addresses from the root arguments; the
++     * converter's tables need the heaps to find their shadow entries. */
++    bound_resource_heap_ = nullptr;
++    bound_sampler_heap_ = nullptr;
++    for (UINT i = 0; i < HeapCount && Heaps; i++) {
++      if (!Heaps[i])
++        continue;
++      D3D12_DESCRIPTOR_HEAP_DESC desc;
++      Heaps[i]->GetDesc(&desc);
++      if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
++        bound_sampler_heap_ = static_cast<MTLD3D12SamplerDescriptorHeap *>(Heaps[i]);
++      else if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++        bound_resource_heap_ = static_cast<MTLD3D12DescriptorHeap *>(Heaps[i]);
++    }
++    dirty_state_.set(DirtyState::GraphicsRootArguments, DirtyState::ComputeRootArguments);
+   };
+ 
+   void STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index 18e2760..aa25e5d 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -16,6 +16,8 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include "d3d12_msc.hpp"
++#include "d3d12_shader_frontend.hpp"
+ #include "d3d12_device.hpp"
+ #include "d3d12_descriptor_heap.hpp"
+ #include "d3d12_pageable.hpp"
+@@ -67,6 +69,62 @@ struct ShaderVisibleDescriptorGPUStorage {
+ 
+ static_assert(sizeof(ShaderVisibleDescriptorGPUStorage) == 32);
+ 
++/* Apple's converter's descriptor (IRDescriptorTableEntry layout), kept as a
++ * shadow of each heap entry (WP7.10b part 2). Buffer metadata: size in the
++ * low 32 bits, a typed view's element offset in bits 32-39, bit 63 typed. */
++struct ShadowDescriptor {
++  uint64_t gpu_va = 0;
++  uint64_t texture_view_id = 0;
++  uint64_t metadata = 0;
++};
++static_assert(sizeof(ShadowDescriptor) == msc::kDescriptorEntrySize);
++
++/* Shadow storage next to a heap's own GPU entries: a GPU buffer for a
++ * shader-visible heap, host memory for a staging heap. Only when the
++ * converter is in use. */
++template <typename Device> struct ShadowHeap {
++  Rc<Buffer> buffer;
++  ShadowDescriptor *entries = nullptr;
++  uint64_t gpu_address = 0;
++  size_t count = 0;
++  bool host = false;
++
++  void
++  init(Device *device, size_t n, bool shader_visible) {
++    if (!n || SelectedDXILFrontend() != DXILFrontend::MetalShaderConverter || !msc::Available())
++      return;
++    count = n;
++    if (shader_visible) {
++      buffer = new Buffer(n * sizeof(ShadowDescriptor), device->GetMTLDevice());
++      Flags<BufferAllocationFlag> flags;
++      buffer->rename(buffer->allocate(flags));
++      entries = reinterpret_cast<ShadowDescriptor *>(buffer->current()->mappedMemory(0));
++      gpu_address = buffer->current()->gpuAddress();
++      device->RegisterResidencyAndVA(buffer->current());
++    } else {
++      entries = static_cast<ShadowDescriptor *>(calloc(n, sizeof(ShadowDescriptor)));
++      host = true;
++    }
++  }
++
++  void
++  release(Device *device) {
++    if (buffer)
++      device->UnregisterResidencyAndVA(buffer->current());
++    else if (host)
++      free(entries);
++    entries = nullptr;
++  }
++
++  uint64_t
++  translate(uint64_t heap_gpu_address, size_t entry_size, uint64_t handle) const {
++    if (!gpu_address || handle < heap_gpu_address)
++      return 0;
++    uint64_t index = (handle - heap_gpu_address) / entry_size;
++    return index < count ? gpu_address + index * sizeof(ShadowDescriptor) : 0;
++  }
++};
++
+ inline uint64_t
+ TextureMetadata(uint32_t array_length, float min_lod) {
+   return ((uint64_t)array_length << 32) | (uint64_t)std::bit_cast<uint32_t>(min_lod);
+@@ -80,6 +138,59 @@ class MTLD3D12DescriptorHeapImpl : public MTLD3D12Pageable<MTLD3D12DescriptorHea
+   Rc<Buffer> buffer_;
+   ShaderVisibleDescriptorGPUStorage *mapped_argument_buffer_ = nullptr;
+   uint64_t argument_buffer_gpu_address_ = 0;
++  ShadowHeap<MTLD3D12Device> shadow_;
++
++  /* The converter's view of entry Index, from what DXMT just wrote. */
++  void
++  UpdateShadow(UINT Index) {
++    if (!shadow_.entries || Index >= shadow_.count)
++      return;
++    auto &cpu = descriptors_[Index];
++    ShadowDescriptor d{};
++    if (mapped_argument_buffer_) {
++      auto &gpu = mapped_argument_buffer_[Index];
++      switch (cpu.type) {
++      case ShaderVisibleDescriptorType::SRVTexture:
++      case ShaderVisibleDescriptorType::UAVTexture:
++        d.texture_view_id = gpu.SRVTexture.resource_id;
++        d.metadata = gpu.SRVTexture.metadata & 0xffffffffull; /* min LOD clamp */
++        break;
++      case ShaderVisibleDescriptorType::ConstantBuffer:
++        d.gpu_va = gpu.ConstantBuffer.address;
++        d.metadata = gpu.ConstantBuffer.size & 0xffffffffull;
++        break;
++      case ShaderVisibleDescriptorType::SRVBuffer:
++      case ShaderVisibleDescriptorType::UAVBuffer:
++        d.gpu_va = gpu.UAVBuffer.pointer;
++        d.metadata = gpu.UAVBuffer.metadata & 0xffffffffull;
++        if (cpu.type == ShaderVisibleDescriptorType::UAVBuffer && gpu.UAVBuffer.counter_pointer) {
++          static std::once_flag logged;
++          std::call_once(logged, [] { WARN("Metal Shader Converter: UAV counters are not wired (WP7.10b part 2)"); });
++        }
++        break;
++      case ShaderVisibleDescriptorType::SRVTexelBuffer:
++      case ShaderVisibleDescriptorType::UAVTexelBuffer: {
++        /* DXMT's texel view covers the whole buffer; the converter adds an
++         * 8-bit element offset. Larger offsets are not wired yet. */
++        auto &slice = cpu.type == ShaderVisibleDescriptorType::SRVTexelBuffer ? cpu.SRVTexelBuffer.slice
++                                                                                : cpu.UAVTexelBuffer.slice;
++        if (slice.firstElement > 0xff) {
++          static std::once_flag logged;
++          std::call_once(logged, [] {
++            WARN("Metal Shader Converter: typed buffer views past element 255 are not wired (WP7.10b part 2)");
++          });
++          break;
++        }
++        d.texture_view_id = gpu.UAVTexelBuffer.resource_id;
++        d.metadata = (slice.byteLength & 0xffffffffull) | ((uint64_t)slice.firstElement << 32) | (1ull << 63);
++        break;
++      }
++      default:
++        break;
++      }
++    }
++    shadow_.entries[Index] = d;
++  }
+ 
+ public:
+   MTLD3D12DescriptorHeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12DescriptorHeap>(pDevice) {}
+@@ -115,11 +226,18 @@ public:
+           malloc(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage))
+       );
+     }
++    shadow_.init(device_, descriptors_.size(), pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+ 
+     return S_OK;
+   };
+ 
++  virtual uint64_t
++  TranslateToShadow(uint64_t handle) {
++    return shadow_.translate(argument_buffer_gpu_address_, sizeof(ShaderVisibleDescriptorGPUStorage), handle);
++  }
++
+   ~MTLD3D12DescriptorHeapImpl() {
++    shadow_.release(device_);
+     if (buffer_) {
+       device_->UnregisterResidencyAndVA(buffer_->current());
+     } else {
+@@ -180,6 +298,7 @@ public:
+       gpu_storage.SRVTexture.resource_id = texture_view.gpuResourceID;
+       gpu_storage.SRVTexture.metadata = TextureMetadata(Texture->arrayLength(View), ResourceMinLODClamp);
+     }
++    UpdateShadow(Index);
+     return S_OK;
+   }
+     virtual HRESULT
+@@ -195,6 +314,7 @@ public:
+       gpu_storage.ConstantBuffer.address = VA;
+       gpu_storage.ConstantBuffer.size = SizeInBytes;
+     }
++    UpdateShadow(Index);
+     return S_OK;
+   }
+ 
+@@ -212,6 +332,7 @@ public:
+       gpu_storage.UAVTexture.resource_id = texture_view.gpuResourceID;
+       gpu_storage.UAVTexture.metadata = TextureMetadata(Texture->arrayLength(View), 0);
+     }
++    UpdateShadow(Index);
+     return S_OK;
+   }
+ 
+@@ -235,6 +356,7 @@ public:
+         gpu_storage.UAVTexelBuffer.metadata = 0;
+       }
+     }
++    UpdateShadow(Index);
+     return S_OK;
+   }
+ 
+@@ -258,6 +380,7 @@ public:
+         gpu_storage.UAVBuffer.counter_pointer = 0;
+       }
+     }
++    UpdateShadow(Index);
+     return S_OK;
+   }
+ 
+@@ -280,6 +403,7 @@ public:
+         gpu_storage.UAVTexelBuffer.metadata = 0;
+       }
+     }
++    UpdateShadow(Index);
+     return S_OK;
+   }
+ 
+@@ -300,6 +424,7 @@ public:
+         gpu_storage.SRVBuffer.metadata = 0;
+       }
+     }
++    UpdateShadow(Index);
+     return S_OK;
+   }
+ 
+@@ -318,6 +443,7 @@ public:
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {{}};
+     }
++    UpdateShadow(Index);
+     return S_OK;
+   }
+ 
+@@ -336,6 +462,7 @@ public:
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {{}};
+     }
++    UpdateShadow(Index);
+     return S_OK;
+   }
+ 
+@@ -350,6 +477,9 @@ public:
+       static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo)->descriptors_[DescriptorTo + i] = descriptors_[From + i];
+       static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo)->mapped_argument_buffer_[DescriptorTo + i] =
+           mapped_argument_buffer_[From + i];
++      auto to = static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo);
++      if (to->shadow_.entries && shadow_.entries && DescriptorTo + i < to->shadow_.count && From + i < shadow_.count)
++        to->shadow_.entries[DescriptorTo + i] = shadow_.entries[From + i];
+     }
+   }
+ };
+@@ -463,6 +593,7 @@ class MTLD3D12SamplerDescriptorHeapImpl : public MTLD3D12Pageable<MTLD3D12Sample
+   Rc<Buffer> buffer_;
+   SamplerGPUStorage *mapped_argument_buffer_ = nullptr;
+   uint64_t argument_buffer_gpu_address_ = 0;
++  ShadowHeap<MTLD3D12Device> shadow_;
+ 
+ public:
+   MTLD3D12SamplerDescriptorHeapImpl(MTLD3D12Device *pDevice) :
+@@ -498,11 +629,18 @@ public:
+       mapped_argument_buffer_ =
+           reinterpret_cast<SamplerGPUStorage *>(malloc(samplers_.size() * sizeof(SamplerGPUStorage)));
+     }
++    shadow_.init(device_, samplers_.size(), pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+ 
+     return S_OK;
+   };
+ 
++  virtual uint64_t
++  TranslateToShadow(uint64_t handle) {
++    return shadow_.translate(argument_buffer_gpu_address_, sizeof(SamplerGPUStorage), handle);
++  }
++
+   ~MTLD3D12SamplerDescriptorHeapImpl() {
++    shadow_.release(device_);
+      if (buffer_) {
+       device_->UnregisterResidencyAndVA(buffer_->current());
+     } else {
+@@ -568,6 +706,8 @@ public:
+       gpu_storage.cube_sampler = sampler->sampler_state_cube_handle;
+       gpu_storage.metadata = (uint64_t)std::bit_cast<uint32_t>(sampler->lod_bias);
+     }
++    if (shadow_.entries && Index < shadow_.count) /* the converter's sampler entry */
++      shadow_.entries[Index] = {sampler->sampler_state_handle, 0, (uint64_t)std::bit_cast<uint32_t>(sampler->lod_bias)};
+ 
+     return S_OK;
+   }
+@@ -578,6 +718,9 @@ public:
+       static_cast<MTLD3D12SamplerDescriptorHeapImpl *>(pHeapTo)->samplers_[DescriptorTo + i] = samplers_[From + i];
+       static_cast<MTLD3D12SamplerDescriptorHeapImpl *>(pHeapTo)->mapped_argument_buffer_[DescriptorTo + i] =
+           mapped_argument_buffer_[From + i];
++      auto to = static_cast<MTLD3D12SamplerDescriptorHeapImpl *>(pHeapTo);
++      if (to->shadow_.entries && shadow_.entries && DescriptorTo + i < to->shadow_.count && From + i < shadow_.count)
++        to->shadow_.entries[DescriptorTo + i] = shadow_.entries[From + i];
+     }
+   }
+ };
+diff --git a/src/d3d12/d3d12_descriptor_heap.hpp b/src/d3d12/d3d12_descriptor_heap.hpp
+index 3d8a1f2..053e737 100644
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -154,6 +154,11 @@ public:
+   virtual ShaderVisibleDescriptorCPUStorage const &GetDescriptor(UINT Index) = 0;
+ 
+   virtual void CopyDescriptors(UINT From, MTLD3D12DescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) = 0;
++
++  /* A GPU descriptor handle of this heap as the address of its shadow entry
++   * (Apple's converter's 24-byte format, WP7.10b part 2); 0 if out of
++   * range or there is no shadow. */
++  virtual uint64_t TranslateToShadow(uint64_t handle) = 0;
+ };
+ 
+ class MTLD3D12SamplerDescriptorHeap : public ID3D12DescriptorHeap {
+@@ -161,6 +166,8 @@ public:
+   virtual HRESULT AddSampler(UINT Index, const D3D12_SAMPLER_DESC *Desc) = 0;
+ 
+   virtual void CopyDescriptors(UINT From, MTLD3D12SamplerDescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) = 0;
++
++  virtual uint64_t TranslateToShadow(uint64_t handle) = 0; /* as for MTLD3D12DescriptorHeap */
+ };
+ 
+ struct MTL_RENDER_TARGET_DESC {
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 8e9afc0..d3ff0bb 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -127,6 +127,13 @@ public:
+ 
+   size_t NumStaticSamplers;
+   uint64_t const *EncodedStaticSamplers;
++
++  /* Per root parameter (WP7.10b part 2): bit i set if parameter i is a
++   * descriptor table / a sampler table. */
++  uint64_t DescriptorTableMask = 0;
++  uint64_t SamplerTableMask = 0;
++  bool IsDescriptorTable(unsigned i) const { return i < 64 && (DescriptorTableMask >> i) & 1; }
++  bool IsSamplerTable(unsigned i) const { return i < 64 && (SamplerTableMask >> i) & 1; }
+ };
+ 
+ class MTLD3D12CommandSignature : public ID3D12CommandSignature {
+@@ -152,6 +159,9 @@ public:
+ class MTLD3D12PipelineState : public ID3D12PipelineState {
+ public:
+   UINT IsComputePipelineState;
++  /* Compiled by Apple's Metal Shader Converter (WP7.10b part 2): its
++   * binding model applies (d3d12_msc.hpp), not airconv's. */
++  bool uses_msc = false;
+ 
+   static HRESULT
+   InitializeShader(D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl);
+@@ -170,6 +180,7 @@ public:
+   uint32_t forced_sample_count;
+   bool is_geometry = 0;
+   bool is_tess = 0;
++  bool msc_needs_draw_params = false; /* uses_msc: draw parameters at buffers 4/5 */
+   uint32_t tess_threads_per_patch;
+ 
+   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
+diff --git a/src/d3d12/d3d12_msc.cpp b/src/d3d12/d3d12_msc.cpp
+new file mode 100644
+index 0000000..6f0f904
+--- /dev/null
++++ b/src/d3d12/d3d12_msc.cpp
+@@ -0,0 +1,289 @@
++/*
++ * Apple's Metal Shader Converter as DXMT's DXIL front end (Seemless
++ * WP7.10b part 2). See d3d12_msc.hpp.
++ *
++ * Copyright 2026 Seemless contributors. LGPL-2.1-or-later, like DXMT.
++ */
++#include "d3d12_msc.hpp"
++#include "d3d12_shader_frontend.hpp"
++
++#include "log/log.hpp"
++#include <cctype>
++#include <dlfcn.h>
++#include <mutex>
++
++#if __has_include(<metal_irconverter/metal_irconverter.h>)
++#define DXMT_HAVE_IRCONVERTER 1
++#include <metal_irconverter/metal_irconverter.h>
++#endif
++
++namespace dxmt::msc {
++
++std::string
++VertexInputName(const char *semantic_name, unsigned semantic_index) {
++  std::string name;
++  for (const char *c = semantic_name; c && *c; c++)
++    name += (char)std::tolower((unsigned char)*c);
++  return name + std::to_string(semantic_index);
++}
++
++#ifndef DXMT_HAVE_IRCONVERTER
++
++bool
++Available() {
++  return false;
++}
++
++bool
++Compile(Stage, const void *, size_t, const void *, size_t, const CompileOptions &, CompiledShader &, std::string &error) {
++  error = "built without metal_irconverter.h";
++  return false;
++}
++
++#else
++
++namespace {
++
++/* The converter's entry points, resolved from the handle the front-end
++ * probe opened (the header gives the exact types; nothing is linked). */
++struct Functions {
++#define IR_FN(name) decltype(&::name) name = nullptr
++  IR_FN(IRCompilerCreate);
++  IR_FN(IRCompilerDestroy);
++  IR_FN(IRCompilerSetGlobalRootSignature);
++  IR_FN(IRCompilerSetMinimumGPUFamily);
++  IR_FN(IRCompilerSetMinimumDeploymentTarget);
++  IR_FN(IRCompilerAllocCompileAndLink);
++  IR_FN(IRObjectCreateFromDXIL);
++  IR_FN(IRObjectDestroy);
++  IR_FN(IRObjectGetMetalLibBinary);
++  IR_FN(IRObjectGetReflection);
++  IR_FN(IRMetalLibBinaryCreate);
++  IR_FN(IRMetalLibBinaryDestroy);
++  IR_FN(IRMetalLibGetBytecodeSize);
++  IR_FN(IRMetalLibGetBytecode);
++  IR_FN(IRVersionedRootSignatureDescriptorCreateFromBlob);
++  IR_FN(IRVersionedRootSignatureDescriptorRelease);
++  IR_FN(IRRootSignatureCreateFromDescriptor);
++  IR_FN(IRRootSignatureDestroy);
++  IR_FN(IRErrorGetCode);
++  IR_FN(IRErrorDestroy);
++  IR_FN(IRShaderReflectionCreate);
++  IR_FN(IRShaderReflectionDestroy);
++  IR_FN(IRShaderReflectionGetEntryPointFunctionName);
++  IR_FN(IRShaderReflectionCopyComputeInfo);
++  IR_FN(IRShaderReflectionReleaseComputeInfo);
++  IR_FN(IRShaderReflectionCopyVertexInfo);
++  IR_FN(IRShaderReflectionReleaseVertexInfo);
++  IR_FN(IRShaderReflectionCopyFragmentInfo);
++  IR_FN(IRShaderReflectionReleaseFragmentInfo);
++  IR_FN(IRCompilerSetIntRTMask);
++  IR_FN(IRCompilerSetSampleMask);
++#undef IR_FN
++  bool ok = false;
++};
++
++const Functions &
++Fn() {
++  static Functions f;
++  static std::once_flag once;
++  std::call_once(once, [] {
++    auto &probe = ProbeMetalShaderConverter();
++    if (!probe.loaded)
++      return;
++    bool ok = true;
++#define IR_LOAD(name)                                                                                                  \
++  if (!(f.name = reinterpret_cast<decltype(f.name)>(dlsym(probe.handle, #name)))) {                                   \
++    ERR("Metal Shader Converter: missing ", #name);                                                                    \
++    ok = false;                                                                                                        \
++  }
++    IR_LOAD(IRCompilerCreate);
++    IR_LOAD(IRCompilerDestroy);
++    IR_LOAD(IRCompilerSetGlobalRootSignature);
++    IR_LOAD(IRCompilerSetMinimumGPUFamily);
++    IR_LOAD(IRCompilerSetMinimumDeploymentTarget);
++    IR_LOAD(IRCompilerAllocCompileAndLink);
++    IR_LOAD(IRObjectCreateFromDXIL);
++    IR_LOAD(IRObjectDestroy);
++    IR_LOAD(IRObjectGetMetalLibBinary);
++    IR_LOAD(IRObjectGetReflection);
++    IR_LOAD(IRMetalLibBinaryCreate);
++    IR_LOAD(IRMetalLibBinaryDestroy);
++    IR_LOAD(IRMetalLibGetBytecodeSize);
++    IR_LOAD(IRMetalLibGetBytecode);
++    IR_LOAD(IRVersionedRootSignatureDescriptorCreateFromBlob);
++    IR_LOAD(IRVersionedRootSignatureDescriptorRelease);
++    IR_LOAD(IRRootSignatureCreateFromDescriptor);
++    IR_LOAD(IRRootSignatureDestroy);
++    IR_LOAD(IRErrorGetCode);
++    IR_LOAD(IRErrorDestroy);
++    IR_LOAD(IRShaderReflectionCreate);
++    IR_LOAD(IRShaderReflectionDestroy);
++    IR_LOAD(IRShaderReflectionGetEntryPointFunctionName);
++    IR_LOAD(IRShaderReflectionCopyComputeInfo);
++    IR_LOAD(IRShaderReflectionReleaseComputeInfo);
++    IR_LOAD(IRShaderReflectionCopyVertexInfo);
++    IR_LOAD(IRShaderReflectionReleaseVertexInfo);
++    IR_LOAD(IRShaderReflectionCopyFragmentInfo);
++    IR_LOAD(IRShaderReflectionReleaseFragmentInfo);
++    IR_LOAD(IRCompilerSetIntRTMask);
++    IR_LOAD(IRCompilerSetSampleMask);
++#undef IR_LOAD
++    f.ok = ok;
++  });
++  return f;
++}
++
++std::string
++ErrorText(const Functions &f, IRError *error, const char *what) {
++  if (!error)
++    return what;
++  std::string text = std::string(what) + " (converter error " + std::to_string(f.IRErrorGetCode(error)) + ")";
++  f.IRErrorDestroy(error);
++  return text;
++}
++
++} // namespace
++
++bool
++Available() {
++  return Fn().ok;
++}
++
++bool
++Compile(
++    Stage stage, const void *dxil, size_t dxil_size, const void *root_signature, size_t root_signature_size,
++    const CompileOptions &options, CompiledShader &out, std::string &error
++) {
++  auto &f = Fn();
++  if (!f.ok) {
++    error = "Metal Shader Converter not available";
++    return false;
++  }
++  IRShaderStage ir_stage = stage == Stage::Vertex     ? IRShaderStageVertex
++                           : stage == Stage::Fragment ? IRShaderStageFragment
++                                                      : IRShaderStageCompute;
++
++  IRCompiler *compiler = f.IRCompilerCreate();
++  IRRootSignature *rs = nullptr;
++  IRObject *input = nullptr, *output = nullptr;
++  IRMetalLibBinary *lib = nullptr;
++  IRShaderReflection *reflection = nullptr;
++  bool ok = false;
++
++  do {
++    if (!compiler) {
++      error = "IRCompilerCreate failed";
++      break;
++    }
++    /* Apple GPUs from M1 on (Metal 3), the OS DXMT targets. */
++    f.IRCompilerSetMinimumGPUFamily(compiler, IRGPUFamilyMetal3);
++    f.IRCompilerSetMinimumDeploymentTarget(compiler, IROperatingSystem_macOS, "26.0");
++    if (stage == Stage::Fragment) {
++      f.IRCompilerSetIntRTMask(compiler, options.int_render_target_mask);
++      if (options.sample_mask != 0xffffffff)
++        f.IRCompilerSetSampleMask(compiler, options.sample_mask);
++    }
++
++    if (root_signature && root_signature_size) {
++      IRError *e = nullptr;
++      auto *desc = f.IRVersionedRootSignatureDescriptorCreateFromBlob(
++          static_cast<const uint8_t *>(root_signature), (uint32_t)root_signature_size, &e
++      );
++      if (!desc) {
++        error = ErrorText(f, e, "root signature not readable");
++        break;
++      }
++      rs = f.IRRootSignatureCreateFromDescriptor(desc, &e);
++      f.IRVersionedRootSignatureDescriptorRelease(desc);
++      if (!rs) {
++        error = ErrorText(f, e, "root signature rejected");
++        break;
++      }
++      f.IRCompilerSetGlobalRootSignature(compiler, rs);
++    }
++
++    input = f.IRObjectCreateFromDXIL(static_cast<const uint8_t *>(dxil), dxil_size, IRBytecodeOwnershipNone);
++    if (!input) {
++      error = "not a DXIL container";
++      break;
++    }
++    IRError *e = nullptr;
++    output = f.IRCompilerAllocCompileAndLink(compiler, nullptr, input, &e);
++    if (!output) {
++      error = ErrorText(f, e, "conversion failed");
++      break;
++    }
++
++    lib = f.IRMetalLibBinaryCreate();
++    if (!f.IRObjectGetMetalLibBinary(output, ir_stage, lib)) {
++      error = "no metallib for the stage (wrong shader type for this slot?)";
++      break;
++    }
++    out.metallib.resize(f.IRMetalLibGetBytecodeSize(lib));
++    f.IRMetalLibGetBytecode(lib, out.metallib.data());
++
++    reflection = f.IRShaderReflectionCreate();
++    if (!f.IRObjectGetReflection(output, ir_stage, reflection)) {
++      error = "no reflection";
++      break;
++    }
++    const char *entry = f.IRShaderReflectionGetEntryPointFunctionName(reflection);
++    out.entry_point = entry ? entry : "";
++
++    if (stage == Stage::Compute) {
++      IRVersionedCSInfo info{};
++      if (!f.IRShaderReflectionCopyComputeInfo(reflection, IRReflectionVersion_1_0, &info)) {
++        error = "no compute reflection";
++        break;
++      }
++      for (int i = 0; i < 3; i++)
++        out.threadgroup_size[i] = info.info_1_0.tg_size[i];
++      f.IRShaderReflectionReleaseComputeInfo(&info);
++    } else if (stage == Stage::Vertex) {
++      IRVersionedVSInfo info{};
++      if (!f.IRShaderReflectionCopyVertexInfo(reflection, IRReflectionVersion_1_0, &info)) {
++        error = "no vertex reflection";
++        break;
++      }
++      out.needs_draw_params = info.info_1_0.needs_draw_params;
++      for (size_t i = 0; i < info.info_1_0.num_vertex_inputs; i++) {
++        auto &in = info.info_1_0.vertex_inputs[i];
++        std::string name;
++        for (const char *c = in.name; c && *c; c++)
++          name += (char)std::tolower((unsigned char)*c);
++        out.vertex_inputs.push_back({name, in.attributeIndex});
++      }
++      f.IRShaderReflectionReleaseVertexInfo(&info);
++    } else {
++      IRVersionedFSInfo info{};
++      if (!f.IRShaderReflectionCopyFragmentInfo(reflection, IRReflectionVersion_1_0, &info)) {
++        error = "no fragment reflection";
++        break;
++      }
++      out.render_target_count = info.info_1_0.num_render_targets > 0 ? info.info_1_0.num_render_targets : 0;
++      f.IRShaderReflectionReleaseFragmentInfo(&info);
++    }
++    ok = !out.metallib.empty() && !out.entry_point.empty();
++    if (!ok)
++      error = "empty metallib or entry point";
++  } while (false);
++
++  if (reflection)
++    f.IRShaderReflectionDestroy(reflection);
++  if (lib)
++    f.IRMetalLibBinaryDestroy(lib);
++  if (output)
++    f.IRObjectDestroy(output);
++  if (input)
++    f.IRObjectDestroy(input);
++  if (rs)
++    f.IRRootSignatureDestroy(rs);
++  if (compiler)
++    f.IRCompilerDestroy(compiler);
++  return ok;
++}
++
++#endif
++
++} // namespace dxmt::msc
+diff --git a/src/d3d12/d3d12_msc.hpp b/src/d3d12/d3d12_msc.hpp
+new file mode 100644
+index 0000000..5f5994c
+--- /dev/null
++++ b/src/d3d12/d3d12_msc.hpp
+@@ -0,0 +1,81 @@
++/*
++ * Apple's Metal Shader Converter as DXMT's DXIL front end (Seemless
++ * WP7.10b part 2).
++ *
++ * The library is loaded at run time by d3d12_shader_frontend (never linked,
++ * never from a D3DMetal copy). Its header (metal_irconverter.h, from
++ * Apple's package) is needed at build time only: without it the converter
++ * path compiles out and DXIL stays on airconv.
++ *
++ * Binding model of converted shaders, and how DXMT meets it:
++ *   - top-level argument buffer at buffer 2: the root arguments. The
++ *     converter lays root parameters out exactly like DXMT's qword slots
++ *     (8-byte aligned, constants inline), so the same encoding is bound,
++ *     with descriptor-table pointers translated to the shadow heaps;
++ *   - descriptor tables point at 24-byte IRDescriptorTableEntry arrays:
++ *     shader-visible heaps keep a shadow copy in that format;
++ *   - vertex shaders: draw parameters at buffer 4, the index type at
++ *     buffer 5, vertex buffers at 6 + slot (Metal vertex fetch with dynamic
++ *     strides);
++ *   - compute: the threadgroup size comes from reflection.
++ *
++ * Copyright 2026 Seemless contributors. LGPL-2.1-or-later, like DXMT.
++ */
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace dxmt::msc {
++
++/* Buffer indices converted shaders use (Apple's runtime conventions). */
++constexpr unsigned kDescriptorHeapIndex = 0;
++constexpr unsigned kSamplerHeapIndex = 1;
++constexpr unsigned kTopLevelArgumentBufferIndex = 2;
++constexpr unsigned kDrawArgumentsIndex = 4;
++constexpr unsigned kUniformsIndex = 5;
++constexpr unsigned kVertexBufferBaseIndex = 6;
++/* [[attribute(n)]] of a vertex input = this + its reflected attribute index. */
++constexpr unsigned kStageInAttributeBase = 11;
++/* Size of one shadow descriptor (IRDescriptorTableEntry). */
++constexpr unsigned kDescriptorEntrySize = 24;
++
++enum class Stage { Vertex, Fragment, Compute };
++
++struct VertexInput {
++  std::string name; /* semantic name with its index, e.g. "TEXCOORD0" (as reflected) */
++  uint8_t attribute_index;
++};
++
++struct CompiledShader {
++  std::vector<uint8_t> metallib;
++  std::string entry_point;
++  uint32_t threadgroup_size[3] = {0, 0, 0}; /* compute */
++  bool needs_draw_params = false;           /* vertex: buffers 4 and 5 */
++  unsigned render_target_count = 0;         /* fragment */
++  std::vector<VertexInput> vertex_inputs;   /* vertex */
++};
++
++/* Pipeline state the converter compiles into a shader. */
++struct CompileOptions {
++  uint8_t int_render_target_mask = 0; /* fragment: RTVs with integer formats */
++  uint32_t sample_mask = 0xffffffff;  /* fragment: the PSO's SampleMask */
++};
++
++/* The converter is loaded and DXMT was built with its header. */
++bool Available();
++
++/* Converts one DXIL shader. `root_signature` is a serialized D3D12 root
++ * signature (the PSO's), or null to use the one embedded in the DXIL.
++ * Returns false and sets `error` on failure. Thread-safe. */
++bool Compile(
++    Stage stage, const void *dxil, size_t dxil_size, const void *root_signature, size_t root_signature_size,
++    const CompileOptions &options, CompiledShader &out, std::string &error
++);
++
++/* A vertex input name as the converter reflects it, for one input-layout
++ * element (exposed for the unit test). */
++std::string VertexInputName(const char *semantic_name, unsigned semantic_index);
++
++} // namespace dxmt::msc
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index 8b2b0db..34a9cc6 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -22,6 +22,9 @@
+ #include "d3d12_pageable.hpp"
+ #include "d3d12_pipeline.hpp"
+ #include "log/log.hpp"
++#include "d3d12_msc.hpp"
++#include "d3d12_shader_frontend.hpp"
++#include <mutex>
+ 
+ namespace dxmt {
+ 
+@@ -34,8 +37,57 @@ public:
+     IsComputePipelineState = 1;
+   }
+ 
++  /* DXIL through Apple's converter when it is loaded (WP7.10b part 2). */
++  HRESULT
++  InitializeMSC(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc) {
++    const void *rs = nullptr;
++    size_t rs_size = 0;
++    if (pDesc->pRootSignature) {
++      const void *blob = nullptr;
++      rs_size = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&blob);
++      rs = blob;
++    }
++    msc::CompiledShader cs;
++    std::string error;
++    if (!msc::Compile(msc::Stage::Compute, pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength, rs, rs_size, {}, cs,
++                      error)) {
++      ERR("CreateComputePipelineState: Metal Shader Converter: ", error);
++      return E_FAIL;
++    }
++    threadgroup_size = {cs.threadgroup_size[0], cs.threadgroup_size[1], cs.threadgroup_size[2]};
++    auto metal = device_->GetMTLDevice();
++    WMT::Reference<WMT::Error> err;
++    auto data = WMT::MakeDispatchData(cs.metallib.data(), cs.metallib.size());
++    auto lib = metal.newLibrary(data, err);
++    if (!lib) {
++      ERR("CreateComputePipelineState: converted shader rejected: ", err.description().getUTF8String());
++      return E_FAIL;
++    }
++    auto func = lib.newFunction(cs.entry_point.c_str());
++    if (!func) {
++      ERR("CreateComputePipelineState: converted entry point not found");
++      return E_FAIL;
++    }
++    WMTComputePipelineInfo info;
++    WMT::InitializeComputePipelineInfo(info);
++    info.compute_function = func;
++    info.support_indirect_command_buffers = true;
++    pso = metal.newComputePipelineState(info, err);
++    if (!pso) {
++      ERR("Failed to create compute PSO (Metal Shader Converter): ", err.description().getUTF8String());
++      return E_FAIL;
++    }
++    uses_msc = true;
++    static std::once_flag logged;
++    std::call_once(logged, [] { DXMT_INFO("first compute PSO through the Metal Shader Converter"); });
++    return S_OK;
++  }
++
+   HRESULT
+   Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc) {
++    if (pDesc->CS.pShaderBytecode && ContainerHasDXIL(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength) &&
++        SelectedDXILFrontend() == DXILFrontend::MetalShaderConverter && msc::Available())
++      return InitializeMSC(pDesc);
+ 
+     SM50Shader shader_cs;
+     SM50Error sm50_err;
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index c1c7812..0a4c6eb 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d3d12_shader_frontend.hpp"
++#include "d3d12_msc.hpp"
+ #include <mutex>
+ #include "config/config.hpp"
+ #include "d3d12_device.hpp"
+@@ -506,6 +507,9 @@ public:
+       return E_NOTIMPL;
+     }
+ 
++    if (UseMetalShaderConverter(pDesc))
++      return InitializeMSC(pDesc);
++
+     HRESULT hr;
+ 
+     SM50Shader shader_vs, shader_ps;
+@@ -654,6 +658,162 @@ public:
+     return S_OK;
+   }
+ 
++  /* DXIL VS (+ DXIL PS) goes through Apple's converter when it is loaded
++   * (WP7.10b part 2). A pipeline is all-converter or all-airconv: the two
++   * compilers' stage interfaces differ. Dual-source blending stays on
++   * airconv for now. */
++  static bool
++  NeedsDualSourceBlending(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    auto src1 = [](D3D12_BLEND b) {
++      return b == D3D12_BLEND_SRC1_COLOR || b == D3D12_BLEND_INV_SRC1_COLOR || b == D3D12_BLEND_SRC1_ALPHA ||
++             b == D3D12_BLEND_INV_SRC1_ALPHA;
++    };
++    for (unsigned i = 0; i < 8; i++) {
++      auto &rt = pDesc->BlendState.RenderTarget[i];
++      if (rt.BlendEnable && (src1(rt.SrcBlend) || src1(rt.DestBlend) || src1(rt.SrcBlendAlpha) || src1(rt.DestBlendAlpha)))
++        return true;
++    }
++    return false;
++  }
++
++  static bool
++  UseMetalShaderConverter(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    if (SelectedDXILFrontend() != DXILFrontend::MetalShaderConverter || !msc::Available())
++      return false;
++    if (!pDesc->VS.pShaderBytecode || !ContainerHasDXIL(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength))
++      return false;
++    if (pDesc->PS.pShaderBytecode && !ContainerHasDXIL(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength))
++      return false;
++    return !NeedsDualSourceBlending(pDesc);
++  }
++
++  HRESULT
++  InitializeMSC(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    HRESULT hr;
++    const void *rs = nullptr;
++    size_t rs_size = 0;
++    if (pDesc->pRootSignature) {
++      const void *blob = nullptr;
++      rs_size = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&blob);
++      rs = blob;
++    }
++
++    msc::CompileOptions options;
++    options.sample_mask = pDesc->SampleMask;
++    for (unsigned i = 0; i < pDesc->NumRenderTargets && i < 8; i++) {
++      MTL_DXGI_FORMAT_DESC f;
++      if (pDesc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN &&
++          SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), pDesc->RTVFormats[i], f)) &&
++          IsIntegerFormat(f.PixelFormat))
++        options.int_render_target_mask |= 1u << i;
++    }
++
++    msc::CompiledShader vs, ps;
++    std::string error;
++    if (!msc::Compile(msc::Stage::Vertex, pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, rs, rs_size, options,
++                      vs, error)) {
++      ERR("CreatePipelineState: Metal Shader Converter, vertex shader: ", error);
++      return E_FAIL;
++    }
++    if (pDesc->PS.pShaderBytecode &&
++        !msc::Compile(msc::Stage::Fragment, pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, rs, rs_size,
++                      options, ps, error)) {
++      ERR("CreatePipelineState: Metal Shader Converter, pixel shader: ", error);
++      return E_FAIL;
++    }
++
++    /* Input layout -> Metal vertex fetch: attribute indices from the
++     * converter's reflection, vertex buffer n at buffer 6 + n, strides
++     * supplied per bind. */
++    WMTVertexDescriptorInfo vd{};
++    uint32_t append_offset[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
++    slot_mask = 0;
++    for (UINT i = 0; i < pDesc->InputLayout.NumElements; i++) {
++      auto &e = pDesc->InputLayout.pInputElementDescs[i];
++      if (e.InputSlot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
++        return E_INVALIDARG;
++      MTL_DXGI_FORMAT_DESC f;
++      if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), e.Format, f)) || !f.AttributeFormat || !f.BytesPerTexel) {
++        ERR("CreatePipelineState: unsupported vertex format ", e.Format);
++        return E_INVALIDARG;
++      }
++      uint32_t offset = e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT
++                            ? align(append_offset[e.InputSlot], std::min(4u, f.BytesPerTexel))
++                            : e.AlignedByteOffset;
++      append_offset[e.InputSlot] = offset + f.BytesPerTexel;
++      auto name = msc::VertexInputName(e.SemanticName, e.SemanticIndex);
++      auto it = std::find_if(vs.vertex_inputs.begin(), vs.vertex_inputs.end(),
++                             [&](const msc::VertexInput &in) { return in.name == name; });
++      unsigned attribute = it == vs.vertex_inputs.end() ? 31 : msc::kStageInAttributeBase + it->attribute_index;
++      if (attribute >= 31)
++        continue; /* the shader does not read this element */
++      unsigned layout = msc::kVertexBufferBaseIndex + e.InputSlot;
++      vd.attributes[attribute] = {f.AttributeFormat, offset, layout};
++      vd.attribute_mask |= 1u << attribute;
++      bool instanced = e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
++      vd.layouts[layout].step_function = instanced ? (e.InstanceDataStepRate ? WMTVertexStepFunctionPerInstance
++                                                                              : WMTVertexStepFunctionConstant)
++                                                   : WMTVertexStepFunctionPerVertex;
++      vd.layouts[layout].step_rate = instanced ? std::max(1u, e.InstanceDataStepRate) : 1;
++      vd.layout_mask |= 1u << layout;
++      slot_mask |= 1u << e.InputSlot;
++    }
++
++    auto metal = device_->GetMTLDevice();
++    WMT::Reference<WMT::Error> err;
++    WMT::Reference<WMT::Function> vs_func, ps_func;
++    {
++      auto data = WMT::MakeDispatchData(vs.metallib.data(), vs.metallib.size());
++      auto lib = metal.newLibrary(data, err);
++      if (!lib) {
++        ERR("CreatePipelineState: converted vertex shader rejected: ", err.description().getUTF8String());
++        return E_FAIL;
++      }
++      vs_func = lib.newFunction(vs.entry_point.c_str());
++    }
++    if (pDesc->PS.pShaderBytecode) {
++      auto data = WMT::MakeDispatchData(ps.metallib.data(), ps.metallib.size());
++      auto lib = metal.newLibrary(data, err);
++      if (!lib) {
++        ERR("CreatePipelineState: converted pixel shader rejected: ", err.description().getUTF8String());
++        return E_FAIL;
++      }
++      ps_func = lib.newFunction(ps.entry_point.c_str());
++    }
++    if (!vs_func || (pDesc->PS.pShaderBytecode && !ps_func)) {
++      ERR("CreatePipelineState: converted entry point not found");
++      return E_FAIL;
++    }
++
++    /* InitializePSO reads the pixel shader's outputs from airconv's
++     * reflection; the converter reports how many render targets it writes. */
++    ref_ps = {};
++    ref_ps.PixelShader.ValidRenderTargets = ps.render_target_count >= 8 ? 0xff : (1u << ps.render_target_count) - 1;
++
++    WMTRenderPipelineInfo info;
++    WMT::InitializeRenderPipelineInfo(info);
++    bool dual_source_blending = false;
++    if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending)))
++      return hr;
++    info.vertex_function = vs_func.handle;
++    info.fragment_function = ps_func.handle;
++    if (vd.attribute_mask)
++      info.vertex_descriptor.set(&vd);
++    pso = metal.newRenderPipelineState(info, err);
++    if (!pso) {
++      ERR("Failed to create PSO (Metal Shader Converter): ", err.description().getUTF8String());
++      return E_FAIL;
++    }
++    InitializeDSSO(pDesc);
++    InitializeRasterizerState(pDesc);
++    uses_msc = true;
++    msc_needs_draw_params = vs.needs_draw_params;
++
++    static std::once_flag logged;
++    std::call_once(logged, [] { DXMT_INFO("first graphics PSO through the Metal Shader Converter"); });
++    return S_OK;
++  }
++
+   HRESULT
+   STDMETHODCALLTYPE
+   QueryInterface(REFIID riid, void **ppvObject) {
+diff --git a/src/d3d12/d3d12_root_signature.cpp b/src/d3d12/d3d12_root_signature.cpp
+index 7a24aac..f32b691 100644
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -452,6 +452,18 @@ public:
+       EncodedStaticSamplers = static_samplers_encoded_.data();
+     }
+ 
++    DescriptorTableMask = SamplerTableMask = 0;
++    for (unsigned i = 0; i < desc.NumParameters && i < 64; i++) {
++      auto &parameter = desc.pParameters[i];
++      if (parameter.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
++        continue;
++      DescriptorTableMask |= 1ull << i;
++      /* A table holds samplers only or no samplers (D3D12 rule). */
++      if (parameter.DescriptorTable.NumDescriptorRanges && parameter.DescriptorTable.pDescriptorRanges &&
++          parameter.DescriptorTable.pDescriptorRanges[0].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
++        SamplerTableMask |= 1ull << i;
++    }
++
+     auto [offsets, total_qwords] = CalculateRootSignatureQwordOffsets(desc);
+     qword_offsets_ = offsets;
+     UploadQwords = total_qwords;
+diff --git a/src/d3d12/d3d12_shader_frontend.cpp b/src/d3d12/d3d12_shader_frontend.cpp
+index 5101496..d07a2fd 100644
+--- a/src/d3d12/d3d12_shader_frontend.cpp
++++ b/src/d3d12/d3d12_shader_frontend.cpp
+@@ -42,7 +42,7 @@ const char *const kRequiredSymbols[] = {
+ /* Flip once the converter's compile path, its root-signature layout and
+  * the argument-table binding are in and tested (WP7.10b part 2).  Until
+  * then a found converter is reported, never used. */
+-constexpr bool kMetalShaderConverterCompilePath = false;
++constexpr bool kMetalShaderConverterCompilePath = true;
+ 
+ constexpr const char *kLibraryName = "libmetalirconverter.dylib";
+ constexpr const char *kSystemPath = "/usr/local/lib/libmetalirconverter.dylib";
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index 7a397a4..762ea25 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -9,6 +9,7 @@ d3d12_src = [
+   'd3d12_device.cpp',
+   'd3d12_fence.cpp',
+   'd3d12_heap.cpp',
++  'd3d12_msc.cpp',
+   'd3d12_occlusion_query.cpp',
+   'd3d12_pipeline_compute.cpp',
+   'd3d12_pipeline_graphics.cpp',
+@@ -40,9 +41,13 @@ if dxmt_crossbuild
+   )
+ else
+   # Native: linked into the single dylib (see src/dxmt-native).
++  # Apple's Metal Shader Converter header (Seemless WP7.10b part 2): build
++  # time only, from Apple's installer; the library is loaded at run time.
++  # -idirafter keeps /usr/local/include from shadowing anything else.
+   d3d12_lib = static_library('d3d12', d3d12_src,
+     dependencies        : d3d12_deps + [ directx_native_dep ], # dxn events (WP7.10a)
+     include_directories : [ dxmt_include_path ],
++    cpp_args            : [ '-idirafter', '/usr/local/include' ],
+   )
+ endif
+ 
+diff --git a/src/nativemetal/dxmt_mtl4.m b/src/nativemetal/dxmt_mtl4.m
+index 59f5b62..c3a52e8 100644
+--- a/src/nativemetal/dxmt_mtl4.m
++++ b/src/nativemetal/dxmt_mtl4.m
+@@ -17,6 +17,9 @@
+  * compute helpers use up to slot 30 and a few textures. */
+ #define MTL4_TABLE_BUFFERS 31 /* array size */
+ #define MTL4_RENDER_BUFFERS 8
++/* Vertex stage: also Apple's converter's draw parameters (4, 5) and vertex
++ * buffers (6 + slot) with strides (WP7.10b part 2). */
++#define MTL4_VERTEX_BUFFERS 31
+ #define MTL4_COMPUTE_BUFFERS 31
+ #define MTL4_COMPUTE_TEXTURES 31
+ #define MTL4_SCRATCH_SIZE (1u << 20)
+@@ -102,7 +105,8 @@ @implementation DXMTMTL4Queue
+ @end
+ 
+ static bool
+-mtl4_new_table(mtl4_stage *st, id<MTLDevice> device, NSString *label, unsigned buffers, unsigned textures) {
++mtl4_new_table(mtl4_stage *st, id<MTLDevice> device, NSString *label, unsigned buffers, unsigned textures,
++               bool strides) {
+   st->max_buffers = buffers;
+   st->max_textures = textures;
+   MTL4ArgumentTableDescriptor *desc = [MTL4ArgumentTableDescriptor new];
+@@ -110,6 +114,7 @@ @implementation DXMTMTL4Queue
+   desc.maxTextureBindCount = textures;
+   desc.maxSamplerStateBindCount = 0;
+   desc.initializeBindings = YES;
++  desc.supportAttributeStrides = strides;
+   desc.label = label;
+   NSError *err = nil;
+   st->table = [device newArgumentTableWithDescriptor:desc error:&err];
+@@ -174,11 +179,11 @@ @implementation DXMTMTL4Queue
+     }
+     q->slots = slots;
+ 
+-    if (!mtl4_new_table(&q->vertex, q->device, @"dxmt-vertex", MTL4_RENDER_BUFFERS, 0) ||
+-        !mtl4_new_table(&q->fragment, q->device, @"dxmt-fragment", MTL4_RENDER_BUFFERS, 0) ||
+-        !mtl4_new_table(&q->object, q->device, @"dxmt-object", MTL4_RENDER_BUFFERS, 0) ||
+-        !mtl4_new_table(&q->mesh, q->device, @"dxmt-mesh", MTL4_RENDER_BUFFERS, 0) ||
+-        !mtl4_new_table(&q->compute, q->device, @"dxmt-compute", MTL4_COMPUTE_BUFFERS, MTL4_COMPUTE_TEXTURES))
++    if (!mtl4_new_table(&q->vertex, q->device, @"dxmt-vertex", MTL4_VERTEX_BUFFERS, 0, true) ||
++        !mtl4_new_table(&q->fragment, q->device, @"dxmt-fragment", MTL4_RENDER_BUFFERS, 0, false) ||
++        !mtl4_new_table(&q->object, q->device, @"dxmt-object", MTL4_RENDER_BUFFERS, 0, false) ||
++        !mtl4_new_table(&q->mesh, q->device, @"dxmt-mesh", MTL4_RENDER_BUFFERS, 0, false) ||
++        !mtl4_new_table(&q->compute, q->device, @"dxmt-compute", MTL4_COMPUTE_BUFFERS, MTL4_COMPUTE_TEXTURES, false))
+       return NULL;
+     return (dxmt_mtl4_queue *)(__bridge_retained void *)q;
+   }
+@@ -613,6 +618,25 @@ @implementation DXMTMTL4Queue
+       bind_offset(&q->vertex, b->offset, b->index);
+       break;
+     }
++    case WMTRenderCommandSetVertexBufferWithStride: {
++      /* Metal vertex fetch (WP7.10b part 2): written now with its stride;
++       * the shadow slot then matches so a flush leaves it alone. */
++      const struct wmtcmd_render_setbuffer_stride *b = (const void *)next;
++      mtl4_stage *st = &q->vertex;
++      if (b->index >= st->max_buffers) {
++        unbound("vertex buffer", b->index);
++        break;
++      }
++      ref(q, b->buffer);
++      id<MTLBuffer> buffer = OBJ(b->buffer);
++      MTLGPUAddress a = buffer ? buffer.gpuAddress + b->offset : 0;
++      st->buffers[b->index] = nil;
++      st->base[b->index] = 0;
++      st->addr[b->index] = st->written[b->index] = a;
++      st->dirty &= ~(1u << b->index);
++      [st->table setAddress:a attributeStride:b->stride atIndex:b->index];
++      break;
++    }
+     case WMTRenderCommandSetFragmentBuffer: {
+       const struct wmtcmd_render_setbuffer *b = (const void *)next;
+       bind_buffer(q, &q->fragment, b->buffer, b->offset, b->index);
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 43ee781..0673c8e 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -1178,6 +1178,7 @@ InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
+   info.num_binary_archives_for_lookup = 0;
+   info.fail_on_binary_archive_miss = false;
+   info.support_indirect_command_buffers = false;
++  info.vertex_descriptor.set(nullptr);
+ }
+ 
+ inline void
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index d16f06b..2092d09 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -649,6 +649,26 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+   descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
+   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+ 
++  if (info->vertex_descriptor.ptr) {
++    /* Metal vertex fetch (WP7.10b part 2), dynamic strides. */
++    const struct WMTVertexDescriptorInfo *vd = info->vertex_descriptor.ptr;
++    MTLVertexDescriptor *vertex = [MTLVertexDescriptor vertexDescriptor];
++    for (unsigned i = 0; i < 31; i++) {
++      if (vd->attribute_mask & (1u << i)) {
++        vertex.attributes[i].format = (MTLVertexFormat)vd->attributes[i].format;
++        vertex.attributes[i].offset = vd->attributes[i].offset;
++        vertex.attributes[i].bufferIndex = vd->attributes[i].buffer_index;
++      }
++      if (vd->layout_mask & (1u << i)) {
++        vertex.layouts[i].stride = MTLBufferLayoutStrideDynamic;
++        vertex.layouts[i].stepFunction = (MTLVertexStepFunction)vd->layouts[i].step_function;
++        vertex.layouts[i].stepRate = vd->layouts[i].step_function == WMTVertexStepFunctionConstant
++                                         ? 0 : vd->layouts[i].step_rate;
++      }
++    }
++    descriptor.vertexDescriptor = vertex;
++  }
++
+   if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                     count:info->num_binary_archives_for_lookup];
+@@ -998,6 +1018,12 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       [encoder setVertexBufferOffset:body->offset atIndex:body->index];
+       break;
+     }
++    case WMTRenderCommandSetVertexBufferWithStride: {
++      struct wmtcmd_render_setbuffer_stride *body = (struct wmtcmd_render_setbuffer_stride *)next;
++      [encoder setVertexBuffer:(id<MTLBuffer>)body->buffer offset:body->offset attributeStride:body->stride
++                       atIndex:body->index];
++      break;
++    }
+     case WMTRenderCommandSetFragmentBuffer: {
+       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
+       [encoder setFragmentBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 6c6c496..b4d13a6 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -805,6 +805,35 @@ struct WMTRenderPipelineBlendInfo {
+   enum WMTLogicOperation logic_operation;
+ };
+ 
++/* Metal vertex fetch for pipelines whose vertex shader expects it (Apple's
++ * Metal Shader Converter, Seemless WP7.10b part 2). Buffer layouts use
++ * dynamic strides: the stride comes with each vertex buffer bind
++ * (WMTRenderCommandSetVertexBufferWithStride). */
++enum WMTVertexStepFunction : uint8_t {
++  WMTVertexStepFunctionConstant = 0,
++  WMTVertexStepFunctionPerVertex = 1,
++  WMTVertexStepFunctionPerInstance = 2,
++};
++
++struct WMTVertexAttributeInfo {
++  enum WMTAttributeFormat format;
++  uint32_t offset;
++  uint32_t buffer_index;
++};
++
++struct WMTVertexLayoutInfo {
++  uint32_t step_rate;
++  enum WMTVertexStepFunction step_function;
++  uint8_t padding[3];
++};
++
++struct WMTVertexDescriptorInfo {
++  uint32_t attribute_mask; /* bit n: attributes[n] is used */
++  uint32_t layout_mask;    /* bit n: layouts[n] (buffer index n) is used */
++  struct WMTVertexAttributeInfo attributes[31];
++  struct WMTVertexLayoutInfo layouts[31];
++};
++
+ struct WMTRenderPipelineInfo {
+   struct WMTColorAttachmentBlendInfo colors[8];
+   bool alpha_to_coverage_enabled;
+@@ -829,6 +858,8 @@ struct WMTRenderPipelineInfo {
+   bool fail_on_binary_archive_miss;
+   bool support_indirect_command_buffers;
+   uint8_t padding[5];
++  /* const struct WMTVertexDescriptorInfo *, or null (WP7.10b part 2) */
++  struct WMTConstMemoryPointer vertex_descriptor;
+ };
+ 
+ struct WMTMeshRenderPipelineInfo {
+@@ -1229,6 +1260,9 @@ enum WMTRenderCommandType : uint16_t {
+   WMTRenderCommandSetBlendFactor,
+   WMTRenderCommandSetStencilRef,
+   WMTRenderCommandSetDepthStencilState,
++  /* Seemless WP7.10b part 2: a vertex buffer for Metal vertex fetch, with
++   * its stride (struct wmtcmd_render_setbuffer_stride). */
++  WMTRenderCommandSetVertexBufferWithStride,
+ };
+ 
+ struct wmtcmd_render_nop {
+@@ -1264,6 +1298,16 @@ struct wmtcmd_render_setbuffer {
+   uint8_t index;
+ };
+ 
++struct wmtcmd_render_setbuffer_stride {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t buffer;
++  uint64_t offset;
++  uint32_t stride;
++  uint8_t index;
++};
++
+ struct wmtcmd_render_setbytes {
+   enum WMTRenderCommandType type;
+   uint16_t reserved[3];

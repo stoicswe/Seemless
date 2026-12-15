@@ -103,6 +103,17 @@ swift-protobuf    https://github.com/apple/swift-protobuf.git             1.41.0
 llvm-mingw        https://github.com/mstorsjo/llvm-mingw.git              20261202        10242c0ae0aa9b25d29b26065d04165da17d1f90
 #@asset llvm-mingw llvm-mingw-20261202-ucrt-macos-universal.tar.xz cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa
 
+# --- Apple's Metal Shader Converter (WP7.10b part 2, owner 2026-12-14) ---
+# DXMT's DXIL front end. Not a git source: Apple's macOS package from
+# https://developer.apple.com/metal/shader-converter/ (the owner downloads
+# it and accepts Apple's licence; Seemless never fetches it). `ref` is the
+# version metal-shaderconverter reports, the last field the SHA-256 of
+# /usr/local/lib/libmetalirconverter.dylib (universal x86_64 + arm64,
+# 60,071,264 bytes). Its header (/usr/local/include/metal_irconverter/)
+# is a build-time input of scripts/wp76/build-dxmt-d3d12.sh; the library
+# is loaded at run time, never linked. Owner: "Bundle it" (docs/10 Q14).
+metal-shader-converter https://developer.apple.com/metal/shader-converter/ 4.0.4 cfb74a34127b98f29e7d1dfa1a4622f6276954fb51d235e66f9c535e27591b48
+
 # --- Guest downloads, never fetched, built or bundled by Seemless ---
 # WacOS (EXPERIMENTAL VM setup option, owner 2026-11-24): source-available,
 # no redistribution. Windows downloads the official release asset itself
@@ -119,3 +130,13 @@ wacos             https://github.com/renzyxx/WacOS.git                    build-
 # build-deps.sh never fetches it. Bump the Swift pin and this line together
 # (a kit test checks they match).
 neptune-drivers   https://github.com/utmapp/viogpu-wddm/releases/download/v0.6/viogpu3d-arm64x-signed.zip v0.6 723131a1d0a8b7f01037b7efe3b6ac7b90f034734460885fba0edd7d8c75425f
+
+# virtio-win (owner, 2026-12-14: releases download NetKVM + vioserial "like
+# Q13"; the RPM, 283 MB, chosen over the 837 MB ISO): Fedora's signed build,
+# which the app downloads on the user's Mac (kit GuestDriverRelease.virtioWin)
+# and never bundles; only by-driver/{NetKVM,vioserial}/w11/ARM64 are kept.
+# `url` is the RPM, `ref` its version, the last field its SHA-256 (taken from
+# the download on 2026-12-14; Fedora publishes only an MD5, 66f65c16…, which
+# matched), 297,008,245 bytes. build-deps.sh never fetches it. Bump with the
+# Swift pin (a kit test checks they match).
+virtio-win        https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302-1.noarch.rpm 0.1.302-1 2f58eea024e0221a873032761dc3ed3262409cd80860b7b27d3d5a0f206616c9

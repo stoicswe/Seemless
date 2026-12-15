@@ -64,7 +64,11 @@ fi
 sign() { codesign "${flags[@]}" --sign "$identity" "$@"; }
 
 shopt -s nullglob
-for lib in "$app"/Contents/Frameworks/*.dylib; do sign "$lib"; done
+for lib in "$app"/Contents/Frameworks/*.dylib; do
+  # Apple's Metal Shader Converter keeps Apple's signature (docs/10 Q14).
+  [[ "$(basename "$lib")" == libmetalirconverter.dylib ]] && continue
+  sign "$lib"
+done
 for exe in "$app"/Contents/Helpers/*; do
   if [[ "$(basename "$exe")" == qemu-system-aarch64 ]]; then
     sign --entitlements "$ents/qemu.entitlements" "$exe"

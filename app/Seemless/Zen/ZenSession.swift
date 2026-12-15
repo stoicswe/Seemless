@@ -51,6 +51,14 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// Called once, instead of `onEnd`, when the guest closed its last app
     /// window: the app shows the whole desktop instead (docs/05 "Mode transitions").
     var onLastWindowClosed: ((ZenSession) -> Void)?
+    /// process.v1 events of this connection, for the FineWine runner (WP6.9).
+    private(set) var processFeed: GuestProcessFeed!
+    /// While true, closing the last window does not hand over to the desktop
+    /// window (a FineWine launch still runs, or the runner started the VM).
+    var keepWhenEmpty: (() -> Bool)?
+    /// Toast events (`Notification`, `NotificationRemoved`, notifications.v1)
+    /// for the app's notification bridge, or a host's poster.
+    var onNotificationEvent: ((Seemless_V1_Envelope.OneOf_Body) -> Void)?
     private var lastWindowWatch = ZenLastWindowWatch()
     private var lastWindowCheck: Task<Void, Never>?
     /// Finishes once `stop()` has closed the QMP input connection, so the
@@ -82,6 +90,8 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     private var stack = ZenGuestStack()
     /// Tier 1 (WP5.4): where each window is in the atlas overlay.
     private var atlas = ZenAtlas()
+    /// Zen bench samples (`--zen-bench-out`), or nil.
+    private let bench = ZenDiagnostics.benchOut.flatMap { ZenBenchRecorder(folder: $0) }
     /// A taller guest display when the atlas drops windows.
     private var atlasGrowth = ZenAtlasGrowth()
 
@@ -163,7 +173,8 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     }
     /// What the session asks the agent for.
     nonisolated static let capabilities = [AgentHandshake.Capability.core, AgentHandshake.Capability.windows,
-                                           AgentHandshake.Capability.atlas]
+                                           AgentHandshake.Capability.atlas, AgentHandshake.Capability.notifications,
+                                           AgentHandshake.Capability.process]
 
     /// Connects to a running VM. `agentSocket` is the VM's agent channel, or
     /// a `seemlessctl mock-agent` socket while the Windows agent does not exist.
@@ -213,6 +224,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         self.focusOnFirstWindow = options.activateOnFirstWindow
         self.display = display
         self.agent = agent
+        self.processFeed = GuestProcessFeed(client: agent)
         self.qmp = qmp
         self.input = GuestInput(qmp: qmp)
         self.renderer = renderer
@@ -283,7 +295,9 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
             for await state in agent.states {
                 switch state {
                 case .unresponsive: self?.end("The Windows agent stopped responding.")
-                case .peerRestarted: self?.agentRestarted()
+                case .peerRestarted:
+                    self?.processFeed.agentRestarted()
+                    self?.agentRestarted()
                 default: break
                 }
             }
@@ -308,9 +322,10 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
                 } catch {
                     continue                     // no new frame within the timeout
                 }
+                let arrived = DispatchTime.now().uptimeNanoseconds
                 guard let self, !self.stopped else { return }
                 self.framesSeen += 1
-                self.drawAll()
+                self.drawAll(serial: after, arrived: arrived)
             }
         })
         // The guest display can change size (resolution change, SET_SIZE).
@@ -403,6 +418,13 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
 
     private func handle(_ body: Seemless_V1_Envelope.OneOf_Body) {
         guard !stopped else { return }
+        if processFeed.feed(body) { return }
+        switch body {
+        case .notification, .notificationRemoved:
+            onNotificationEvent?(body)
+            return
+        default: break
+        }
         let changes = model.apply(body)
         switch body {
         case .windowSnapshot: stack.reset(backToFront: model.mirrored.map(\.id))
@@ -452,13 +474,25 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         scheduleLastWindowCheck(lastWindowWatch.update(hasOpenWindows: model.hasOpenAppWindows, now: now))
     }
 
+    /// Checks again whether the last window has gone (after `keepWhenEmpty`
+    /// stopped holding Zen open).
+    func recheckLastWindow() {
+        guard !stopped else { return }
+        if !model.hasOpenAppWindows, lastWindowWatch.emptySince != nil {
+            scheduleLastWindowCheck(.checkAfter(0.1))       // empty long enough already
+        } else {
+            scheduleLastWindowCheck(lastWindowWatch.update(hasOpenWindows: model.hasOpenAppWindows, now: now))
+        }
+    }
+
     private func scheduleLastWindowCheck(_ action: ZenLastWindowWatch.Action) {
         guard options.handsOver, case .checkAfter(let delay) = action else { return }
         lastWindowCheck?.cancel()
         lastWindowCheck = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self, !self.stopped,
-                  self.lastWindowWatch.shouldSwitch(hasOpenWindows: self.model.hasOpenAppWindows, now: self.now)
+                  self.lastWindowWatch.shouldSwitch(hasOpenWindows: self.model.hasOpenAppWindows, now: self.now),
+                  self.keepWhenEmpty?() != true
             else { return }
             self.stop()
             self.onLastWindowClosed?(self)
@@ -580,18 +614,88 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
             case .desktop: what = "desktop crop"
             case .hold: what = "holding last picture"
             }
-            NSLog("Zen %@: window %llu \"%@\": %@, %d frames drawn", vm, id, w.info.title, what, w.view.framesDrawn)
+            NSLog("Zen %@: window %llu \"%@\": %@, %d frames drawn, %d unchanged", vm, id, w.info.title, what, w.view.framesDrawn, w.view.framesSkipped)
         }
     }
 
     /// One command buffer per frame for all windows.
-    private func drawAll() {
+    /// Windows whose change check is on the GPU (`drawAll`).
+    private var checking: Set<UInt64> = []
+    /// Frames the change check skipped, all windows (Zen statistics).
+    private var checkedUnchanged = 0
+
+    /// Draws the new display frame into every visible window that needs
+    /// it. A window whose crop did not move is drawn only if its pixels
+    /// changed: a GPU pass compares its crop with what it shows, and only
+    /// the windows that differ draw (docs/05 "Drawing only changed windows").
+    private func drawAll(serial: UInt64, arrived: UInt64) {
         guard let cb = renderer.queue.makeCommandBuffer() else { return }
-        var any = false
+        let frame = bench?.frame(serial: serial, arrived: arrived)
+        var visible = 0, drawn = 0
+        var checks: [(ZenWindow, MTLTexture, UInt64, ZenCropView.PixelRect)] = []
         for w in windows.values where w.isVisible && !w.isMiniaturized && w.occlusionState.contains(.visible) {
-            if w.view.encode(into: cb) { any = true }
+            visible += 1
+            if checking.contains(w.guestID) { continue }
+            switch w.view.need() {
+            case .nothing: break
+            case .draw: if w.view.encode(into: cb) { drawn += 1 }
+            case .check(let t, let s, let r): checks.append((w, t, s, r))
+            }
         }
-        if any { cb.commit() }
+        var flags: MTLBuffer?
+        if !checks.isEmpty, let buf = renderer.device.makeBuffer(length: 4 * checks.count, options: .storageModeShared),
+           let enc = cb.makeComputeCommandEncoder() {
+            memset(buf.contents(), 0, 4 * checks.count)
+            enc.setComputePipelineState(renderer.compare)
+            for (k, c) in checks.enumerated() { c.0.view.encodeCheck(c.1, c.3, into: enc, changed: buf, offset: 4 * k) }
+            enc.endEncoding()
+            flags = buf
+            for c in checks { checking.insert(c.0.guestID) }
+        }
+        let mainMs = Double(DispatchTime.now().uptimeNanoseconds &- arrived) / 1e6
+        guard drawn > 0 || flags != nil else {
+            frame?.finish(cpuMs: mainMs, visible: visible, drawn: 0)
+            return
+        }
+        frame?.add(cb)
+        if let flags {
+            let list = checks.map { ($0.0.guestID, $0.2) }
+            let v = visible, d = drawn
+            cb.addCompletedHandler { [weak self] _ in
+                let changed = (0..<list.count).map { flags.contents().load(fromByteOffset: 4 * $0, as: UInt32.self) != 0 }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.drawChecked(list, changed: changed, frame: frame, visible: v, drawn: d, mainMs: mainMs)
+                    }
+                }
+            }
+        }
+        cb.commit()
+        if flags == nil { frame?.finish(cpuMs: mainMs, visible: visible, drawn: drawn) }
+    }
+
+    /// Second half of `drawAll`: draws the checked windows that changed.
+    private func drawChecked(_ list: [(UInt64, UInt64)], changed: [Bool], frame: ZenBenchRecorder.Frame?,
+                             visible: Int, drawn: Int, mainMs: Double) {
+        let start = DispatchTime.now().uptimeNanoseconds
+        var more = 0
+        let cb = renderer.queue.makeCommandBuffer()
+        for (k, (id, serial)) in list.enumerated() {
+            checking.remove(id)
+            guard let w = windows[id] else { continue }
+            if changed[k] {
+                if let cb, w.view.encode(into: cb) { more += 1 }
+            } else {
+                w.view.unchanged(serial: serial)
+                checkedUnchanged += 1
+            }
+        }
+        let ms = mainMs + Double(DispatchTime.now().uptimeNanoseconds &- start) / 1e6
+        if let cb, more > 0 {
+            frame?.add(cb)
+            cb.commit()
+        }
+        frame?.finish(cpuMs: ms, visible: visible, drawn: drawn + more)
     }
 
     /// The part of the display frame a window shows now (`ZenCropView.cropProvider`);
@@ -851,6 +955,22 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         try await agent.request(body, timeout: .seconds(3))
     }
 
+    /// The session's agent connection (the notification bridge watches on it).
+    var agentClient: AgentClient { agent }
+
+    /// Brings the front Zen window of a program forward (a notification was
+    /// clicked). False when the program has no Zen window.
+    @discardableResult
+    func bringForward(appKey: String?) -> Bool {
+        let candidates = windows.values.filter { $0.info.ownerID == 0 && (appKey == nil || $0.info.appKey.caseInsensitiveCompare(appKey!) == .orderedSame) }
+        let front = NSApp.orderedWindows.compactMap { $0 as? ZenWindow }.first { w in candidates.contains { $0 === w } }
+        guard let w = front ?? candidates.first else { return false }
+        if w.isMiniaturized { w.deminiaturize(nil) }
+        NSApp.activate()
+        w.makeKeyAndOrderFront(nil)
+        return true
+    }
+
     /// The session's Zen windows (a host's Dock menu and reopen, WP6.8).
     var zenWindows: [ZenWindow] { Array(windows.values) }
 
@@ -858,6 +978,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     func stop() {
         guard !stopped else { return }
         stopped = true
+        processFeed.end("Zen mode ended")
         if ZenDiagnostics.stats { logStats() }
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()

@@ -1,10 +1,17 @@
 import SeemlessKit
 import SwiftUI
 
+/// A VM's page (owner, 2026-12-14: "cleaned up for a better, minimalist
+/// view"): a slim header (name, state, the one main action), then the
+/// Programs grid as the page itself. Everything else is one click away:
+/// actions in the toolbar's "…" menu, details in the Info popover,
+/// configuration in the Settings sheet.
 struct VMDetailView: View {
     @Environment(AppModel.self) private var model
     var name: String
     @State private var editing = false
+    @State private var showingInfo = false
+    @State private var query = ""
 
     var body: some View {
         if let item = model.item(name) {
@@ -14,31 +21,35 @@ struct VMDetailView: View {
 
     private func content(_ item: AppModel.Item) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 22) {
                 HeaderView(item: item)
                 if let build = model.builds[name] {
                     BuildSection(name: name, progress: build)
                 }
-                ProgramsSection(item: item)
-                HStack(alignment: .top, spacing: 18) {
-                    HardwareSection(item: item) { editing = true }
-                    BootSection(item: item) { editing = true }
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                MediaSection(item: item)
-                SnapshotSection(item: item)
-                FilesSection(item: item)
+                ProgramsGrid(item: item, query: query)
             }
-            .padding(24)
-            .frame(maxWidth: 980)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 20)
+            .frame(maxWidth: 1100)
             .frame(maxWidth: .infinity)
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .background(WindowBackdrop(tint: item.status.state == .stopped ? .accentColor : item.status.state.tint))
         .navigationTitle(item.config.name)
         .toolbar(removing: .title)
+        .searchable(text: $query, placement: .toolbar, prompt: "Search Programs")
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                ProgramFilterMenu(name: name)
+                ActionsMenu(item: item)
+                Button("Info", systemImage: "info.circle") { showingInfo.toggle() }
+                    .help("Hardware, boot, media, snapshots and files")
+                    .popover(isPresented: $showingInfo, arrowEdge: .bottom) {
+                        InfoPanel(item: item) {
+                            showingInfo = false
+                            editing = true
+                        }
+                    }
                 Button("Settings", systemImage: "slider.horizontal.3") { editing = true }
                     .help(item.status.isActive ? "Settings (read-only while running)" : "Edit settings")
             }
@@ -46,156 +57,169 @@ struct VMDetailView: View {
         .sheet(isPresented: $editing) {
             VMSettingsView(original: item.config, locked: item.status.isActive)
         }
+        .onChange(of: name) { query = "" }
+        // FineWine's Wine Configuration tool (`runner tool settings`).
+        .task(id: model.settingsRequest) {
+            guard model.settingsRequest == name else { return }
+            model.settingsRequest = nil
+            editing = true
+        }
     }
 }
 
-// MARK: - Header and controls
+// MARK: - Header and actions
 
+/// Name, a small state line, and the one main action (Start, or Show Display).
 private struct HeaderView: View {
     @Environment(AppModel.self) private var model
     var item: AppModel.Item
 
+    private var name: String { item.id }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Line 1: name and controls. The controls keep their natural
-            // size; the name truncates first.
-            HStack(alignment: .center, spacing: 16) {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(item.config.name)
-                    .font(.largeTitle.weight(.semibold))
+                    .font(.title.weight(.semibold))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .layoutPriority(0)
-                Spacer(minLength: 12)
-                ControlCluster(item: item)
-                    .fixedSize()
-                    .layoutPriority(1)
-            }
-            // Line 2: state and provenance, on one baseline.
-            HStack(spacing: 8) {
-                StatusBadge(state: item.status.state)
-                if item.config.isQuarantined {
-                    QuarantineBadge()
-                        .help("Quarantined: only the connections switched on in Settings reach your Mac.")
-                }
-                if let since = item.status.startedAt, item.status.isActive {
-                    Text("since \(since.formatted(date: .omitted, time: .shortened))")
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(item.status.state.tint)
+                        .frame(width: 7, height: 7)
+                    Text(stateLine)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .fixedSize()
+                    if item.config.isQuarantined {
+                        Image(systemName: "lock.shield")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help("Quarantined: only the connections switched on in Settings reach your Mac.")
+                    }
                 }
-                if item.status.owner == .elsewhere {
-                    Label("Started from Terminal", systemImage: "terminal")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(.quaternary.opacity(0.6), in: .capsule)
-                        .help("Started by seemlessctl or an install. Seemless controls it over QEMU's control socket.")
+                .accessibilityElement(children: .combine)
+                if let why = item.status.state.crashReason {
+                    Text(why)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
                 }
-                Spacer(minLength: 0)
             }
-            if let why = item.status.state.crashReason {
-                Text(why)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.red)
-                    .lineLimit(2)
-                    .textSelection(.enabled)
-            }
+            .layoutPriority(0)
+            Spacer(minLength: 12)
+            mainAction
+                .controlSize(.large)
+                .disabled(model.busy.contains(name))
+                .fixedSize()
         }
-        .padding(.bottom, 4)
+    }
+
+    private var stateLine: String {
+        var s = item.status.state.label
+        if model.isInZen(name) { s += " · Zen" }
+        return s
+    }
+
+    @ViewBuilder private var mainAction: some View {
+        switch item.status.state {
+        case .stopped, .crashed:
+            Button { model.start(name) } label: { Label("Start", systemImage: "play.fill") }
+                .buttonStyle(.glassProminent)
+                .keyboardShortcut(.defaultAction)
+        case .starting, .stopping:
+            ProgressView().controlSize(.small)
+        case .running, .paused:
+            Button { model.showDisplay(name) } label: { Label("Show Display", systemImage: "display") }
+                .buttonStyle(.glass)
+                .disabled(item.status.owner == nil)
+        }
     }
 }
 
-/// The primary controls. One glass container, so the buttons merge and
-/// morph as the VM changes state.
-private struct ControlCluster: View {
+/// The toolbar's "…" menu: everything the header used to show as buttons.
+private struct ActionsMenu: View {
     @Environment(AppModel.self) private var model
     var item: AppModel.Item
-    @Namespace private var glass
 
     private var name: String { item.id }
-    private var busy: Bool { model.busy.contains(name) }
 
     var body: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                switch item.status.state {
-                case .stopped, .crashed:
-                    Button { model.start(name) } label: {
-                        Label("Start", systemImage: "play.fill").frame(minWidth: 70)
-                    }
-                    .buttonStyle(.glassProminent)
-                    .glassEffectID("primary", in: glass)
-                    .keyboardShortcut(.defaultAction)
-                    Menu {
-                        Button("Start in Firmware Setup", systemImage: "cpu") { model.start(name, keys: .firmwareSetup) }
-                        Button("Start from Installer Media", systemImage: "opticaldisc") { model.start(name, keys: .cdPrompt) }
-                            .disabled(item.config.media.isEmpty)
-                        Button("Start Paused", systemImage: "pause") { model.start(name, paused: true) }
-                        Divider()
-                        Button("Start in QEMU Window", systemImage: "macwindow") { model.start(name, qemuWindow: true) }
-                            .help("QEMU's own window instead of the Seemless window (troubleshooting)")
-                    } label: {
-                        Image(systemName: "chevron.down")
-                    }
-                    .menuIndicator(.hidden)
-                    .buttonStyle(.glass)
-                    .glassEffectID("options", in: glass)
-                    .help("Start options")
-                case .starting, .stopping:
-                    ProgressView().controlSize(.small)
-                        .padding(.horizontal, 14).padding(.vertical, 6)
-                        .glassEffect(.regular, in: .capsule)
-                        .glassEffectID("primary", in: glass)
-                    Button("Force Off", systemImage: "power") { model.shutDown(name, force: true) }
-                        .buttonStyle(.glass)
-                        .glassEffectID("options", in: glass)
-                case .running, .paused:
-                    Button { model.showDisplay(name) } label: {
-                        Label("Show Display", systemImage: "display")
-                    }
-                    .buttonStyle(.glassProminent)
-                    .glassEffectID("primary", in: glass)
-                    .disabled(item.status.owner == nil)
-                    Button {
-                        item.status.state == .paused ? model.resume(name) : model.pause(name)
-                    } label: {
-                        Image(systemName: item.status.state == .paused ? "play.fill" : "pause.fill")
-                            .contentTransition(.symbolEffect(.replace))
-                    }
-                    .buttonStyle(.glass)
-                    .glassEffectID("pause", in: glass)
-                    .help(item.status.state == .paused ? "Resume" : "Pause")
-                    Button { model.takeScreenshot(name) } label: {
-                        Image(systemName: "camera")
-                    }
-                    .buttonStyle(.glass)
-                    .glassEffectID("screenshot", in: glass)
-                    .help("Take Screenshot")
-                    Menu {
-                        Button("Shut Down", systemImage: "power") { model.shutDown(name) }
-                            .disabled(item.status.state == .paused)
-                        Button("Restart", systemImage: "arrow.clockwise") { model.restart(name) }
-                        Divider()
-                        Button("Force Power Off", systemImage: "bolt.slash", role: .destructive) {
-                            model.shutDown(name, force: true)
-                        }
-                    } label: {
-                        Image(systemName: "power")
-                    }
-                    .menuIndicator(.hidden)
-                    .buttonStyle(.glass)
-                    .glassEffectID("options", in: glass)
-                    .help("Shut Down, Restart, Force Off")
+        Menu {
+            switch item.status.state {
+            case .stopped, .crashed:
+                Button("Start", systemImage: "play.fill") { model.start(name) }
+                Button("Start in Firmware Setup", systemImage: "cpu") { model.start(name, keys: .firmwareSetup) }
+                Button("Start from Installer Media", systemImage: "opticaldisc") { model.start(name, keys: .cdPrompt) }
+                    .disabled(item.config.media.isEmpty)
+                Button("Start Paused", systemImage: "pause") { model.start(name, paused: true) }
+                Button("Start in QEMU Window", systemImage: "macwindow") { model.start(name, qemuWindow: true) }
+            case .starting, .stopping:
+                Button("Force Power Off", systemImage: "bolt.slash", role: .destructive) { model.shutDown(name, force: true) }
+            case .running, .paused:
+                if model.isInZen(name) {
+                    Button("Exit Zen", systemImage: "rectangle.on.rectangle.slash") { model.exitZen(name) }
+                } else {
+                    Button("Enter Zen", systemImage: "macwindow.on.rectangle") { model.enterZen(name) }
+                        .disabled(item.status.state != .running)
                 }
+                Button("Show Display", systemImage: "display") { model.showDisplay(name) }
+                    .disabled(item.status.owner == nil)
+                Divider()
+                if item.status.state == .paused {
+                    Button("Resume", systemImage: "play.fill") { model.resume(name) }
+                } else {
+                    Button("Pause", systemImage: "pause.fill") { model.pause(name) }
+                }
+                Button("Take Screenshot", systemImage: "camera") { model.takeScreenshot(name) }
+                Divider()
+                Button("Shut Down", systemImage: "power") { model.shutDown(name) }
+                    .disabled(item.status.state == .paused)
+                Button("Restart", systemImage: "arrow.clockwise") { model.restart(name) }
+                Button("Force Power Off", systemImage: "bolt.slash", role: .destructive) { model.shutDown(name, force: true) }
             }
-            .controlSize(.large)
-            .disabled(busy)
-            .animation(.smooth, value: item.status.state)
+        } label: {
+            Label("Actions", systemImage: "ellipsis.circle")
         }
+        .menuIndicator(.hidden)
+        .disabled(model.busy.contains(name))
+        .help("Start, Zen, pause, screenshot, shut down")
+    }
+}
+
+/// The Info popover: what the page no longer shows.
+private struct InfoPanel: View {
+    @Environment(AppModel.self) private var model
+    var item: AppModel.Item
+    var edit: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 9) {
+                    InfoRow("State", item.status.state.label)
+                    if let since = item.status.startedAt, item.status.isActive {
+                        InfoRow("Running since", since.formatted(date: .abbreviated, time: .shortened))
+                    }
+                    if item.status.owner == .elsewhere {
+                        InfoRow("Started by", "Terminal (seemlessctl)")
+                    }
+                    if item.config.isQuarantined { InfoRow("Quarantine", "On") }
+                    let agent = model.programsState(item.id).agentVersion
+                    if !agent.isEmpty { InfoRow("Guest agent", agent) }
+                }
+                .padding(.horizontal, SectionMetrics.padding)
+                HardwareSection(item: item, edit: edit)
+                BootSection(item: item, edit: edit)
+                MediaSection(item: item)
+                SnapshotSection(item: item)
+                FilesSection(item: item)
+            }
+            .padding(16)
+        }
+        .frame(width: 520)
+        .frame(minHeight: 320, idealHeight: 640, maxHeight: 760)
     }
 }
 
@@ -227,7 +251,9 @@ private struct HardwareSection: View {
                         .tint(.accentColor)
                 }
                 InfoRow("Graphics", Format.graphics(c.graphicsBackend)
-                        + (c.graphicsBackend == .dxmt ? " · D3D12 on \(Format.d3d12Submission(c.d3d12Submission))" : ""))
+                        + (c.graphicsBackend != .dxmt ? ""
+                           : c.d3d12Implementation == .dxmt ? " · D3D12 on \(Format.d3d12Submission(c.d3d12Submission))"
+                           : " · D3D12 via vkd3d-proton"))
                 InfoRow("Network") {
                     Text(c.isQuarantined && !c.allows(.network)
                          ? "Off (quarantined)"

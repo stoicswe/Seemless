@@ -165,4 +165,14 @@ import Testing
         #expect(fromArgs.driversURL?.host == "127.0.0.1")
         #expect(fromArgs.logDisplaySizeRequests)
     }
+
+    @Test func virtioDriversURLFromArgumentOrSetting() {
+        let a = AppLaunchArguments.parse(["--virtio-drivers-url", "http://127.0.0.1:8766/v.rpm"])
+        #expect(a.virtioDriversURL?.absoluteString == "http://127.0.0.1:8766/v.rpm")
+        #expect(AppLaunchArguments.parse(["--virtio-drivers-url", "file:///etc/passwd"]).virtioDriversURL == nil)
+        let p = AppPreferences(virtioDriversURL: "https://set.test/v.rpm")
+        #expect(AppLocations.resolve(preferences: p, launch: AppLaunchArguments.parse([])).virtioDriversURL?.host == "set.test")
+        #expect(AppLocations.resolve(preferences: p, launch: a).virtioDriversURL?.host == "127.0.0.1")
+        #expect(AppPreferences(virtioDriversURL: "nope").problems == ["virtio-win download URL must be an http(s) URL"])
+    }
 }

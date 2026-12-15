@@ -12,6 +12,8 @@ import SeemlessKit
 final class ZenReturnWatcher {
     let vm: String
     var onProgramOpened: ((ZenReturnWatcher) -> Void)?
+    /// Toast events for the app's notification bridge (notifications.v1).
+    var onNotificationEvent: ((Seemless_V1_Envelope.OneOf_Body) -> Void)?
     private(set) var closed: Task<Void, Never>?
     let agent: AgentClient
     // Bounds only clamp rectangles; "is a program open" does not depend on them.
@@ -26,7 +28,8 @@ final class ZenReturnWatcher {
     static func start(vm: String, agentSocket: URL) async throws -> ZenReturnWatcher {
         let agent = try await AgentClient.connect(
             socket: agentSocket,
-            options: AgentClient.Options(capabilities: [AgentHandshake.Capability.core, AgentHandshake.Capability.windows]),
+            options: AgentClient.Options(capabilities: [AgentHandshake.Capability.core, AgentHandshake.Capability.windows,
+                                                        AgentHandshake.Capability.notifications]),
             connectTimeout: .seconds(3))
         return ZenReturnWatcher(vm: vm, agent: agent)
     }
@@ -51,6 +54,12 @@ final class ZenReturnWatcher {
 
     private func handle(_ body: Seemless_V1_Envelope.OneOf_Body) {
         guard !stopped else { return }
+        switch body {
+        case .notification, .notificationRemoved:
+            onNotificationEvent?(body)
+            return
+        default: break
+        }
         _ = model.apply(body)
         guard case .checkAfter(let delay) = watch.update(hasOpenWindows: model.hasOpenAppWindows, now: now) else { return }
         check?.cancel()

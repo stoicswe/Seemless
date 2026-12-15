@@ -99,9 +99,12 @@ import Testing
         cfg.graphicsBackend = .d3dmetal
         #expect(command(config: cfg).environment["NPT_BACKEND"] == "d3dmetal")
         #expect(command().environment["ANGLE_DEFAULT_PLATFORM"] == "metal")
-        #expect(command().environment["NPT_D3D12_LIBRARY_PATH"] == "/p/lib/libvkd3d-proton-d3d12.dylib")
+        // D3c (WP7.10): DXMT's umbrella for D3D11, DXGI and D3D12 by default.
+        #expect(command().environment["NPT_D3D12_LIBRARY_PATH"] == "/p/lib/libdxmt-native.dylib")
+        #expect(command().environment["NPT_D3D11_LIBRARY_PATH"] == "/p/lib/libdxmt-native.dylib")
+        #expect(command().environment["NPT_DXGI_LIBRARY_PATH"] == "/p/lib/libdxmt-native.dylib")
+        #expect(command().environment["VKD3D_SHADER_CACHE_PATH"] == nil)
         #expect(command(config: cfg).environment["NPT_D3D12_LIBRARY_PATH"] == nil)
-        #expect(command().environment["VKD3D_SHADER_CACHE_PATH"]?.hasSuffix("/shader-cache/") == true)
         #expect(command().environment["DYLD_FALLBACK_LIBRARY_PATH"] == "/p/lib:/p/ANGLE.xcarchive/Products/usr/local/lib")
     }
 
@@ -113,6 +116,16 @@ import Testing
         #expect(command(config: cfg).environment["DXMT_D3D12_METAL4"] == "0")
         cfg.graphicsBackend = .d3dmetal
         #expect(command(config: cfg).environment["DXMT_D3D12_METAL4"] == nil)
+    }
+
+    @Test func vkd3dProtonIsThePerVMFallback() {
+        var cfg = VMConfig(cpuCount: 2, memoryMiB: 4096, macAddress: "02:00:00:00:00:01")
+        cfg.d3d12Implementation = .vkd3dProton
+        let env = command(config: cfg).environment
+        #expect(env["NPT_D3D12_LIBRARY_PATH"] == "/p/lib/libvkd3d-proton-d3d12.dylib")
+        #expect(env["NPT_D3D11_LIBRARY_PATH"] == "/p/lib/libdxmt-native.dylib")
+        #expect(env["VKD3D_SHADER_CACHE_PATH"]?.hasSuffix("/shader-cache/") == true)
+        #expect(env["DXMT_D3D12_METAL4"] == nil)
     }
 
     @Test func userEnvironmentNeverReachesTheRenderer() {
@@ -192,8 +205,10 @@ import Testing
         var cfg = VMConfig(cpuCount: 4, memoryMiB: 8192, macAddress: "02:00:00:00:00:01")
         var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(cfg)) as! [String: Any]
         json.removeValue(forKey: "d3d12Submission")
+        json.removeValue(forKey: "d3d12Implementation")
         let old = try JSONDecoder().decode(VMConfig.self, from: JSONSerialization.data(withJSONObject: json))
         #expect(old.d3d12Submission == .metal4)
+        #expect(old.d3d12Implementation == .dxmt)
         cfg.d3d12Submission = .metal3
         #expect(try JSONDecoder().decode(VMConfig.self, from: JSONEncoder().encode(cfg)).d3d12Submission == .metal3)
     }
@@ -223,7 +238,8 @@ import Testing
         #expect(s.qemu.path(percentEncoded: false) == "/A/Seemless.app/Contents/Helpers/qemu-system-aarch64")
         #expect(s.swtpm.path(percentEncoded: false) == "/A/Seemless.app/Contents/Helpers/swtpm")
         #expect(s.firmwareCode.path(percentEncoded: false) == "/A/Seemless.app/Contents/Resources/qemu/edk2-aarch64-code.fd")
-        #expect(s.d3d12Library.path(percentEncoded: false) == "/A/Seemless.app/Contents/Frameworks/libvkd3d-proton-d3d12.dylib")
+        #expect(s.vkd3dLibrary.path(percentEncoded: false) == "/A/Seemless.app/Contents/Frameworks/libvkd3d-proton-d3d12.dylib")
+        #expect(s.dxmtLibrary.path(percentEncoded: false) == "/A/Seemless.app/Contents/Frameworks/libdxmt-native.dylib")
     }
 
     @Test func bundlePassesDataDirAndNoDyldVariables() {

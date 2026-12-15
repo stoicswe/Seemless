@@ -1,34 +1,85 @@
 import CryptoKit
 import Foundation
 
-/// UTM's signed Neptune guest graphics driver (`viogpu3d`: the WDDM KMD plus
-/// the Triton UMD) as a pinned release asset. Owner decision Q13
-/// (2026-12-14, docs/10): the app downloads it on the user's Mac and checks
-/// the SHA-256 before use, so Seemless never redistributes it. The same
-/// pin is the `neptune-drivers` line of `scripts/versions.lock` (a test
-/// checks they match).
+/// A pinned guest driver release the app downloads on the user's Mac and
+/// checks by SHA-256 before use, so Seemless never redistributes it:
+/// - `pinned`: UTM's signed Neptune graphics driver (`viogpu3d`: WDDM KMD,
+///   Triton UMD, Vulkan ICD). Owner decision Q13 (2026-12-14, docs/10).
+/// - `virtioWin`: Fedora's virtio-win RPM, of which only the ARM64 Windows 11
+///   NetKVM (network) and vioserial (agent channel) folders are installed
+///   (owner, 2026-12-14: "Download, like Q13"; the RPM over the ISO).
+/// Each is also a line of `scripts/versions.lock` (`name`; a test checks
+/// they match).
 public struct GuestDriverRelease: Sendable, Equatable {
-    /// Release tag of github.com/utmapp/viogpu-wddm.
+    public enum Format: String, Sendable {
+        /// Unpacked with `ditto -x -k`.
+        case zip
+        /// An RPM (cpio, xz) unpacked with `/usr/bin/tar` (libarchive).
+        /// Its files are hard links whose data sits on the last link, so the
+        /// archive's whole `extractRoot` is unpacked, then only the
+        /// components are kept.
+        case rpm
+    }
+
+    /// One driver folder taken from the archive.
+    public struct Component: Sendable, Equatable {
+        /// Folder inside the archive holding the driver's `.inf`.
+        public var archiveFolder: String
+        /// Folder name under the install directory (`GuestDrivers` subfolder).
+        public var driverFolder: String
+        /// The `.inf` that must be there (lowercase).
+        public var inf: String
+
+        public init(archiveFolder: String, driverFolder: String, inf: String) {
+            self.archiveFolder = archiveFolder
+            self.driverFolder = driverFolder
+            self.inf = inf
+        }
+    }
+
+    /// The `scripts/versions.lock` name; also names the install record.
+    public var name: String
+    /// What the welcome flow calls it.
+    public var title: String
     public var tag: String
     public var url: URL
-    /// SHA-256 of the asset, lowercase hex (GitHub's published digest).
+    /// SHA-256 of the file, lowercase hex.
     public var sha256: String
     public var size: Int64
-    /// Folder inside the zip that holds the driver's `.inf`.
-    public var archiveFolder: String
-    /// Folder name under the install directory (`GuestDrivers` subfolder).
-    public var driverFolder: String
+    public var format: Format
+    public var components: [Component]
+    /// Archive paths unpacked before the components are picked (RPM only).
+    public var extractRoots: [String]
+    /// Files copied from the archive into the install directory as they are
+    /// (licence texts), by archive path → file name.
+    public var extraFiles: [String: String]
+    /// Files left out of the installed folders (debug symbols).
+    public var skippedExtensions: Set<String>
 
-    public init(tag: String, url: URL, sha256: String, size: Int64, archiveFolder: String, driverFolder: String) {
+    public init(name: String, title: String, tag: String, url: URL, sha256: String, size: Int64,
+                format: Format = .zip, components: [Component], extractRoots: [String] = [],
+                extraFiles: [String: String] = [:], skippedExtensions: Set<String> = []) {
+        self.name = name
+        self.title = title
         self.tag = tag
         self.url = url
         self.sha256 = sha256
         self.size = size
-        self.archiveFolder = archiveFolder
-        self.driverFolder = driverFolder
+        self.format = format
+        self.components = components
+        self.extractRoots = extractRoots
+        self.extraFiles = extraFiles
+        self.skippedExtensions = skippedExtensions
     }
 
-    /// v0.6, the release S2 read the signatures of (docs/01 D12). Bump
+    /// A one-folder zip shaped like UTM's release (tests and older callers).
+    public init(tag: String, url: URL, sha256: String, size: Int64, archiveFolder: String, driverFolder: String) {
+        self.init(name: Self.lockName, title: "3D graphics driver", tag: tag, url: url, sha256: sha256, size: size,
+                  components: [Component(archiveFolder: archiveFolder, driverFolder: driverFolder,
+                                         inf: GuestDrivers.graphicsINF)])
+    }
+
+    /// UTM v0.6, the release S2 read the signatures of (docs/01 D12). Bump
     /// deliberately, with scripts/versions.lock.
     public static let pinned = GuestDriverRelease(
         tag: "v0.6",
@@ -38,9 +89,35 @@ public struct GuestDriverRelease: Sendable, Equatable {
         archiveFolder: "drivers/viogpu3d",
         driverFolder: "viogpu3d")
 
-    /// Name of the pin in scripts/versions.lock.
+    /// virtio-win 0.1.302 (Fedora, 2026-08-27), drivers 100.103.104.30200,
+    /// catalogs signed by Microsoft's Windows Hardware Compatibility
+    /// Publisher. Fedora publishes only an MD5 (`66f65c16…`, it matches);
+    /// the SHA-256 was taken from the download on 2026-12-14.
+    public static let virtioWin = GuestDriverRelease(
+        name: "virtio-win",
+        title: "Network and Seemless agent drivers",
+        tag: "0.1.302-1",
+        url: URL(string: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302-1.noarch.rpm")!,
+        sha256: "2f58eea024e0221a873032761dc3ed3262409cd80860b7b27d3d5a0f206616c9",
+        size: 297_008_245,
+        format: .rpm,
+        components: [
+            Component(archiveFolder: "usr/share/virtio-win/drivers/by-driver/NetKVM/w11/ARM64",
+                      driverFolder: "netkvm", inf: "netkvm.inf"),
+            Component(archiveFolder: "usr/share/virtio-win/drivers/by-driver/vioserial/w11/ARM64",
+                      driverFolder: "vioserial", inf: "vioser.inf"),
+        ],
+        extractRoots: ["./usr/share/virtio-win/drivers", "./usr/share/doc/virtio-win/virtio-win_license.txt"],
+        extraFiles: ["usr/share/doc/virtio-win/virtio-win_license.txt": "virtio-win_license.txt"],
+        skippedExtensions: ["pdb"])
+
+    /// Every release a first run downloads, in order.
+    public static let all: [GuestDriverRelease] = [.pinned, .virtioWin]
+
+    /// Name of the Neptune pin in scripts/versions.lock.
     public static let lockName = "neptune-drivers"
     public static let projectURL = URL(string: "https://github.com/utmapp/viogpu-wddm")!
+    public static let virtioWinProjectURL = URL(string: "https://github.com/virtio-win/virtio-win-pkg-scripts")!
 
     /// The same release fetched from another URL (a local fixture server in
     /// tests, the app's Developer settings). The hash still decides.
@@ -52,18 +129,22 @@ public struct GuestDriverRelease: Sendable, Equatable {
 }
 
 /// Where downloaded drivers live: `<root>/guest-drivers`, one subfolder per
-/// driver plus a hidden `.release` record (which `GuestDrivers.infFiles`
-/// skips). `GuestDrivers.locate(supportDirectory:)` looks here.
+/// driver plus a hidden record per release (`.release` for Neptune,
+/// `.release-<name>` for the others; `GuestDrivers.infFiles` skips hidden
+/// files). `GuestDrivers.locate(supportDirectory:)` looks here.
 public struct GuestDriverStore: Sendable, Equatable {
     public var layout: StorageLayout
 
     public init(layout: StorageLayout) { self.layout = layout }
 
     public var directory: URL { layout.root.appending(path: "guest-drivers", directoryHint: .isDirectory) }
-    var recordFile: URL { directory.appending(path: ".release") }
+    func recordFile(_ r: GuestDriverRelease) -> URL {
+        directory.appending(path: r.name == GuestDriverRelease.lockName ? ".release" : ".release-\(r.name)")
+    }
+    var recordFile: URL { recordFile(.pinned) }
     /// Partial and finished downloads, before verification.
     var downloads: URL { layout.cache.appending(path: "guest-drivers", directoryHint: .isDirectory) }
-    func partFile(_ r: GuestDriverRelease) -> URL { downloads.appending(path: "\(r.sha256).zip.part") }
+    func partFile(_ r: GuestDriverRelease) -> URL { downloads.appending(path: "\(r.sha256).\(r.format.rawValue).part") }
 
     /// What was installed, as written after a verified install.
     public struct Record: Codable, Sendable, Equatable {
@@ -73,24 +154,31 @@ public struct GuestDriverStore: Sendable, Equatable {
         public var installed: Date
     }
 
-    public var record: Record? {
-        guard let data = try? Data(contentsOf: recordFile) else { return nil }
+    public func record(_ release: GuestDriverRelease) -> Record? {
+        guard let data = try? Data(contentsOf: recordFile(release)) else { return nil }
         let d = JSONDecoder()
         d.dateDecodingStrategy = .iso8601
         return try? d.decode(Record.self, from: data)
     }
 
-    /// The installed drivers when they are exactly `release` (by hash) and
-    /// hold the graphics INF; nil otherwise.
+    public var record: Record? { record(.pinned) }
+
+    /// The store's drivers when `release` (by hash) is installed and every
+    /// one of its components holds its INF; nil otherwise.
     public func installed(_ release: GuestDriverRelease = .pinned) -> GuestDrivers? {
-        guard record?.sha256 == release.sha256 else { return nil }
-        let d = GuestDrivers(root: directory)
-        return d.hasGraphicsDriver ? d : nil
+        guard record(release)?.sha256 == release.sha256 else { return nil }
+        let fm = FileManager.default
+        for c in release.components {
+            let inf = directory.appending(path: c.driverFolder).appending(path: c.inf)
+            guard fm.fileExists(atPath: inf.path(percentEncoded: false)) else { return nil }
+        }
+        return GuestDrivers(root: directory)
     }
 
-    /// True when the first run should download: nothing was found, or what
-    /// was found is this store holding another release. Drivers found
-    /// elsewhere (an explicit `--guest-drivers` folder, a developer's `build/`) win.
+    /// True when the first run should download `release`: no drivers were
+    /// found, or what was found is this store without this release. Drivers
+    /// found elsewhere (an explicit `--guest-drivers` folder, a developer's
+    /// `build/`) win.
     public func needsDownload(found: GuestDrivers?, release: GuestDriverRelease = .pinned) -> Bool {
         guard let found else { return true }
         guard found.root.standardizedFileURL.path == directory.standardizedFileURL.path else { return false }
@@ -120,7 +208,7 @@ public enum GuestDriverDownloadError: Error, Equatable, CustomStringConvertible 
     public var description: String {
         switch self {
         case .offline(let host, let reason):
-            "Seemless could not reach \(host) to download the graphics driver (\(reason)). Check that this Mac is online, then try again."
+            "Seemless could not reach \(host) to download the Windows drivers (\(reason)). Check that this Mac is online, then try again."
         case .http(let status):
             "The driver download failed: the server answered HTTP \(status)."
         case .tooLarge(let expected):
@@ -128,11 +216,11 @@ public enum GuestDriverDownloadError: Error, Equatable, CustomStringConvertible 
         case .sizeMismatch(let expected, let got):
             "The driver download ended early (\(got) of \(expected) bytes). Try again."
         case .hashMismatch(let expected, let got):
-            "The downloaded driver is not the pinned release (SHA-256 \(got), expected \(expected)), so it was discarded and not used."
+            "The downloaded drivers are not the pinned release (SHA-256 \(got), expected \(expected)), so the file was discarded and not used."
         case .badArchive(let why):
-            "The driver archive could not be unpacked: \(why)."
+            "The driver archive could not be used: \(why)."
         case .io(let why):
-            "The driver could not be saved: \(why)."
+            "The drivers could not be saved: \(why)."
         }
     }
 
@@ -226,7 +314,8 @@ public struct GuestDriverInstaller: Sendable {
     // MARK: Install
 
     /// Unpacks a verified archive into a scratch folder, checks it holds
-    /// the driver and only regular files and folders, then swaps it in.
+    /// every component and only regular files and folders, then swaps the
+    /// components in.
     func installVerified(archive: URL) throws -> GuestDrivers {
         let fm = FileManager.default
         let scratch = store.downloads.appending(path: "unpack-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -235,14 +324,24 @@ public struct GuestDriverInstaller: Sendable {
             try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
         } catch { throw GuestDriverDownloadError.io(error.localizedDescription) }
 
-        let ditto = Process()
-        ditto.executableURL = URL(filePath: "/usr/bin/ditto")
-        ditto.arguments = ["-x", "-k", archive.path(percentEncoded: false), scratch.path(percentEncoded: false)]
-        ditto.standardOutput = FileHandle.nullDevice
-        ditto.standardError = FileHandle.nullDevice
-        do { try ditto.run() } catch { throw GuestDriverDownloadError.badArchive(error.localizedDescription) }
-        ditto.waitUntilExit()
-        guard ditto.terminationStatus == 0 else { throw GuestDriverDownloadError.badArchive("ditto exited \(ditto.terminationStatus)") }
+        let tool = Process()
+        switch release.format {
+        case .zip:
+            tool.executableURL = URL(filePath: "/usr/bin/ditto")
+            tool.arguments = ["-x", "-k", archive.path(percentEncoded: false), scratch.path(percentEncoded: false)]
+        case .rpm:
+            // libarchive refuses absolute paths and `..` by default.
+            tool.executableURL = URL(filePath: "/usr/bin/tar")
+            tool.arguments = ["-x", "-f", archive.path(percentEncoded: false), "-C", scratch.path(percentEncoded: false)]
+                + release.extractRoots
+        }
+        tool.standardOutput = FileHandle.nullDevice
+        tool.standardError = FileHandle.nullDevice
+        do { try tool.run() } catch { throw GuestDriverDownloadError.badArchive(error.localizedDescription) }
+        tool.waitUntilExit()
+        guard tool.terminationStatus == 0 else {
+            throw GuestDriverDownloadError.badArchive("\(tool.executableURL?.lastPathComponent ?? "unpacking") exited \(tool.terminationStatus)")
+        }
 
         if let e = fm.enumerator(at: scratch, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey]) {
             for case let url as URL in e {
@@ -252,27 +351,45 @@ public struct GuestDriverInstaller: Sendable {
                 }
             }
         }
-        let source = scratch.appending(path: release.archiveFolder, directoryHint: .isDirectory)
-        guard fm.fileExists(atPath: source.appending(path: GuestDrivers.graphicsINF).path(percentEncoded: false)) else {
-            throw GuestDriverDownloadError.badArchive("\(release.archiveFolder)/\(GuestDrivers.graphicsINF) is missing")
+        for c in release.components {
+            let inf = scratch.appending(path: c.archiveFolder).appending(path: c.inf)
+            guard fm.fileExists(atPath: inf.path(percentEncoded: false)) else {
+                throw GuestDriverDownloadError.badArchive("\(c.archiveFolder)/\(c.inf) is missing")
+            }
+        }
+        for path in release.extraFiles.keys where !fm.fileExists(atPath: scratch.appending(path: path).path(percentEncoded: false)) {
+            throw GuestDriverDownloadError.badArchive("\(path) is missing")
         }
 
         let dir = store.directory
-        let dest = dir.appending(path: release.driverFolder, directoryHint: .isDirectory)
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? fm.removeItem(at: store.recordFile)
-            if fm.fileExists(atPath: dest.path(percentEncoded: false)) { try fm.removeItem(at: dest) }
-            try fm.moveItem(at: source, to: dest)
+            try? fm.removeItem(at: store.recordFile(release))
+            for c in release.components {
+                let source = scratch.appending(path: c.archiveFolder, directoryHint: .isDirectory)
+                if !release.skippedExtensions.isEmpty, let e = fm.enumerator(at: source, includingPropertiesForKeys: nil) {
+                    for case let url as URL in e where release.skippedExtensions.contains(url.pathExtension.lowercased()) {
+                        try fm.removeItem(at: url)
+                    }
+                }
+                let dest = dir.appending(path: c.driverFolder, directoryHint: .isDirectory)
+                if fm.fileExists(atPath: dest.path(percentEncoded: false)) { try fm.removeItem(at: dest) }
+                try fm.moveItem(at: source, to: dest)
+            }
+            for (path, name) in release.extraFiles {
+                let dest = dir.appending(path: name)
+                if fm.fileExists(atPath: dest.path(percentEncoded: false)) { try fm.removeItem(at: dest) }
+                try fm.moveItem(at: scratch.appending(path: path), to: dest)
+            }
             let record = GuestDriverStore.Record(tag: release.tag, sha256: release.sha256,
                                                  url: release.url.absoluteString, installed: Date())
             let enc = JSONEncoder()
             enc.dateEncodingStrategy = .iso8601
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try enc.encode(record).write(to: store.recordFile, options: .atomic)
+            try enc.encode(record).write(to: store.recordFile(release), options: .atomic)
         } catch { throw GuestDriverDownloadError.io(error.localizedDescription) }
         guard let installed = store.installed(release) else {
-            throw GuestDriverDownloadError.badArchive("the installed folder has no \(GuestDrivers.graphicsINF)")
+            throw GuestDriverDownloadError.badArchive("the installed folders are incomplete")
         }
         return installed
     }

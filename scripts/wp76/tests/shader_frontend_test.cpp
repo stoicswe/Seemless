@@ -88,18 +88,25 @@ report(const MetalShaderConverterProbe &p) {
 
 static void
 default_probe() {
-  report(ProbeMetalShaderConverter());
-  CHECK(SelectedDXILFrontend() == DXILFrontend::Airconv, "front end must be airconv");
-  CHECK(HighestDXILShaderModel() == 0x61, "airconv reports SM 6.1");
+  auto &p = ProbeMetalShaderConverter();
+  report(p);
+  /* WP7.10b part 2: a usable converter is the DXIL front end, at SM 6.6;
+   * without one, airconv at SM 6.1. */
+  if (p.loaded) {
+    CHECK(SelectedDXILFrontend() == DXILFrontend::MetalShaderConverter, "front end must be the converter");
+    CHECK(HighestDXILShaderModel() == 0x66, "the converter reports SM 6.6");
+  } else {
+    CHECK(SelectedDXILFrontend() == DXILFrontend::Airconv, "front end must be airconv");
+    CHECK(HighestDXILShaderModel() == 0x61, "airconv reports SM 6.1");
+  }
 }
 
 static void
 probe(const char *expect, const char *path) {
+  /* Probes one candidate only; the process-wide selection is the default
+   * case's business. */
   auto p = ProbeMetalShaderConverterAt({path});
-  auto frontend = SelectedDXILFrontend();
   report(p);
-  // Whatever happens, DXIL stays on airconv until the compile path exists.
-  CHECK(frontend == DXILFrontend::Airconv, "front end must be airconv");
   std::string e = expect;
   if (e == "airconv-found")
     CHECK(p.loaded && p.missing.empty(), "expected a usable converter");

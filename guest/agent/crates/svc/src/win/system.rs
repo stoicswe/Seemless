@@ -78,7 +78,7 @@ pub fn spawn_poller(tx: Sender<Event>) -> std::io::Result<()> {
 
 /// Turns on one of this process's privileges (LocalSystem holds them
 /// disabled), e.g. "SeShutdownPrivilege".
-fn enable_privilege(name: &str) -> Result<(), String> {
+pub(crate) fn enable_privilege(name: &str) -> Result<(), String> {
     let mut token: HANDLE = null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) } == 0 {
         return Err(format!("OpenProcessToken failed ({})", unsafe { GetLastError() }));

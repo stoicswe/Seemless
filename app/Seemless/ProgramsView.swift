@@ -1,13 +1,15 @@
 import SeemlessKit
 import SwiftUI
 
-/// The VM page's Programs grid: the Windows programs installed in the guest
-/// with their icons; a click starts one, in Zen as its own Mac app
-/// (docs/05 "Programs view").
-struct ProgramsSection: View {
+/// The VM page's content: the Windows programs installed in the guest, as
+/// a plain grid of icons and names (no card around it); a click starts one,
+/// in Zen as its own Mac app (docs/05 "Programs view"). Search lives in the
+/// window toolbar (`.searchable`), the filter and sort in
+/// `ProgramFilterMenu` beside it.
+struct ProgramsGrid: View {
     @Environment(AppModel.self) private var model
     var item: AppModel.Item
-    @State private var query = ""
+    var query: String
 
     private var name: String { item.id }
     private var running: Bool { item.status.state == .running }
@@ -15,54 +17,44 @@ struct ProgramsSection: View {
 
     var body: some View {
         let state = model.programsState(name)
-        GlassSection("Programs", symbol: "square.grid.3x3.fill") {
-            if running && !agentOff {
-                HStack(spacing: 8) {
-                    TextField("Search", text: $query, prompt: Text("Search programs"))
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 180)
-                    Button("Reload", systemImage: "arrow.clockwise") { model.loadPrograms(name) }
-                        .labelStyle(.iconOnly)
-                        .disabled(state.phase == .loading)
-                        .help("Read the program list from Windows again")
-                }
-            }
-        } content: {
-            VStack(alignment: .leading, spacing: 14) {
-                if running && !agentOff { chips(state) }
-                content(state)
-            }
+        VStack(alignment: .leading, spacing: 14) {
+            if running && !agentOff && !state.programs.isEmpty { title(state) }
+            content(state)
         }
-        // Load when the VM is running; retry while the agent isn't there yet.
-        .task(id: running) {
+        // Load when the VM runs, again when Zen connects or leaves (the
+        // agent connection changes), and retry until the agent answers.
+        .task(id: "\(running) \(model.isInZen(name))") {
             guard running, !agentOff else { return }
+            model.loadPrograms(name)
             while !Task.isCancelled {
-                let phase = model.programsState(name).phase
-                if phase == .idle || (phase != .loaded && phase != .loading) { model.loadPrograms(name) }
-                if model.programsState(name).phase == .loaded { return }
-                try? await Task.sleep(for: .seconds(10))
+                try? await Task.sleep(for: .seconds(2))
+                switch model.programsState(name).phase {
+                case .loaded:
+                    model.runOpenProgram(name)
+                    return
+                case .failed:
+                    try? await Task.sleep(for: .seconds(8))
+                    model.loadPrograms(name)
+                default:
+                    continue
+                }
             }
         }
     }
 
-    // MARK: Chips (mode, counts, agent)
-
-    @ViewBuilder private func chips(_ state: ProgramsState) -> some View {
-        let zen = model.isInZen(name)
-        let hosts = model.displayPreferences(name).zenAppHosts
-        HStack(spacing: 8) {
-            Chip(symbol: zen ? "macwindow.on.rectangle" : "display",
-                 text: zen ? (hosts ? "Zen · separate Mac apps" : "Zen") : "Opens in Zen",
-                 tint: zen ? .accentColor : nil)
-                .help(zen ? "Programs open as their own Mac windows."
-                          : "Opening a program switches this VM to Zen, where each program is its own Mac app.")
-            if state.phase == .loaded {
-                Chip(symbol: "square.grid.2x2", text: "\(state.programs.count) programs")
-                let store = state.programs.filter(\.isStoreApp).count
-                if store > 0 { Chip(symbol: "bag", text: "\(store) Store apps") }
-            }
-            if !state.agentVersion.isEmpty {
-                Chip(symbol: "cpu", text: "Agent \(state.agentVersion)")
+    /// "Programs", then subtle counts: "21 of 47".
+    private func title(_ state: ProgramsState) -> some View {
+        let prefs = model.programPreferences(name)
+        let shown = GuestPrograms.view(state.programs, filter: prefs.filter, sort: prefs.sort, query: query, usage: prefs.usage)
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(prefs.filter == .apps ? "Programs" : prefs.filter.title)
+                .font(.title3.weight(.semibold))
+            Text(query.isEmpty ? "\(shown.count) of \(state.programs.count)" : "\(shown.count) found")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            if state.phase == .loading {
+                ProgressView().controlSize(.mini)
             }
             Spacer(minLength: 0)
         }
@@ -75,38 +67,42 @@ struct ProgramsSection: View {
             Placeholder(symbol: "lock.shield", title: "Guest agent is off",
                         message: "This VM is quarantined with its guest agent off. Turn it on in Settings ▸ Quarantine to list and open programs.")
         } else if !running {
-            Placeholder(symbol: "power", title: "“\(item.config.name)” is not running",
-                        message: "Start the VM to see its Windows programs. Opening one shows it as its own Mac app.") {
-                if item.status.state == .stopped || item.status.state.crashReason != nil {
-                    Button("Start", systemImage: "play.fill") { model.start(name) }
-                        .buttonStyle(.glassProminent)
-                }
+            Placeholder(symbol: "square.grid.3x3", title: "Programs",
+                        message: item.status.state == .paused ? "Resume the VM to open its programs."
+                            : "Start the VM to see its Windows programs. Opening one shows it as its own Mac app.")
+        } else if state.programs.isEmpty && (state.phase == .idle || state.phase == .loading) {
+            Placeholder(symbol: "hourglass", title: "Reading programs…",
+                        message: "Asking Windows for its Start menu and Store apps.") {
+                ProgressView().controlSize(.small)
+            }
+        } else if case .failed(let why) = state.phase, state.programs.isEmpty {
+            Placeholder(symbol: "exclamationmark.triangle", title: "Can’t list programs yet", message: why) {
+                Button("Try Again") { model.loadPrograms(name) }
+                    .buttonStyle(.glass)
             }
         } else {
-            if state.programs.isEmpty && (state.phase == .idle || state.phase == .loading) {
-                Placeholder(symbol: "hourglass", title: "Reading programs…",
-                            message: "Asking Windows for its Start menu and Store apps.") {
-                    ProgressView().controlSize(.small)
-                }
-            } else if case .failed(let why) = state.phase, state.programs.isEmpty {
-                Placeholder(symbol: "exclamationmark.triangle", title: "Can’t list programs yet", message: why) {
-                    Button("Try Again", systemImage: "arrow.clockwise") { model.loadPrograms(name) }
-                        .buttonStyle(.glass)
-                }
-            } else {
-                grid(state)
-            }
+            grid(state)
         }
     }
 
     @ViewBuilder private func grid(_ state: ProgramsState) -> some View {
-        let shown = GuestPrograms.filter(state.programs, query: query)
+        let prefs = model.programPreferences(name)
+        let shown = GuestPrograms.view(state.programs, filter: prefs.filter, sort: prefs.sort, query: query, usage: prefs.usage)
         if shown.isEmpty {
-            Placeholder(symbol: "magnifyingglass", title: state.programs.isEmpty ? "No programs" : "No programs match “\(query)”",
-                        message: state.programs.isEmpty ? "Windows reported no programs." : "Try another name.")
+            let empty = query.isEmpty
+            Placeholder(symbol: empty && prefs.filter == .recent ? "clock" : "magnifyingglass",
+                        title: empty ? (prefs.filter == .recent ? "Nothing opened yet" : "No \(prefs.filter.title.lowercased())")
+                                     : "No results for “\(query)”",
+                        message: empty && prefs.filter == .recent ? "Programs you open from here show up in Recently Used."
+                                                                  : "Try another filter or search.") {
+                if prefs.filter != .all {
+                    Button("Show All Programs") { model.updateProgramPreferences(name) { $0.filter = .all } }
+                        .buttonStyle(.glass)
+                }
+            }
         } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 112, maximum: 140), spacing: 12, alignment: .top)],
-                      alignment: .leading, spacing: 16) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96, maximum: 120), spacing: 4, alignment: .top)],
+                      alignment: .leading, spacing: 10) {
                 ForEach(shown) { p in
                     ProgramTile(program: p, icon: state.icons[p.iconID],
                                 launching: state.launching == p.key,
@@ -119,7 +115,39 @@ struct ProgramsSection: View {
     }
 }
 
-/// One program: a large rounded icon with its name under it.
+/// The toolbar's filter and sort, with counts (All 47 · Store 15).
+struct ProgramFilterMenu: View {
+    @Environment(AppModel.self) private var model
+    var name: String
+
+    var body: some View {
+        let state = model.programsState(name)
+        let prefs = model.programPreferences(name)
+        let counts = GuestPrograms.counts(state.programs, usage: prefs.usage)
+        Menu {
+            Picker("Show", selection: Binding(get: { prefs.filter },
+                                              set: { f in model.updateProgramPreferences(name) { $0.filter = f } })) {
+                ForEach(ProgramFilter.allCases, id: \.self) { f in
+                    Text(state.programs.isEmpty ? f.title : "\(f.title)  \(counts[f] ?? 0)").tag(f)
+                }
+            }
+            .pickerStyle(.inline)
+            Picker("Sort By", selection: Binding(get: { prefs.sort },
+                                                 set: { v in model.updateProgramPreferences(name) { $0.sort = v } })) {
+                ForEach(ProgramSort.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Label("Filter: \(prefs.filter.title)",
+                  systemImage: prefs.filter == .apps ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+        }
+        .menuIndicator(.hidden)
+        .help("Filter and sort programs (\(prefs.filter.title), by \(prefs.sort.title.lowercased()))")
+    }
+}
+
+/// One program: its icon with no plate, the name under it; a soft
+/// highlight on hover.
 private struct ProgramTile: View {
     var program: GuestProgram
     var icon: NSImage?
@@ -130,66 +158,46 @@ private struct ProgramTile: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 ZStack {
                     if let icon {
                         Image(nsImage: icon)
                             .resizable()
                             .interpolation(.high)
                             .aspectRatio(contentMode: .fit)
-                            .padding(6)
                     } else {
                         Text(program.name.first.map { String($0).uppercased() } ?? "?")
-                            .font(.system(size: 30, weight: .semibold, design: .rounded))
+                            .font(.system(size: 24, weight: .medium, design: .rounded))
                             .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color.accentColor.gradient, in: .rect(cornerRadius: 16))
-                            .padding(6)
+                            .frame(width: 52, height: 52)
+                            .background(Color.secondary.opacity(0.5).gradient, in: .rect(cornerRadius: 12))
                     }
                     if launching {
-                        ProgressView().controlSize(.regular)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(.ultraThinMaterial, in: .rect(cornerRadius: 16))
+                        ProgressView().controlSize(.small)
+                            .padding(6)
+                            .background(.regularMaterial, in: .circle)
                     }
                 }
-                .frame(width: 72, height: 72)
-                .background(.quaternary.opacity(hovering ? 0.8 : 0.35), in: .rect(cornerRadius: 18))
-                .shadow(color: .black.opacity(hovering ? 0.25 : 0.12), radius: hovering ? 8 : 4, y: 2)
-                .scaleEffect(hovering && !disabled ? 1.05 : 1)
+                .frame(width: 60, height: 60)
                 Text(program.name)
-                    .font(.callout.weight(.medium))
+                    .font(.subheadline)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
                     .truncationMode(.tail)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .top)
             }
-            .padding(.vertical, 6)
-            .contentShape(.rect)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(.primary.opacity(hovering && !disabled ? 0.07 : 0), in: .rect(cornerRadius: 10))
+            .contentShape(.rect(cornerRadius: 10))
         }
         .buttonStyle(.plain)
-        .disabled(disabled)
+        .disabled(disabled && !launching)
         .onHover { hovering = $0 }
-        .animation(.smooth(duration: 0.15), value: hovering)
+        .animation(.easeOut(duration: 0.12), value: hovering)
         .help(program.isStoreApp ? "\(program.name) (Store app)" : program.name)
         .accessibilityLabel("Open \(program.name)")
-    }
-}
-
-/// A small capsule like the status badge: symbol and text.
-private struct Chip: View {
-    var symbol: String
-    var text: String
-    var tint: Color? = nil
-
-    var body: some View {
-        Label(text, systemImage: symbol)
-            .font(.caption.weight(.medium))
-            .lineLimit(1)
-            .fixedSize()
-            .foregroundStyle(tint ?? .secondary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .glassEffect(.regular.tint((tint ?? .clear).opacity(0.12)), in: .capsule)
     }
 }
 
@@ -209,8 +217,8 @@ private struct Placeholder<Actions: View>: View {
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: symbol)
-                .font(.system(size: 28))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 30, weight: .light))
+                .foregroundStyle(.tertiary)
             Text(title).font(.headline)
             Text(message)
                 .font(.callout)
@@ -220,6 +228,6 @@ private struct Placeholder<Actions: View>: View {
             actions.padding(.top, 4)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 22)
+        .padding(.vertical, 56)
     }
 }

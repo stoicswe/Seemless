@@ -175,6 +175,15 @@ claims DXIL because the library reports SM ≥ 6.1. 6.1 is the runtime's
 bisected minimum, and airconv meets it honestly. Rungs 1–3 pass in the
 guest, DXBC and DXIL equal to the host reference, with no
 `NPT_CAPSET_CAPS` or shader-model override. Note §8.
+**Apple's converter (WP7.10b part 2, 2026-12-14):** with
+`libmetalirconverter` 4.0.4 installed, DXIL pipelines compile through it
+and the device reports SM 6.6 with 16-bit ops; DXBC stays on airconv. The
+guest ladder passes at SM 6.6 (rung 3 DXIL = host reference, plus a cs_6_6
+16-bit compute check through a descriptor table). Note §10.
+**The app's stack (2026-12-14):** `build-deps.sh dxmt` builds the umbrella,
+and the app uses it for D3D11, DXGI and D3D12. vkd3d-proton stays as the
+per-VM "Direct3D 12" fallback until real titles run (WP7.10f). Releases bundle
+Apple's converter unmodified. Note §11.
 
 1. Driver loads; `D3D12CreateDevice` succeeds; `dxdiag` reports feature level.
 2. Clear a render target and read it back (no presentation).

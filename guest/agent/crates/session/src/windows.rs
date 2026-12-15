@@ -97,6 +97,17 @@ pub trait Desktop: WindowSource {
         let _ = id;
         Err("launching is not available here".into())
     }
+    /// The `Window.app_key` (lowercase exe path) of the program an AUMID
+    /// names, for matching a toast to its program's windows; None when
+    /// unknown.
+    fn program_for_aumid(&mut self, aumid: &str) -> Option<String> {
+        let _ = aumid;
+        None
+    }
+    /// The process starter (`process.v1`); None where there is none.
+    fn spawner(&mut self) -> Option<&mut dyn crate::process::Spawner> {
+        None
+    }
 }
 
 /// `ApplicationFrameWindow`: the frame `ApplicationFrameHost.exe` draws
@@ -333,6 +344,16 @@ impl Windows {
         self.active
     }
 
+    /// The front-most window of a program, by `Window.app_key`.
+    pub fn front_window_of(&self, app_key: &str) -> Option<u64> {
+        self.tracker.front_window_of(app_key)
+    }
+
+    /// Makes a toast sender's icon id resolvable by `GetIcon`; returns it.
+    pub fn note_sender_icon(&mut self, aumid: &str) -> u64 {
+        self.programs.note_sender(aumid)
+    }
+
     /// A host (re)connected: its full state, the baseline for [`Self::refresh`].
     pub fn host_connected(&mut self, desk: &mut dyn Desktop) -> Body {
         self.active = true;
@@ -533,6 +554,12 @@ impl Windows {
     pub fn host_gone(&mut self) {
         self.active = false;
     }
+
+    /// The id as listed in the last `AppList` for an `app_key` the host
+    /// sent back (process.v1 starts only listed programs by key).
+    pub fn listed_program(&self, app_key: &str) -> Option<String> {
+        self.programs.listed(app_key).map(str::to_owned)
+    }
 }
 
 /// `WM_NCHITTEST`'s "ask the window behind me" answer.
@@ -595,6 +622,10 @@ pub mod fake {
         pub icon_png: Result<Vec<u8>, String>,
         /// The Apps folder `programs` returns.
         pub programs: Vec<crate::programs::RawProgram>,
+        /// `program_for_aumid` answers: (AUMID, program key).
+        pub aumid_programs: Vec<(String, String)>,
+        /// The process starter (`process.v1`).
+        pub spawner: crate::process::fake::FakeSpawner,
     }
 
     impl FakeDesktop {
@@ -608,7 +639,7 @@ pub mod fake {
 
         pub fn from_dump(json: &str) -> Self {
             let d = Dump::from_json(json).expect("dump");
-            Self { display: d.display, windows: d.raw_windows(), calls: Vec::new(), hit: 1, fg: 0, grants: ACTIVATION_STEPS.to_vec(), sink: 0x5151, lazy_raise: false, stuck: false, pauses: 0, thread_late: 0, thread_fg: 0, composed: 0, icon_png: Err("no icon".into()), programs: Vec::new() }
+            Self { display: d.display, windows: d.raw_windows(), calls: Vec::new(), hit: 1, fg: 0, grants: ACTIVATION_STEPS.to_vec(), sink: 0x5151, lazy_raise: false, stuck: false, pauses: 0, thread_late: 0, thread_fg: 0, composed: 0, icon_png: Err("no icon".into()), programs: Vec::new(), aumid_programs: Vec::new(), spawner: Default::default() }
         }
     }
 
@@ -681,6 +712,12 @@ pub mod fake {
         fn launch(&mut self, id: &str) -> Result<String, String> {
             self.calls.push(format!("launch {id}"));
             Ok("fake".into())
+        }
+        fn program_for_aumid(&mut self, aumid: &str) -> Option<String> {
+            self.aumid_programs.iter().find(|(a, _)| a.eq_ignore_ascii_case(aumid)).map(|(_, k)| k.clone())
+        }
+        fn spawner(&mut self) -> Option<&mut dyn crate::process::Spawner> {
+            Some(&mut self.spawner)
         }
     }
 }

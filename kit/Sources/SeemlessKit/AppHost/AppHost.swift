@@ -240,13 +240,16 @@ public struct AppHostLaunch: Codable, Sendable, Equatable {
     public var zenStats: Bool
     /// Dock-minimise test delay in seconds (`DeveloperSettings.appHostMinimizeTest`).
     public var minimizeTest: Double?
+    /// Zen bench sample folder (the main app's `--zen-bench-out`).
+    public var zenBenchOut: String?
 
     public init(vm: String, appKey: String, runDirectory: String, agentSocket: String, qmpSocket: String,
-                pointsPerPixel: Double, activate: Bool, parentPID: Int32, zenStats: Bool = false, minimizeTest: Double? = nil) {
+                pointsPerPixel: Double, activate: Bool, parentPID: Int32, zenStats: Bool = false, minimizeTest: Double? = nil,
+                zenBenchOut: String? = nil) {
         self.vm = vm; self.appKey = appKey; self.runDirectory = runDirectory
         self.agentSocket = agentSocket; self.qmpSocket = qmpSocket
         self.pointsPerPixel = pointsPerPixel; self.activate = activate; self.parentPID = parentPID
-        self.zenStats = zenStats; self.minimizeTest = minimizeTest
+        self.zenStats = zenStats; self.minimizeTest = minimizeTest; self.zenBenchOut = zenBenchOut
     }
 
     public var arguments: [String] {
@@ -261,7 +264,7 @@ public struct AppHostLaunch: Codable, Sendable, Equatable {
         do { launch = try JSONDecoder().decode(AppHostLaunch.self, from: Data(arguments[i + 1].utf8)) } catch {
             throw AppHostError.badLaunch("\(error)")
         }
-        for p in [launch.runDirectory, launch.agentSocket, launch.qmpSocket] where !p.hasPrefix("/") {
+        for p in [launch.runDirectory, launch.agentSocket, launch.qmpSocket] + [launch.zenBenchOut].compactMap({ $0 }) where !p.hasPrefix("/") {
             throw AppHostError.badLaunch("not an absolute path: \(p)")
         }
         for p in [launch.agentSocket, launch.qmpSocket] where p.utf8.count > StorageLayout.maxSocketPathBytes {

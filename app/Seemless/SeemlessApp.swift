@@ -52,7 +52,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
-        NSApp.activate()
+        // Started by FineWine's runner: stay in the background (WP6.9).
+        if !AppLaunchArguments.current.runnerBroker { NSApp.activate() }
     }
 
     /// Finder "Open With > Seemless" on .exe/.msi files.
@@ -84,12 +85,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.ownedActiveCount > 0 else { return .terminateNow }
+        guard let model else { return .terminateNow }
+        let launches = model.runnerLaunches.count
+        guard model.ownedActiveCount > 0 || launches > 0 else { return .terminateNow }
         let count = model.ownedActiveCount
         let alert = NSAlert()
-        alert.messageText = count == 1 ? "A virtual machine is running" : "\(count) virtual machines are running"
-        alert.informativeText = "Seemless will ask Windows to shut down and force it off after 30 seconds. Unsaved work in Windows may be lost."
-        alert.addButton(withTitle: "Shut Down and Quit")
+        if count == 0 {
+            alert.messageText = launches == 1 ? "A FineWine program is running" : "\(launches) FineWine programs are running"
+            alert.informativeText = "Seemless will ask Windows to close them. Unsaved work in them may be lost."
+            alert.addButton(withTitle: "Close Programs and Quit")
+        } else {
+            alert.messageText = count == 1 ? "A virtual machine is running" : "\(count) virtual machines are running"
+            alert.informativeText = "Seemless will ask Windows to shut down and force it off after 30 seconds. Unsaved work in Windows may be lost."
+                + (launches > 0 ? " FineWine programs running in it end too." : "")
+            alert.addButton(withTitle: "Shut Down and Quit")
+        }
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
         Task { @MainActor in
@@ -162,6 +172,10 @@ struct VMCommands: Commands {
             // guest screen. Also read when Zen starts.
             Toggle("Use Per-Window Capture in Zen", isOn: Binding(get: { zenPrefs.zenAtlas }, set: { v in
                 var p = zenPrefs; p.zenAtlas = v; model.setDisplayPreferences(name, p)
+            }))
+            // Windows toasts as Mac notifications (notifications.v1); applies at once.
+            Toggle("Show Windows Notifications", isOn: Binding(get: { zenPrefs.notifications }, set: { v in
+                var p = zenPrefs; p.notifications = v; model.setDisplayPreferences(name, p)
             }))
             Button("Show Display") { model.showDisplay(name) }
                 .keyboardShortcut("d", modifiers: [.command, .shift])

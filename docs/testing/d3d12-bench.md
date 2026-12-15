@@ -394,3 +394,61 @@ Compare paths with interleaved runs of the same dylib, toggling only the
 environment variable. After a reboot, wait for Spotlight to finish
 re-indexing: the first runs after this session's reboot ranged 2.97–5.3 ms
 on the same batch.
+
+## WP7.10b part 2: DXIL through Apple's converter (2026-12-14)
+
+Before: patches 0001–0004 (airconv DXIL, SM 6.1), built into
+`build/wp76/prefix-710d`. After: 0001–0005 (Apple's converter 4.0.4, SM 6.6).
+Full tables are in `docs/spikes/WP7.6-d3d12-metal4.md` §10. New reports:
+`docs/bench/2026-12-14-{host,guest}-dxmt-wp710b-msc.json`.
+
+Frames are `0xdaec8345` in every run, and the guest device reports SM 6.6.
+
+Host (8 interleaved runs each):
+- the DXIL batch is 7% faster;
+- DXIL PSO creation is slower (+24% repeat and variant, +46% first),
+  because the converter runs on every PSO and there is no cache yet (WP7.10e);
+- DXBC is unchanged.
+
+Guest:
+- DXIL is the same within noise;
+- the DXBC batch reads +15% with a 19% spread, which is noise from another
+  VM running alongside: the DXBC code paths are untouched.
+
+## The app's stack: vkd3d-proton → DXMT umbrella (2026-12-14)
+
+The same bench on `build/prefix`, before and after `build-deps.sh --force dxmt
+virgl`, using the app's defaults. The guest "before" adds `--capset-caps 0xf7
+--vkd3d-shader-model 6_6` so vkd3d-proton gets DXIL. Frames are `0xdaec8345`
+in every run. Full tables: `docs/spikes/WP7.6-d3d12-metal4.md` §11. Reports:
+`docs/bench/2026-12-14-{host,guest}-app-stack-dxmt.json`.
+
+Host:
+- recording is 3–4× cheaper;
+- the DXIL batch is 19% faster and device creation 87% faster;
+- the DXBC batch is +11% and the frame interval +10% (Metal 4's per-draw
+  cost, WP7.10e);
+- PSO creation is slower (no pipeline cache yet, WP7.10e).
+
+Guest:
+- device creation is 9× faster;
+- the DXIL batch is 13% faster;
+- the DXBC batch is +17% within a 194% spread (another VM ran alongside).
+
+## WP7.10e: pipeline cache (2026-12-14)
+
+Before: the app's stack (`build/prefix`, patches 0001–0005). After: + 0006
+(an in-memory pipeline cache). Host 6 interleaved pairs, guest 3. Full
+tables: `docs/spikes/WP7.6-d3d12-metal4.md` §12. Reports:
+`docs/bench/2026-12-14-{host,guest}-dxmt-wp710e.json`.
+
+Host:
+- `pso_create_repeat` −99% (0.39/0.54 → 0.004/0.006 ms);
+- `pso_create_variant` −91/−94%;
+- everything else unchanged.
+
+Guest: PSO numbers are unchanged, because guest PSO creation is deferred
+(the caveat above).
+
+The cache lives for the renderer process, and the bench starts a fresh one
+each run, so `pso_create_first` stays cold.

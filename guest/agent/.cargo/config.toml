@@ -1,6 +1,15 @@
-# Link the MSVC C runtime statically: a clean Windows has no
-# VCRUNTIME140.dll, so a dynamically linked agent fails to start (WP4.2).
-# With +crt-static the UCRT is linked in too: the exes import only system DLLs.
-# Redistribution terms of the static CRT: docs/10 Q12.
+# Link the runtime statically, so the exes import only Windows' own DLLs
+# (guest/tools/build-agent.sh checks this).
+#
+# gnullvm (published builds, LLVM-MinGW, docs/10 Q12): without +crt-static
+# the exe needs libunwind.dll, which a clean Windows lacks. With it, LLVM
+# libunwind and the mingw-w64 runtime are linked in; the C library comes
+# from the UCRT API sets (api-ms-win-crt-*), part of Windows 10/11.
+[target.aarch64-pc-windows-gnullvm]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# MSVC (optional local cargo-xwin build, build-agent.sh --msvc): a clean
+# Windows has no VCRUNTIME140.dll, so a dynamically linked agent fails to
+# start (WP4.2). Microsoft's static CRT: never in published builds (Q12).
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

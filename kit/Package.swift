@@ -11,6 +11,7 @@ let package = Package(
     products: [
         .library(name: "SeemlessKit", targets: ["SeemlessKit"]),
         .executable(name: "seemlessctl", targets: ["seemlessctl"]),
+        .executable(name: "seemless-finewine-runner", targets: ["seemless-finewine-runner"]),
     ],
     dependencies: [
         // Apache-2.0. Recorded in THIRD_PARTY.md.
@@ -34,9 +35,13 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ]
         ),
+        // The FineWine runner (WP6.9): no argument parser, no UI; the
+        // contract's argv rules are SeemlessKit's `RunnerContract`.
+        .executableTarget(name: "seemless-finewine-runner", dependencies: ["SeemlessKit"]),
         .testTarget(
             name: "SeemlessKitTests",
-            dependencies: ["SeemlessKit", "CSeemlessDisplay", .product(name: "SwiftProtobuf", package: "swift-protobuf")]
+            dependencies: ["SeemlessKit", "CSeemlessDisplay", "seemless-finewine-runner",
+                           .product(name: "SwiftProtobuf", package: "swift-protobuf")]
         ),
     ]
 )

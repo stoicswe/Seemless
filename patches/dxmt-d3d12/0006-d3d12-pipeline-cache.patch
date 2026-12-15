@@ -1,0 +1,711 @@
+d3d12: in-memory pipeline cache
+
+Seemless WP7.10e, on top of 0005 (docs/spikes/WP7.6-d3d12-metal4.md §12).
+
+A process-wide cache (d3d12_pipeline_cache) of:
+- compiled shader functions, keyed by bytecode + root signature + the
+  pipeline state the compile depends on (airconv VS: input layout; airconv
+  PS: render-target formats, dual-source blending, sample mask; Apple's
+  converter: integer-RT mask and sample mask), with their reflection;
+- pixel-shader reflections by bytecode alone, so a variant's colour
+  attachments are known without parsing the shader again;
+- whole render pipeline states, keyed by the zeroed-then-filled
+  WMTRenderPipelineInfo (functions included) and the vertex descriptor;
+- whole compute pipelines, keyed by bytecode + root signature.
+
+A repeated CreateGraphicsPipelineState/CreateComputePipelineState reuses
+the Metal objects; a variant that shares shaders skips airconv or the
+converter. Keys include the MTLDevice. Depth-stencil and rasterizer state
+are still made per PSO. The cache is never destroyed (a static destructor
+at exit() raced the renderer's threads).
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 0a4c6eb..0de0c22 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -18,6 +18,8 @@
+ 
+ #include "d3d12_shader_frontend.hpp"
+ #include "d3d12_msc.hpp"
++#include "d3d12_pipeline_cache.hpp"
++#include <optional>
+ #include <mutex>
+ #include "config/config.hpp"
+ #include "d3d12_device.hpp"
+@@ -512,11 +514,11 @@ public:
+ 
+     HRESULT hr;
+ 
+-    SM50Shader shader_vs, shader_ps;
+     SM50Error sm50_err;
+     auto metal = device_->GetMTLDevice();
+     WMT::Reference<WMT::Error> err;
+     WMT::Reference<WMT::Function> vs_func, ps_func;
++    auto &cache = PipelineCache::instance();
+ 
+     SM50_SHADER_COMMON_DATA common;
+     common.flags = {};
+@@ -524,9 +526,19 @@ public:
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;
+ 
+-    if (pDesc->VS.pShaderBytecode) {
+-      if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)))
+-        return hr;
++    const void *rs_blob = nullptr;
++    size_t rs_size = 0;
++    if (pDesc->pRootSignature)
++      rs_size = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rs_blob);
++
++    if (!pDesc->VS.pShaderBytecode) {
++      ERR("no vertex shader");
++      return E_INVALIDARG;
++    }
++
++    /* Vertex shader: keyed by its bytecode, the root signature and the
++     * input layout (WP7.10e pipeline cache). */
++    {
+       SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
+       data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
+       data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
+@@ -547,42 +559,69 @@ public:
+       data_ia_layout.slot_mask = slot_mask;
+       data_ia_layout.next = &common;
+ 
+-      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+-      rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+-      if (pDesc->pRootSignature) {
+-        rootsig.bytecode_length =
+-            static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
++      PipelineKey key("vs-airconv", metal);
++      key.add(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength).add(rs_blob, rs_size);
++      key.add(elements.data(), elements.size() * sizeof(SM50_IA_INPUT_ELEMENT)).pod(slot_mask);
++      auto vs_key = key.digest();
++      if (auto hit = cache.find_function(vs_key)) {
++        vs_func = hit->function;
++        ref_vs = hit->reflection;
+       } else {
+-        rootsig.bytecode = pDesc->VS.pShaderBytecode;
+-        rootsig.bytecode_length = pDesc->VS.BytecodeLength;
+-      }
+-      rootsig.next = &data_ia_layout;
+-
+-      SM50ShaderBitcode vs_bitcode;
++        SM50Shader shader_vs;
++        if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)))
++          return hr;
++        SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
++        rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
++        if (pDesc->pRootSignature) {
++          rootsig.bytecode = rs_blob;
++          rootsig.bytecode_length = rs_size;
++        } else {
++          rootsig.bytecode = pDesc->VS.pShaderBytecode;
++          rootsig.bytecode_length = pDesc->VS.BytecodeLength;
++        }
++        rootsig.next = &data_ia_layout;
+ 
+-      if (SM50Compile(
+-              shader_vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "vs_main", &vs_bitcode, &sm50_err
+-          )) {
+-        ERR("Failed to compile vs shader: ", SM50GetErrorMessageString(sm50_err));
+-        return E_FAIL;
++        SM50ShaderBitcode vs_bitcode;
++        if (SM50Compile(
++                shader_vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "vs_main", &vs_bitcode, &sm50_err
++            )) {
++          ERR("Failed to compile vs shader: ", SM50GetErrorMessageString(sm50_err));
++          return E_FAIL;
++        }
++        SM50_COMPILED_BITCODE vs_bitcode_compiled;
++        SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
++        auto vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
++        auto vs_lib = metal.newLibrary(vs_data, err);
++        vs_func = vs_lib.newFunction("vs_main");
++        if (vs_func) {
++          auto entry = std::make_shared<CachedShaderFunction>();
++          entry->function = vs_func;
++          entry->reflection = ref_vs;
++          cache.insert_function(vs_key, entry);
++        }
+       }
+-
+-      SM50_COMPILED_BITCODE vs_bitcode_compiled;
+-      SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
+-      auto vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
+-      auto vs_lib = metal.newLibrary(vs_data, err);
+-      vs_func = vs_lib.newFunction("vs_main");
+-    } else {
+-      ERR("no vertex shader");
+-      return E_INVALIDARG;
+     }
+ 
+     WMTRenderPipelineInfo info;
++    memset(&info, 0, sizeof(info)); /* padding too: the struct is part of a cache key */
+     WMT::InitializeRenderPipelineInfo(info);
+ 
++    /* The pixel shader's reflection (render targets it writes) decides the
++     * pipeline's colour attachments; it is cached by bytecode alone so a hit
++     * skips parsing the shader. */
++    std::optional<Sha1Digest> ps_bytes_key;
++    SM50Shader shader_ps;
++    bool ps_parsed = false;
+     if (pDesc->PS.pShaderBytecode) {
+-      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
+-        return hr;
++      ps_bytes_key = PipelineKey("ps-reflection", metal).add(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength).digest();
++      if (auto refl = cache.find_reflection(*ps_bytes_key)) {
++        ref_ps = *refl;
++      } else {
++        if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
++          return hr;
++        ps_parsed = true;
++        cache.insert_reflection(*ps_bytes_key, ref_ps);
++      }
+     }
+ 
+     bool dual_source_blending = false;
+@@ -596,45 +635,58 @@ public:
+       std::string ps_name = "ps_main" + sha1.string().substr(0, 8);
+ 
+       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
++      memset(&data_ps, 0, sizeof(data_ps));
+       data_ps.uint_output_reg_mask = 0; /* UTM D3D11 fields (WP7.10a merge) */
+       data_ps.sint_output_reg_mask = 0;
+       data_ps.dual_source_blending = dual_source_blending;
+       data_ps.disable_depth_output = false;
+       data_ps.unorm_output_reg_mask = 0;
+-      data_ps.uint_output_reg_mask = 0;
+-      data_ps.sint_output_reg_mask = 0;
+       data_ps.sample_mask = pDesc->SampleMask;
+       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
+-      data_ps.next = &common;
+-
+-      memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
+       for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
+         data_ps.pixel_formats[i] = ORIGINAL_FORMAT(info.colors[i].pixel_format);
+       }
+ 
+-      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+-      rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+-      if (pDesc->pRootSignature) {
+-        rootsig.bytecode_length =
+-            static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
++      PipelineKey key("ps-airconv", metal);
++      key.add(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength).add(rs_blob, rs_size);
++      key.pod(data_ps.dual_source_blending).pod(data_ps.sample_mask).pod(data_ps.pixel_formats);
++      auto ps_key = key.digest();
++      if (auto hit = cache.find_function(ps_key)) {
++        ps_func = hit->function;
+       } else {
+-        rootsig.bytecode = pDesc->PS.pShaderBytecode;
+-        rootsig.bytecode_length = pDesc->PS.BytecodeLength;
+-      }
+-      rootsig.next = &data_ps;
+-
+-      SM50ShaderBitcode ps_bitcode;
+-      if (SM50Compile(
+-              shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
+-          )) {
+-        ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
+-        return E_FAIL;
++        if (!ps_parsed && FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
++          return hr;
++        data_ps.next = &common;
++        SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
++        rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
++        if (pDesc->pRootSignature) {
++          rootsig.bytecode = rs_blob;
++          rootsig.bytecode_length = rs_size;
++        } else {
++          rootsig.bytecode = pDesc->PS.pShaderBytecode;
++          rootsig.bytecode_length = pDesc->PS.BytecodeLength;
++        }
++        rootsig.next = &data_ps;
++
++        SM50ShaderBitcode ps_bitcode;
++        if (SM50Compile(
++                shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
++            )) {
++          ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
++          return E_FAIL;
++        }
++        SM50_COMPILED_BITCODE ps_bitcode_compiled;
++        SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
++        auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
++        auto ps_lib = metal.newLibrary(ps_data, err);
++        ps_func = ps_lib.newFunction(ps_name.c_str());
++        if (ps_func) {
++          auto entry = std::make_shared<CachedShaderFunction>();
++          entry->function = ps_func;
++          entry->reflection = ref_ps;
++          cache.insert_function(ps_key, entry);
++        }
+       }
+-      SM50_COMPILED_BITCODE ps_bitcode_compiled;
+-      SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
+-      auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
+-      auto ps_lib = metal.newLibrary(ps_data, err);
+-      ps_func = ps_lib.newFunction(ps_name.c_str());
+     }
+ 
+     // PSO
+@@ -642,11 +694,15 @@ public:
+       info.vertex_function = vs_func.handle;
+       info.fragment_function = ps_func.handle;
+ 
+-      pso = metal.newRenderPipelineState(info, err);
+-
++      auto pso_key = PipelineKey("render", metal).pod(info).digest();
++      pso = cache.find_render(pso_key);
+       if (!pso) {
+-        ERR("Failed to create PSO: ", err.description().getUTF8String());
+-        return E_FAIL;
++        pso = metal.newRenderPipelineState(info, err);
++        if (!pso) {
++          ERR("Failed to create PSO: ", err.description().getUTF8String());
++          return E_FAIL;
++        }
++        cache.insert_render(pso_key, pso);
+       }
+     }
+ 
+@@ -708,24 +764,74 @@ public:
+         options.int_render_target_mask |= 1u << i;
+     }
+ 
+-    msc::CompiledShader vs, ps;
++    /* Converted functions are cached by bytecode, root signature and the
++     * options each stage uses (WP7.10e). */
++    auto metal = device_->GetMTLDevice();
++    auto &cache = PipelineCache::instance();
++    WMT::Reference<WMT::Error> err;
++    WMT::Reference<WMT::Function> vs_func, ps_func;
++    std::vector<std::pair<std::string, uint8_t>> vertex_inputs;
++    bool vs_needs_draw_params = false;
++    unsigned ps_render_targets = 0;
+     std::string error;
+-    if (!msc::Compile(msc::Stage::Vertex, pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, rs, rs_size, options,
+-                      vs, error)) {
+-      ERR("CreatePipelineState: Metal Shader Converter, vertex shader: ", error);
+-      return E_FAIL;
++    auto convert = [&](msc::Stage stage, const D3D12_SHADER_BYTECODE &code, const Sha1Digest &key,
++                       std::shared_ptr<const CachedShaderFunction> &out) -> HRESULT {
++      if ((out = cache.find_function(key)))
++        return S_OK;
++      msc::CompiledShader cs;
++      if (!msc::Compile(stage, code.pShaderBytecode, code.BytecodeLength, rs, rs_size, options, cs, error)) {
++        ERR("CreatePipelineState: Metal Shader Converter, ", stage == msc::Stage::Vertex ? "vertex" : "pixel",
++            " shader: ", error);
++        return E_FAIL;
++      }
++      auto data = WMT::MakeDispatchData(cs.metallib.data(), cs.metallib.size());
++      auto lib = metal.newLibrary(data, err);
++      if (!lib) {
++        ERR("CreatePipelineState: converted shader rejected: ", err.description().getUTF8String());
++        return E_FAIL;
++      }
++      auto entry = std::make_shared<CachedShaderFunction>();
++      entry->function = lib.newFunction(cs.entry_point.c_str());
++      if (!entry->function) {
++        ERR("CreatePipelineState: converted entry point not found");
++        return E_FAIL;
++      }
++      entry->needs_draw_params = cs.needs_draw_params;
++      entry->render_target_count = cs.render_target_count;
++      for (auto &in : cs.vertex_inputs)
++        entry->vertex_inputs.emplace_back(in.name, in.attribute_index);
++      cache.insert_function(key, entry);
++      out = entry;
++      return S_OK;
++    };
++    {
++      std::shared_ptr<const CachedShaderFunction> vs;
++      auto key = PipelineKey("vs-msc", metal).add(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength).add(rs, rs_size).digest();
++      if (FAILED(hr = convert(msc::Stage::Vertex, pDesc->VS, key, vs)))
++        return hr;
++      vs_func = vs->function;
++      vertex_inputs = vs->vertex_inputs;
++      vs_needs_draw_params = vs->needs_draw_params;
+     }
+-    if (pDesc->PS.pShaderBytecode &&
+-        !msc::Compile(msc::Stage::Fragment, pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, rs, rs_size,
+-                      options, ps, error)) {
+-      ERR("CreatePipelineState: Metal Shader Converter, pixel shader: ", error);
+-      return E_FAIL;
++    if (pDesc->PS.pShaderBytecode) {
++      std::shared_ptr<const CachedShaderFunction> ps;
++      auto key = PipelineKey("ps-msc", metal)
++                     .add(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength)
++                     .add(rs, rs_size)
++                     .pod(options.int_render_target_mask)
++                     .pod(options.sample_mask)
++                     .digest();
++      if (FAILED(hr = convert(msc::Stage::Fragment, pDesc->PS, key, ps)))
++        return hr;
++      ps_func = ps->function;
++      ps_render_targets = ps->render_target_count;
+     }
+ 
+     /* Input layout -> Metal vertex fetch: attribute indices from the
+      * converter's reflection, vertex buffer n at buffer 6 + n, strides
+      * supplied per bind. */
+-    WMTVertexDescriptorInfo vd{};
++    WMTVertexDescriptorInfo vd;
++    memset(&vd, 0, sizeof(vd)); /* part of a cache key */
+     uint32_t append_offset[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
+     slot_mask = 0;
+     for (UINT i = 0; i < pDesc->InputLayout.NumElements; i++) {
+@@ -742,9 +848,9 @@ public:
+                             : e.AlignedByteOffset;
+       append_offset[e.InputSlot] = offset + f.BytesPerTexel;
+       auto name = msc::VertexInputName(e.SemanticName, e.SemanticIndex);
+-      auto it = std::find_if(vs.vertex_inputs.begin(), vs.vertex_inputs.end(),
+-                             [&](const msc::VertexInput &in) { return in.name == name; });
+-      unsigned attribute = it == vs.vertex_inputs.end() ? 31 : msc::kStageInAttributeBase + it->attribute_index;
++      auto it = std::find_if(vertex_inputs.begin(), vertex_inputs.end(),
++                             [&](const std::pair<std::string, uint8_t> &in) { return in.first == name; });
++      unsigned attribute = it == vertex_inputs.end() ? 31 : msc::kStageInAttributeBase + it->second;
+       if (attribute >= 31)
+         continue; /* the shader does not read this element */
+       unsigned layout = msc::kVertexBufferBaseIndex + e.InputSlot;
+@@ -759,55 +865,35 @@ public:
+       slot_mask |= 1u << e.InputSlot;
+     }
+ 
+-    auto metal = device_->GetMTLDevice();
+-    WMT::Reference<WMT::Error> err;
+-    WMT::Reference<WMT::Function> vs_func, ps_func;
+-    {
+-      auto data = WMT::MakeDispatchData(vs.metallib.data(), vs.metallib.size());
+-      auto lib = metal.newLibrary(data, err);
+-      if (!lib) {
+-        ERR("CreatePipelineState: converted vertex shader rejected: ", err.description().getUTF8String());
+-        return E_FAIL;
+-      }
+-      vs_func = lib.newFunction(vs.entry_point.c_str());
+-    }
+-    if (pDesc->PS.pShaderBytecode) {
+-      auto data = WMT::MakeDispatchData(ps.metallib.data(), ps.metallib.size());
+-      auto lib = metal.newLibrary(data, err);
+-      if (!lib) {
+-        ERR("CreatePipelineState: converted pixel shader rejected: ", err.description().getUTF8String());
+-        return E_FAIL;
+-      }
+-      ps_func = lib.newFunction(ps.entry_point.c_str());
+-    }
+-    if (!vs_func || (pDesc->PS.pShaderBytecode && !ps_func)) {
+-      ERR("CreatePipelineState: converted entry point not found");
+-      return E_FAIL;
+-    }
+-
+     /* InitializePSO reads the pixel shader's outputs from airconv's
+      * reflection; the converter reports how many render targets it writes. */
+     ref_ps = {};
+-    ref_ps.PixelShader.ValidRenderTargets = ps.render_target_count >= 8 ? 0xff : (1u << ps.render_target_count) - 1;
++    ref_ps.PixelShader.ValidRenderTargets = ps_render_targets >= 8 ? 0xff : (1u << ps_render_targets) - 1;
+ 
+     WMTRenderPipelineInfo info;
++    memset(&info, 0, sizeof(info));
+     WMT::InitializeRenderPipelineInfo(info);
+     bool dual_source_blending = false;
+     if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending)))
+       return hr;
+     info.vertex_function = vs_func.handle;
+     info.fragment_function = ps_func.handle;
++    auto pso_key = PipelineKey("render-msc", metal).pod(info).pod(vd).digest(); /* before the pointer is set */
+     if (vd.attribute_mask)
+       info.vertex_descriptor.set(&vd);
+-    pso = metal.newRenderPipelineState(info, err);
++    pso = cache.find_render(pso_key);
+     if (!pso) {
+-      ERR("Failed to create PSO (Metal Shader Converter): ", err.description().getUTF8String());
+-      return E_FAIL;
++      pso = metal.newRenderPipelineState(info, err);
++      if (!pso) {
++        ERR("Failed to create PSO (Metal Shader Converter): ", err.description().getUTF8String());
++        return E_FAIL;
++      }
++      cache.insert_render(pso_key, pso);
+     }
+     InitializeDSSO(pDesc);
+     InitializeRasterizerState(pDesc);
+     uses_msc = true;
+-    msc_needs_draw_params = vs.needs_draw_params;
++    msc_needs_draw_params = vs_needs_draw_params;
+ 
+     static std::once_flag logged;
+     std::call_once(logged, [] { DXMT_INFO("first graphics PSO through the Metal Shader Converter"); });
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index 34a9cc6..d6f36c0 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -23,6 +23,7 @@
+ #include "d3d12_pipeline.hpp"
+ #include "log/log.hpp"
+ #include "d3d12_msc.hpp"
++#include "d3d12_pipeline_cache.hpp"
+ #include "d3d12_shader_frontend.hpp"
+ #include <mutex>
+ 
+@@ -83,8 +84,40 @@ public:
+     return S_OK;
+   }
+ 
++  /* WP7.10e: a compute pipeline is cached whole, keyed by its bytecode and
++   * root signature. */
+   HRESULT
+   Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc) {
++    if (!pDesc->CS.pShaderBytecode)
++      return E_INVALIDARG;
++    const void *rs_blob = nullptr;
++    size_t rs_size = 0;
++    if (pDesc->pRootSignature)
++      rs_size = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rs_blob);
++    auto &cache = PipelineCache::instance();
++    auto key = PipelineKey("compute", device_->GetMTLDevice())
++                   .add(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength)
++                   .add(rs_blob, rs_size)
++                   .digest();
++    if (auto hit = cache.find_compute(key)) {
++      pso = hit->pso;
++      threadgroup_size = hit->threadgroup_size;
++      uses_msc = hit->uses_msc;
++      return S_OK;
++    }
++    HRESULT hr = InitializeUncached(pDesc);
++    if (SUCCEEDED(hr)) {
++      auto entry = std::make_shared<CachedComputePipeline>();
++      entry->pso = pso;
++      entry->threadgroup_size = threadgroup_size;
++      entry->uses_msc = uses_msc;
++      cache.insert_compute(key, entry);
++    }
++    return hr;
++  }
++
++  HRESULT
++  InitializeUncached(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc) {
+     if (pDesc->CS.pShaderBytecode && ContainerHasDXIL(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength) &&
+         SelectedDXILFrontend() == DXILFrontend::MetalShaderConverter && msc::Available())
+       return InitializeMSC(pDesc);
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index 762ea25..79f71f7 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -11,6 +11,7 @@ d3d12_src = [
+   'd3d12_heap.cpp',
+   'd3d12_msc.cpp',
+   'd3d12_occlusion_query.cpp',
++  'd3d12_pipeline_cache.cpp',
+   'd3d12_pipeline_compute.cpp',
+   'd3d12_pipeline_graphics.cpp',
+   'd3d12_query_heap.cpp',
+diff --git a/src/d3d12/d3d12_pipeline_cache.hpp b/src/d3d12/d3d12_pipeline_cache.hpp
+new file mode 100644
+index 0000000..0f27b5b
+--- /dev/null
++++ b/src/d3d12/d3d12_pipeline_cache.hpp
+@@ -0,0 +1,105 @@
++/*
++ * D3D12 pipeline cache (Seemless WP7.10e).
++ *
++ * In memory, for the process (one renderer per VM): compiled shader
++ * functions keyed by their bytecode, the root signature and the pipeline
++ * state each compile depends on; whole render and compute pipeline states
++ * keyed by their functions and the pipeline descriptor. A repeated
++ * CreateGraphicsPipelineState/CreateComputePipelineState returns the cached
++ * Metal objects; a variant that shares shaders skips the shader compile
++ * (airconv or Apple's converter). Keys include the Metal device.
++ *
++ * Copyright 2026 Seemless contributors. LGPL-2.1-or-later, like DXMT.
++ */
++#pragma once
++
++#include "Metal.hpp"
++#include "airconv_public.h"
++#include "sha1/sha1_util.hpp"
++
++#include <memory>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace dxmt {
++
++struct CachedShaderFunction {
++  WMT::Reference<WMT::Function> function;
++  MTL_SHADER_REFLECTION reflection{};
++  /* Apple's converter only */
++  bool needs_draw_params = false;
++  unsigned render_target_count = 0;
++  uint32_t threadgroup_size[3] = {0, 0, 0};
++  std::vector<std::pair<std::string, uint8_t>> vertex_inputs;
++};
++
++struct CachedComputePipeline {
++  WMT::Reference<WMT::ComputePipelineState> pso;
++  WMTSize threadgroup_size{};
++  bool uses_msc = false;
++};
++
++class PipelineCache {
++public:
++  static PipelineCache &instance();
++
++  std::shared_ptr<const CachedShaderFunction> find_function(const Sha1Digest &key);
++  void insert_function(const Sha1Digest &key, std::shared_ptr<const CachedShaderFunction> value);
++
++  std::shared_ptr<const MTL_SHADER_REFLECTION> find_reflection(const Sha1Digest &key);
++  void insert_reflection(const Sha1Digest &key, const MTL_SHADER_REFLECTION &value);
++
++  WMT::Reference<WMT::RenderPipelineState> find_render(const Sha1Digest &key);
++  void insert_render(const Sha1Digest &key, WMT::RenderPipelineState pso);
++
++  std::shared_ptr<const CachedComputePipeline> find_compute(const Sha1Digest &key);
++  void insert_compute(const Sha1Digest &key, std::shared_ptr<const CachedComputePipeline> value);
++
++  struct Stats {
++    uint64_t function_hits, function_misses, render_hits, render_misses, compute_hits, compute_misses;
++  };
++  Stats stats();
++
++private:
++  std::mutex mutex_;
++  std::unordered_map<Sha1Digest, std::shared_ptr<const CachedShaderFunction>> functions_;
++  std::unordered_map<Sha1Digest, std::shared_ptr<const MTL_SHADER_REFLECTION>> reflections_;
++  std::unordered_map<Sha1Digest, WMT::Reference<WMT::RenderPipelineState>> render_;
++  std::unordered_map<Sha1Digest, std::shared_ptr<const CachedComputePipeline>> compute_;
++  Stats stats_{};
++};
++
++/* Key building: a tag, the Metal device, then any number of byte ranges
++ * (each length-prefixed, so ranges cannot run into each other). */
++class PipelineKey {
++public:
++  PipelineKey(const char *tag, WMT::Device device) {
++    add(tag, strlen(tag));
++    uint64_t handle = device.handle;
++    add(&handle, sizeof(handle));
++  }
++  PipelineKey &
++  add(const void *data, size_t size) {
++    uint64_t n = size;
++    h_.update(&n, sizeof(n));
++    if (size)
++      h_.update(data, size);
++    return *this;
++  }
++  template <typename T>
++  PipelineKey &
++  pod(const T &value) {
++    return add(&value, sizeof(T));
++  }
++  Sha1Digest
++  digest() {
++    return h_.final();
++  }
++
++private:
++  Sha1HashState h_;
++};
++
++} // namespace dxmt
+diff --git a/src/d3d12/d3d12_pipeline_cache.cpp b/src/d3d12/d3d12_pipeline_cache.cpp
+new file mode 100644
+index 0000000..14179c7
+--- /dev/null
++++ b/src/d3d12/d3d12_pipeline_cache.cpp
+@@ -0,0 +1,92 @@
++/*
++ * D3D12 pipeline cache (Seemless WP7.10e). See d3d12_pipeline_cache.hpp.
++ *
++ * Copyright 2026 Seemless contributors. LGPL-2.1-or-later, like DXMT.
++ */
++#include "d3d12_pipeline_cache.hpp"
++
++namespace dxmt {
++
++PipelineCache &
++PipelineCache::instance() {
++  /* Never destroyed: a static destructor would run at exit() while other
++   * threads (the renderer's) may still use the cache, and releasing Metal
++   * objects at exit gains nothing. */
++  static PipelineCache *cache = new PipelineCache;
++  return *cache;
++}
++
++std::shared_ptr<const CachedShaderFunction>
++PipelineCache::find_function(const Sha1Digest &key) {
++  std::lock_guard lock(mutex_);
++  auto it = functions_.find(key);
++  if (it == functions_.end()) {
++    stats_.function_misses++;
++    return nullptr;
++  }
++  stats_.function_hits++;
++  return it->second;
++}
++
++void
++PipelineCache::insert_function(const Sha1Digest &key, std::shared_ptr<const CachedShaderFunction> value) {
++  std::lock_guard lock(mutex_);
++  functions_.emplace(key, std::move(value));
++}
++
++std::shared_ptr<const MTL_SHADER_REFLECTION>
++PipelineCache::find_reflection(const Sha1Digest &key) {
++  std::lock_guard lock(mutex_);
++  auto it = reflections_.find(key);
++  return it == reflections_.end() ? nullptr : it->second;
++}
++
++void
++PipelineCache::insert_reflection(const Sha1Digest &key, const MTL_SHADER_REFLECTION &value) {
++  std::lock_guard lock(mutex_);
++  reflections_.emplace(key, std::make_shared<const MTL_SHADER_REFLECTION>(value));
++}
++
++WMT::Reference<WMT::RenderPipelineState>
++PipelineCache::find_render(const Sha1Digest &key) {
++  std::lock_guard lock(mutex_);
++  auto it = render_.find(key);
++  if (it == render_.end()) {
++    stats_.render_misses++;
++    return {};
++  }
++  stats_.render_hits++;
++  return it->second;
++}
++
++void
++PipelineCache::insert_render(const Sha1Digest &key, WMT::RenderPipelineState pso) {
++  std::lock_guard lock(mutex_);
++  render_.emplace(key, WMT::Reference<WMT::RenderPipelineState>(pso));
++}
++
++std::shared_ptr<const CachedComputePipeline>
++PipelineCache::find_compute(const Sha1Digest &key) {
++  std::lock_guard lock(mutex_);
++  auto it = compute_.find(key);
++  if (it == compute_.end()) {
++    stats_.compute_misses++;
++    return nullptr;
++  }
++  stats_.compute_hits++;
++  return it->second;
++}
++
++void
++PipelineCache::insert_compute(const Sha1Digest &key, std::shared_ptr<const CachedComputePipeline> value) {
++  std::lock_guard lock(mutex_);
++  compute_.emplace(key, std::move(value));
++}
++
++PipelineCache::Stats
++PipelineCache::stats() {
++  std::lock_guard lock(mutex_);
++  return stats_;
++}
++
++} // namespace dxmt

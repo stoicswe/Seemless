@@ -119,9 +119,15 @@ fn overlapped_within(handle: &Handle, event: &Event, timeout_ms: Option<u32>, op
         if err != WAIT_TIMEOUT {
             return Err(io_error(err));
         }
-        // Cancel, then wait for the cancellation so `ov` can go.
+        // Cancel, then wait for the cancellation so `ov` can go. A buffer
+        // already handed to the device finishes only when QEMU returns it:
+        // an unpatched QEMU never did after a host disconnect (docs/06
+        // "Tools update hang"), so say so if it takes long.
         unsafe { CancelIoEx(handle.raw, &ov) };
-        unsafe { GetOverlappedResult(handle.raw, &ov, &mut n, 1) };
+        if unsafe { GetOverlappedResultEx(handle.raw, &ov, &mut n, 10_000, 0) } == 0 && unsafe { GetLastError() } == WAIT_TIMEOUT {
+            crate::log::log("port I/O still pending 10 s after cancel (the host has not returned the buffer); waiting");
+            unsafe { GetOverlappedResult(handle.raw, &ov, &mut n, 1) };
+        }
         return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no progress in {ms} ms")));
     }
     if unsafe { GetOverlappedResult(handle.raw, &ov, &mut n, 1) } == 0 {

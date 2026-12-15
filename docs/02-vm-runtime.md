@@ -16,9 +16,14 @@ Build order (from UTM's Triton post, which is the authoritative recipe —
 read it before starting, link in [11-references.md](11-references.md)):
 
 1. ANGLE (Metal backend) and libepoxy
-2. DXMT (UTM fork, built as a native macOS dylib with shared texture/fence exports)
-3. MoltenVK (host Vulkan driver: D3D12 via vkd3d-proton, and Venus)
-4. vkd3d-proton built as a native macOS arm64 library against MoltenVK (D3D12 backend, see 04)
+2. DXMT (UTM fork, built as a native macOS dylib with shared texture/fence exports),
+   since WP7.10b part 2 (D3c, 2026-12-14) DXMT's umbrella: UTM's pin +
+   `patches/dxmt-d3d12/` gives D3D11, DXGI and **D3D12** on Metal 4 in one
+   `libdxmt-native.dylib`, the app's default D3D12; Apple's Metal Shader
+   Converter (owner-installed, bundled in releases) is its DXIL front end
+3. MoltenVK (host Vulkan driver: the vkd3d-proton fallback, and Venus)
+4. vkd3d-proton built as a native macOS arm64 library against MoltenVK (the
+   per-VM fallback D3D12 until real titles run on DXMT, see 04)
    - optional, not bundled: d3dmetal-native (x86_64) for a user-supplied `D3DMetal.framework`
 5. virglrenderer (`utmapp/virglrenderer`, `macos-next`) with venus + neptune
 6. swtpm + libtpms
@@ -120,11 +125,14 @@ VM runs, grows the disk when `diskSizeGiB` rises and refuses to shrink it.
 |---------|--------|----------------------------|
 | CPU, RAM, disk | validated against the host | `-smp`, `-m`, `qemu-img resize` |
 | Graphics backend | `dxmt` / `d3dmetal` | `NPT_BACKEND` |
+| Direct3D 12 (with `dxmt`) | `dxmt` (default) / `vkd3d-proton` (fallback) | `NPT_D3D11_LIBRARY_PATH` + `NPT_DXGI_LIBRARY_PATH` = DXMT's umbrella; `NPT_D3D12_LIBRARY_PATH` = the umbrella or vkd3d-proton (internal variables the app sets; docs/01 D17) |
+| Direct3D 12 submission (DXMT) | `metal4` (default) / `metal3` | `DXMT_D3D12_METAL4` (internal) |
 | Network | user / vmnet-shared / none, plus loopback port forwards | `-netdev` |
 | Boot order | `disk-first` (default) / `removable-first` | `bootindex` on the NVMe disk and USB drives; edk2 reads it from fw_cfg |
 | Firmware menu wait | 0–30 s (default 0) | `-boot menu=on,splash-time=<ms>`; shows edk2's "Start boot option" countdown (checked by screendump, 2026-11-23) |
 | TPM 2.0 | on (default) / off | off drops the TPM devices and swtpm is not started (`RunningVM.swtpmPID` = 0) |
 | Attached media | ISOs (USB CD-ROM) and raw images (USB disk), absolute paths | persisted drives `m0`, `m1`… come before per-launch drives |
+| Present as a physical PC | off (default) / on, profile `laptop`/`desktop`, optional manufacturer, model, NIC OUI (`HardwareIdentity`, docs/spikes/vm-identity.md) | `-smbios type=1,2,4,17` + `-smbios file=` for types 0 and 3 (written into the run directory), `-machine virt,x-oem-id=…,x-oem-table-id=…`, `nvme,serial=…` and, when QEMU has `patches/qemu/0004`, `model=…,firmware-rev=…`; MAC with the OUI. Serials and UUID come from a per-VM seed. May trigger Windows reactivation |
 | Shared folders | later (S7) | |
 
 Per-launch only (`LaunchOptions.bootKeys`): **firmware setup** presses Escape
@@ -248,6 +256,8 @@ Keep each as an independent, minimal patch file with a header explaining why.
 |-------|---------|-----------|
 | `ui/seemless` display backend ✅ (`patches/qemu/0001`, WP3.1) | Export each scanout as a ring of IOSurfaces (Mach send rights, bootstrap name), frame/cursor/pointer events, size requests. Input stays on QMP `input-send-event` | M3 |
 | Cursor shape/visibility/hotspot events ✅ (in `0001`: CURSOR, MOUSE) | Host draws the real Mac cursor; needed for seamless and game-mode capture detection | M3 |
+| virtio-serial: give a throttled port's buffer back on close ✅ (`patches/qemu/0003`) | A guest write that raced a host disconnect was detached, never completed: the agent hung after `tools update` until a VM reset (docs/06 "Tools update hang") | M4 |
+| nvme `model` / `firmware-rev` properties ✅ (`patches/qemu/0004`) | "Present as a physical PC": the disk's name instead of "QEMU NVMe Ctrl". Kit uses them only when the binary has them (`HostStack.qemuFeatures`, `-device nvme,help`) | M4 |
 | vCPU thread QoS | Set `QOS_CLASS_USER_INTERACTIVE` on vCPU threads | M7 |
 | Emulated Xbox 360 USB controller (`usb-xinput`) | Windows binds its inbox XUSB driver; host feeds it from GameController.framework | M7 |
 

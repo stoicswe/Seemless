@@ -67,6 +67,16 @@ meson install -C "$D/build-native" >"$LOGS/dxmt-d3d12-install.log" 2>&1 || die "
 nm -gU "$PREFIX/lib/libdxmt-native.dylib" | grep -q " _D3D12CreateDevice$" || die "no D3D12CreateDevice export"
 nm -gU "$PREFIX/lib/libdxmt-native.dylib" | grep -q " _npt_d3d12_dxil_shader_model$" || die "no npt_d3d12_dxil_shader_model export"
 echo "built $PREFIX/lib/libdxmt-native.dylib (D3D11 + DXGI + D3D12)"
+# WP7.10b part 2: Apple's Metal Shader Converter header is a build-time
+# input (metal_irconverter.h from Apple's package, version pinned in
+# scripts/versions.lock). Without it the converter path compiles out and
+# DXIL runs on airconv at SM 6.1.
+if [[ -f /usr/local/include/metal_irconverter/metal_irconverter.h ]]; then
+  v=$(awk '/define IR_VERSION_(MAJOR|MINOR|PATCH)/ {printf "%s%s", sep, $3; sep="."}' /usr/local/include/metal_irconverter/ir_version.h)
+  echo "Metal Shader Converter path: built against metal_irconverter.h $v"
+else
+  echo "note: /usr/local/include/metal_irconverter/metal_irconverter.h not found: DXIL stays on airconv (SM 6.1)"
+fi
 
 # --virgl (WP7.10b): virglrenderer from its pin + patches/virglrenderer/*.patch
 # into build/wp76/virgl-prefix, for guest tests while VMs run from

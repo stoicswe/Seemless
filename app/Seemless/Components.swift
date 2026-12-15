@@ -215,6 +215,13 @@ enum Format {
         }
     }
 
+    static func d3d12Implementation(_ i: VMConfig.D3D12Implementation) -> String {
+        switch i {
+        case .dxmt: return "DXMT (Metal)"
+        case .vkd3dProton: return "vkd3d-proton (Vulkan, fallback)"
+        }
+    }
+
     static func d3d12Submission(_ s: VMConfig.D3D12Submission) -> String {
         switch s {
         case .metal4: return "Metal 4"

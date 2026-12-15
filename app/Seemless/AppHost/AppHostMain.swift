@@ -22,6 +22,7 @@ enum AppHostMain {
             exit(0)
         }
         ZenDiagnostics.stats = launch.zenStats
+        ZenDiagnostics.benchOut = launch.zenBenchOut.map { URL(filePath: $0, directoryHint: .isDirectory) }
         let app = NSApplication.shared
         let delegate = AppHostDelegate(launch: launch)
         app.delegate = delegate
@@ -45,6 +46,11 @@ final class AppHostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Before anything else, so a click on one of this host's banners is not lost.
+        let poster = GuestNotificationPoster.shared
+        poster.install()
+        poster.onClick = { [weak self] ref in self?.notificationClicked(ref) }
+        poster.onDismiss = { [weak self] ref in self?.notificationDismissed(ref) }
         NSApp.mainMenu = makeMenu()
         NSApp.windowsMenu = windowMenu
         watchParent()
@@ -61,6 +67,7 @@ final class AppHostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let s = try await ZenSession.start(vm: launch.vm, run: RunPaths(directory: URL(filePath: launch.runDirectory, directoryHint: .isDirectory)),
                                                agentSocket: URL(filePath: launch.agentSocket),
                                                pointsPerPixel: CGFloat(launch.pointsPerPixel), options: options)
+            s.onNotificationEvent = { [weak self] body in self?.notificationEvent(body) }
             s.onEnd = { [weak self] _, reason in
                 if let reason { NSLog("SeemlessAppHost %@: %@", self?.name ?? "", reason) }
                 self?.quitNow()
@@ -103,6 +110,40 @@ final class AppHostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         try? await Task.sleep(for: .seconds(delay))
         NSLog("SeemlessAppHost %@: test: restoring window %llu (minimised: %d)", name, w.guestID, w.isMiniaturized ? 1 : 0)
         w.deminiaturize(nil)
+    }
+
+    // MARK: Notifications (notifications.v1, docs/05 "Notifications")
+
+    /// The main app gives this host only its own program's toasts, already
+    /// validated; they are checked again before macOS shows them under
+    /// this host's name and icon.
+    private func notificationEvent(_ body: Seemless_V1_Envelope.OneOf_Body) {
+        switch body {
+        case .notification(let raw):
+            guard let n = try? GuestNotifications.validate(raw) else { return }
+            Task { await GuestNotificationPoster.shared.post(n, vm: launch.vm, icon: nil) }
+        case .notificationRemoved(let r):
+            GuestNotificationPoster.shared.withdraw(vm: launch.vm, id: r.id)
+        default:
+            break
+        }
+    }
+
+    /// One of this host's banners was clicked: its window comes forward and
+    /// the guest opens the toast's sender.
+    private func notificationClicked(_ ref: GuestNotificationPoster.Ref) {
+        guard ref.vm == launch.vm, let session else { return }
+        session.bringForward(appKey: launch.appKey)
+        Task {
+            do { _ = try await session.agentRequest(.activateNotification(.with { $0.id = ref.id })) } catch {
+                NSLog("SeemlessAppHost %@: ActivateNotification %llu: %@", name, ref.id, String(describing: error))
+            }
+        }
+    }
+
+    private func notificationDismissed(_ ref: GuestNotificationPoster.Ref) {
+        guard ref.vm == launch.vm, let session else { return }
+        Task { _ = try? await session.agentRequest(.dismissNotification(.with { $0.id = ref.id })) }
     }
 
     // MARK: Icon

@@ -26,16 +26,18 @@ final class AppModel {
     let assets: ImageAssets?
     /// Guest drivers injected by automatic installs (3D display, network,
     /// agent channel). Nil: Windows installs with basic graphics only.
-    /// Releases download the 3D driver on first run (owner Q13).
+    /// Releases download them on first run: UTM's 3D driver (owner Q13) and
+    /// virtio-win's NetKVM + vioserial (owner, 2026-12-14).
     private(set) var drivers: GuestDrivers?
-    /// The first-run download of UTM's signed graphics driver (Q13).
+    /// One first-run download (`GuestDriverRelease.all`).
     enum DriverDownload: Equatable {
         case idle
         case running(GuestDriverProgress?)
         case failed(String)
         case done
     }
-    private(set) var driverDownload: DriverDownload = .idle
+    /// By `GuestDriverRelease.name`; missing means idle.
+    private(set) var driverDownloads: [String: DriverDownload] = [:]
     let host = HostInfo.current
     /// First run (WP3.4): the welcome flow fills the window while it is set.
     /// Set when the library is empty at launch (or `--open welcome`);
@@ -69,14 +71,31 @@ final class AppModel {
     /// there brings Zen back (owner, 2026-12-13).
     private var zenWanted: Set<String> = []
     private(set) var returnWatchers: [String: ZenReturnWatcher] = [:]
+    /// Windows toasts as Mac notifications (notifications.v1, docs/05 "Notifications").
+    @ObservationIgnored let notifications = NotificationBridge()
     /// The Programs grid per VM (ProgramsModel.swift).
     var programs: [String: ProgramsState] = [:]
     /// One agent conversation per VM at a time for the grid (the channel
     /// serves one client): loads and launches queue behind each other.
     @ObservationIgnored var programWork: [String: Task<Void, Never>] = [:]
+    /// `--open-program` ran (one-shot).
+    @ObservationIgnored var openProgramDone = false
     /// Desktop windows (whole guest screen) for VMs with an exported display (WP3.2).
     private var desktopSessions: [String: DesktopSession] = [:]
     private var desktopStarting: Set<String> = []
+    /// FineWine's runner (WP6.9, RunnerHost.swift): the broker the
+    /// `seemless-finewine-runner` helper talks to, its launches, and the VMs
+    /// it started (Zen stays open for them with no window).
+    @ObservationIgnored var runnerBroker: RunnerBroker?
+    private(set) var runnerLaunches: [RunnerBroker.LaunchInfo] = []
+    @ObservationIgnored var runnerStartedVMs: Set<String> = []
+    /// Why the last quiet Zen entry (`enterZen(_:quiet:)`) failed, per VM.
+    @ObservationIgnored var zenFailures: [String: String] = [:]
+    /// Set to a VM's name to open its Settings sheet (the runner's
+    /// `tool settings`); the detail view clears it.
+    var settingsRequest: String?
+    func setRunnerLaunches(_ l: [RunnerBroker.LaunchInfo]) { runnerLaunches = l }
+    func isZenStarting(_ name: String) -> Bool { zenStarting.contains(name) }
 
     struct ScreenshotResult: Identifiable {
         let id = UUID()
@@ -170,6 +189,8 @@ final class AppModel {
 
     func startPolling() {
         guard pollTask == nil, manager != nil else { return }
+        startNotifications()
+        startRunnerBroker()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
@@ -307,6 +328,18 @@ final class AppModel {
         }
     }
 
+    /// "Windows system sounds": saved at once and sent to a running VM's
+    /// agent (no restart needed, unlike the other settings).
+    func setSystemSounds(_ name: String, _ on: Bool) async {
+        guard let manager else { return }
+        do {
+            try await manager.setSystemSounds(name, on)
+            await refresh()
+        } catch {
+            self.error = AppError(title: "Couldn’t change Windows system sounds", message: String(describing: error))
+        }
+    }
+
     func attach(_ name: String, files: [URL]) {
         perform(name, "Couldn’t attach media") { m in
             for file in files { _ = try await m.attachMedia(name, file: file) }
@@ -350,25 +383,32 @@ final class AppModel {
     /// Zen draws guest pixels at the VM's display scaling (VM ▸ Display
     /// Scaling: standard 1 point, Retina 1 screen pixel), and per-window
     /// capture follows the VM's `DisplayPreferences.zenAtlas`.
-    func enterZen(_ name: String) {
+    /// `quiet` (FineWine's runner): failures go to `zenFailures` instead of
+    /// an alert.
+    func enterZen(_ name: String, quiet: Bool = false) {
         guard !isInZen(name), !zenStarting.contains(name), let manager else { return }
+        zenFailures[name] = nil
+        let alert: (String, String) -> Void = { [weak self] title, message in
+            if quiet { self?.zenFailures[name] = message } else { self?.error = AppError(title: title, message: message) }
+        }
         guard let remote = VMRemote.attach(manager.store.files(for: name)) else {
-            error = AppError(title: "Zen mode needs a running VM", message: "Start “\(name)” first.")
+            alert("Zen mode needs a running VM", "Start “\(name)” first.")
             return
         }
         let developer = developerSettings()
         ZenDiagnostics.stats = developer.zenStats
+        ZenDiagnostics.benchOut = launch.zenBenchOut
         if item(name)?.config.allows(.agent) == false, developer.agentSocketOverride == nil {
-            error = AppError(title: "Zen mode needs the guest agent",
-                             message: "“\(name)” is quarantined with its guest agent off. Turn it on in Settings ▸ Quarantine, then restart the VM.")
+            alert("Zen mode needs the guest agent",
+                  "“\(name)” is quarantined with its guest agent off. Turn it on in Settings ▸ Quarantine, then restart the VM.")
             return
         }
         // WacOS VMs (experimental): its own menu bar, Dock and Mac title bars
         // would double up with the real Mac ones. Zen with WacOS comes after
         // testing it in desktop mode (owner, 2026-11-24; docs/05).
         if item(name)?.config.hasWacOS == true {
-            error = AppError(title: "Zen mode is off for WacOS VMs",
-                             message: "“\(name)” runs the experimental WacOS shell. Use the desktop window for now; Zen mode with WacOS comes later.")
+            alert("Zen mode is off for WacOS VMs",
+                  "“\(name)” runs the experimental WacOS shell. Use the desktop window for now; Zen mode with WacOS comes later.")
             return
         }
         let agentSocket = developer.agentSocketOverride ?? remote.record.run.agentSocket
@@ -402,9 +442,13 @@ final class AppModel {
                         self.zenBrokers[ended.vm] = nil
                         self.showDisplay(ended.vm, after: nil, endedBroker: ended)
                     }
+                    broker.keepWhenEmpty = { [weak self] in self?.runnerKeepsZen(name) ?? false }
                     zenBrokers[name] = broker
+                    broker.onNotificationEvent = { [weak self] body in self?.notifications.event(name, body) }
+                    broker.onHostNotificationAction = { [weak self] id, _ in self?.notifications.hostHandled(name, id: id) }
+                    notifications.attach(name, client: broker.agent)
                 } catch {
-                    self.error = AppError(title: "Couldn’t enter Zen mode", message: String(describing: error))
+                    alert("Couldn’t enter Zen mode", String(describing: error))
                 }
                 return
             }
@@ -428,11 +472,55 @@ final class AppModel {
                     self.zenSessions[ended.vm] = nil
                     self.showDisplay(ended.vm, after: ended)
                 }
+                session.keepWhenEmpty = { [weak self] in self?.runnerKeepsZen(name) ?? false }
                 zenSessions[name] = session
+                session.onNotificationEvent = { [weak self] body in self?.notifications.event(name, body) }
+                notifications.attach(name, client: session.agentClient)
                 if let script = developer.testScript { Task { await session.runTestScript(script) } }
             } catch {
-                self.error = AppError(title: "Couldn’t enter Zen mode", message: String(describing: error))
+                alert("Couldn’t enter Zen mode", String(describing: error))
             }
+        }
+    }
+
+    // MARK: Notifications
+
+    private func startNotifications() {
+        notifications.targets = { [weak self] in
+            guard let self, let manager = self.manager else { return [] }
+            let socketOverride = self.developerSettings().agentSocketOverride
+            return self.items.compactMap { item in
+                guard item.status.isActive, item.config.allows(.agent) || socketOverride != nil,
+                      DisplayPreferences.load(manager.store.files(for: item.id)).notifications,
+                      let remote = VMRemote.attach(manager.store.files(for: item.id)) else { return nil }
+                return NotificationBridge.Target(vm: item.id, agentSocket: socketOverride ?? remote.record.run.agentSocket)
+            }
+        }
+        notifications.deliverToHost = { [weak self] vm, n, raw in
+            guard let broker = self?.zenBrokers[vm] else { return false }
+            return await broker.deliverNotification(raw, programKey: n.programKey)
+        }
+        notifications.withdrawFromHost = { [weak self] vm, id in
+            await self?.zenBrokers[vm]?.withdrawNotification(id)
+        }
+        notifications.openProgram = { [weak self] vm, n in await self?.openNotifiedProgram(vm, n) }
+        notifications.start()
+    }
+
+    /// A Windows notification was clicked: Zen (entered if needed) brings
+    /// the program forward; the bridge then has the guest open the sender.
+    private func openNotifiedProgram(_ vm: String, _ n: GuestNotification?) async {
+        if !isInZen(vm) {
+            enterZen(vm)
+            for _ in 0..<60 where !(isInZen(vm) && notifications.isAttached(vm)) {
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+        let key = n?.programKey.isEmpty == false ? n?.programKey : nil
+        if let broker = zenBrokers[vm] {
+            if let key { broker.activateHost(programKey: key) }
+        } else if let session = zenSessions[vm] {
+            session.bringForward(appKey: key)
         }
     }
 
@@ -458,6 +546,8 @@ final class AppModel {
                     self.enterZen(w.vm)
                 }
                 self.returnWatchers[name] = watcher
+                watcher.onNotificationEvent = { [weak self] body in self?.notifications.event(name, body) }
+                self.notifications.attach(name, client: watcher.agent)
             } catch {
                 NSLog("Seemless %@: can't watch for programs to return to Zen: %@", name, String(describing: error))
             }
@@ -655,14 +745,19 @@ final class AppModel {
         }
     }
 
-    // MARK: Guest driver download (owner Q13)
+    // MARK: Guest driver downloads (owner Q13; virtio-win 2026-12-14)
 
     var driverStore: GuestDriverStore { GuestDriverStore(layout: layout) }
 
-    /// True when no driver folder was found, or the downloaded one is not
-    /// the pinned release. A developer's `build/guest-drivers` or the
+    func driverDownload(_ release: GuestDriverRelease) -> DriverDownload { driverDownloads[release.name] ?? .idle }
+
+    /// True when no driver folder was found, or the downloaded one lacks
+    /// this pinned release. A developer's `build/guest-drivers` or the
     /// Developer setting's / `--guest-drivers` folder means no download.
-    var needsDriverDownload: Bool { driverStore.needsDownload(found: drivers) }
+    func needsDriverDownload(_ release: GuestDriverRelease) -> Bool { driverStore.needsDownload(found: drivers, release: release) }
+
+    /// Any release still to download.
+    var needsDriverDownload: Bool { GuestDriverRelease.all.contains { needsDriverDownload($0) } }
 
     private var driverDownloadOffered = false
 
@@ -675,39 +770,53 @@ final class AppModel {
     }
 
     var isDownloadingDrivers: Bool {
-        if case .running = driverDownload { true } else { false }
+        driverDownloads.values.contains { if case .running = $0 { true } else { false } }
     }
 
-    /// Downloads UTM's signed graphics driver into `<root>/guest-drivers`,
-    /// verified by SHA-256 before use. Settings ▸ Developer ▸ Driver download
-    /// URL (or `--drivers-url`) fetches the same file from elsewhere (a local
-    /// server for tests; the hash still decides).
+    /// The failures of the last attempt, by release title.
+    var driverDownloadFailures: [(title: String, message: String)] {
+        GuestDriverRelease.all.compactMap { r in
+            if case .failed(let m) = driverDownload(r) { (r.title, m) } else { nil }
+        }
+    }
+
+    /// Settings ▸ Developer's download URLs (or `--drivers-url`,
+    /// `--virtio-drivers-url`) fetch the same pinned files from elsewhere (a
+    /// local server for tests; the hash still decides).
+    private func source(_ release: GuestDriverRelease) -> GuestDriverRelease {
+        let override = release.name == GuestDriverRelease.lockName ? locations.driversURL : locations.virtioDriversURL
+        return override.map { release.fetched(from: $0) } ?? release
+    }
+
+    /// Downloads every release still needed into `<root>/guest-drivers`, one
+    /// after another, each verified by SHA-256 before use. A failed one does
+    /// not stop the next.
     func downloadGuestDrivers() {
         if isDownloadingDrivers { return }
-        guard needsDriverDownload else { driverDownload = .done; return }
-        var release = GuestDriverRelease.pinned
-        if let u = locations.driversURL {
-            release = release.fetched(from: u)
-        }
-        driverDownload = .running(nil)
+        let wanted = GuestDriverRelease.all.filter { needsDriverDownload($0) }
+        for r in GuestDriverRelease.all { driverDownloads[r.name] = wanted.contains(r) ? .running(nil) : .done }
+        guard !wanted.isEmpty else { return }
         let store = driverStore
-        let installer = GuestDriverInstaller(release: release, store: store)
-        NSLog("Seemless drivers: downloading %@ from %@", release.tag, release.url.absoluteString)
         Task {
-            do {
-                let d = try await installer.install { p in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isDownloadingDrivers else { return }
-                        self.driverDownload = .running(p)
+            for pin in wanted {
+                let release = source(pin)
+                let name = pin.name
+                NSLog("Seemless drivers: downloading %@ %@ from %@", name, release.tag, release.url.absoluteString)
+                do {
+                    let d = try await GuestDriverInstaller(release: release, store: store).install { p in
+                        Task { @MainActor [weak self] in
+                            guard let self, case .running = self.driverDownload(pin) else { return }
+                            self.driverDownloads[name] = .running(p)
+                        }
                     }
+                    drivers = GuestDrivers.locate(explicit: locations.guestDrivers, supportDirectory: store.directory) ?? d
+                    driverDownloads[name] = .done
+                    NSLog("Seemless drivers: installed %@ %@ (sha256 %@ verified) in %@", name, release.tag, release.sha256,
+                          d.root.path(percentEncoded: false))
+                } catch {
+                    driverDownloads[name] = .failed(String(describing: error))
+                    NSLog("Seemless drivers: %@ download failed: %@", name, String(describing: error))
                 }
-                drivers = GuestDrivers.locate(explicit: locations.guestDrivers, supportDirectory: store.directory) ?? d
-                driverDownload = .done
-                NSLog("Seemless drivers: installed %@ (sha256 %@ verified) in %@", release.tag, release.sha256,
-                      d.root.path(percentEncoded: false))
-            } catch {
-                driverDownload = .failed(String(describing: error))
-                NSLog("Seemless drivers: download failed: %@", String(describing: error))
             }
         }
     }
@@ -826,6 +935,7 @@ final class AppModel {
     var ownedActiveCount: Int { items.filter { $0.status.owner == .here && $0.status.isActive }.count }
 
     func shutDownOwned() async {
+        await stopRunnerLaunches()
         await manager?.stopOwned(graceful: .seconds(30))
     }
 }

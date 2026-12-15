@@ -24,25 +24,36 @@ public struct AppPreferences: Sendable, Equatable {
     /// Developer: fetch the pinned driver release from this URL instead
     /// (a local server for tests; the SHA-256 still decides).
     public var driversURL: String?
+    /// Developer: the same for the virtio-win RPM (NetKVM, vioserial).
+    public var virtioDriversURL: String?
     /// Developer: log every guest size request of the desktop window.
     public var logDisplaySizeRequests: Bool
+    /// General ▸ FineWine: FineWine's data folder, where its runtime file
+    /// goes (WP6.9). Nil: `~/Library/Application Support/FineWine`.
+    public var fineWineFolder: String?
 
     public init(storageRoot: String? = nil, screenshotDirectory: String? = nil, hostStackPrefix: String? = nil,
                 imageAssets: String? = nil, guestDrivers: String? = nil, driversURL: String? = nil,
-                logDisplaySizeRequests: Bool = false) {
+                virtioDriversURL: String? = nil, logDisplaySizeRequests: Bool = false, fineWineFolder: String? = nil) {
         self.storageRoot = storageRoot
         self.screenshotDirectory = screenshotDirectory
         self.hostStackPrefix = hostStackPrefix
         self.imageAssets = imageAssets
         self.guestDrivers = guestDrivers
         self.driversURL = driversURL
+        self.virtioDriversURL = virtioDriversURL
         self.logDisplaySizeRequests = logDisplaySizeRequests
+        self.fineWineFolder = fineWineFolder
     }
+
+    /// FineWine's data folder (the setting, else FineWine's default).
+    public var fineWineRoot: URL { Self.checkedFolder(fineWineFolder) ?? FineWineRegistration.defaultRoot }
 
     // MARK: Storage
 
     enum Key: String, CaseIterable {
-        case storageRoot, screenshotDirectory, hostStackPrefix, imageAssets, guestDrivers, driversURL, logDisplaySizeRequests
+        case storageRoot, screenshotDirectory, hostStackPrefix, imageAssets, guestDrivers, driversURL, virtioDriversURL,
+             logDisplaySizeRequests, fineWineFolder
         var name: String { "Seemless." + rawValue }
     }
 
@@ -54,7 +65,9 @@ public struct AppPreferences: Sendable, Equatable {
         return AppPreferences(storageRoot: s(.storageRoot), screenshotDirectory: s(.screenshotDirectory),
                               hostStackPrefix: s(.hostStackPrefix), imageAssets: s(.imageAssets),
                               guestDrivers: s(.guestDrivers), driversURL: s(.driversURL),
-                              logDisplaySizeRequests: defaults.bool(forKey: Key.logDisplaySizeRequests.name))
+                              virtioDriversURL: s(.virtioDriversURL),
+                              logDisplaySizeRequests: defaults.bool(forKey: Key.logDisplaySizeRequests.name),
+                              fineWineFolder: s(.fineWineFolder))
     }
 
     public func save(to defaults: UserDefaults = .standard) {
@@ -68,6 +81,8 @@ public struct AppPreferences: Sendable, Equatable {
         set(.imageAssets, imageAssets)
         set(.guestDrivers, guestDrivers)
         set(.driversURL, driversURL)
+        set(.virtioDriversURL, virtioDriversURL)
+        set(.fineWineFolder, fineWineFolder)
         if logDisplaySizeRequests { defaults.set(true, forKey: Key.logDisplaySizeRequests.name) }
         else { defaults.removeObject(forKey: Key.logDisplaySizeRequests.name) }
     }
@@ -94,10 +109,13 @@ public struct AppPreferences: Sendable, Equatable {
         var out: [String] = []
         for (label, value) in [("Storage folder", storageRoot), ("Screenshot folder", screenshotDirectory),
                                ("Host stack folder", hostStackPrefix), ("Image assets folder", imageAssets),
-                               ("Guest drivers folder", guestDrivers)] where value != nil && Self.checkedFolder(value) == nil {
+                               ("Guest drivers folder", guestDrivers), ("FineWine folder", fineWineFolder)] where value != nil && Self.checkedFolder(value) == nil {
             out.append("\(label) must be an absolute path")
         }
         if driversURL != nil, Self.checkedURL(driversURL) == nil { out.append("Driver download URL must be an http(s) URL") }
+        if virtioDriversURL != nil, Self.checkedURL(virtioDriversURL) == nil {
+            out.append("virtio-win download URL must be an http(s) URL")
+        }
         return out
     }
 }
@@ -113,6 +131,8 @@ public struct AppLocations: Sendable, Equatable {
     public var guestDrivers: URL?
     /// Nil: the pinned release's own URL.
     public var driversURL: URL?
+    /// Nil: the pinned virtio-win RPM's own URL.
+    public var virtioDriversURL: URL?
     /// Nil: `VMScreenshot.defaultDirectory()`.
     public var screenshotDirectory: URL?
     public var logDisplaySizeRequests: Bool
@@ -125,6 +145,7 @@ public struct AppLocations: Sendable, Equatable {
             imageAssets: a.imageAssets ?? AppPreferences.checkedFolder(p.imageAssets),
             guestDrivers: a.guestDrivers ?? AppPreferences.checkedFolder(p.guestDrivers),
             driversURL: a.driversURL ?? AppPreferences.checkedURL(p.driversURL),
+            virtioDriversURL: a.virtioDriversURL ?? AppPreferences.checkedURL(p.virtioDriversURL),
             screenshotDirectory: a.screenshotDirectory ?? AppPreferences.checkedFolder(p.screenshotDirectory),
             logDisplaySizeRequests: a.displayLog || p.logDisplaySizeRequests)
     }

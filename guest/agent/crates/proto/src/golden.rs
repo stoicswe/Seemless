@@ -35,6 +35,7 @@ pub(crate) fn cases() -> Vec<(&'static str, Envelope)> {
                     ],
                     agent_version: "0.0.1".into(),
                     gpu_adapter: "Virtio GPU 3D — Neptune".into(),
+                    runtimes: vec![],
                 }),
             ),
         ),

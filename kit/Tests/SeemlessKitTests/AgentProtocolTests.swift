@@ -266,6 +266,24 @@ private actor StateLog {
         #expect(s.driverVersions[0].version == "1")
     }
 
+    @Test func guestInfoRuntimesKeepOnlyKnownNamesOnce() {
+        var info = Seemless_V1_GuestInfo()
+        info.runtimes = [
+            .with { $0.name = "webview2"; $0.state = .installed; $0.version = "131.0.2903.112" },
+            .with { $0.name = "evil"; $0.state = .installed },
+            .with { $0.name = "webview2"; $0.state = .failed },
+            .with { $0.name = "directx"; $0.state = .UNRECOGNIZED(9); $0.detail = "no network\u{7}; retry " + String(repeating: "x", count: 500) },
+            .with { $0.name = "vcredist-x64"; $0.state = .pending; $0.version = String(repeating: "9", count: 300) },
+        ]
+        let s = AgentClient.sanitized(info)
+        #expect(s.runtimes.map(\.name) == ["webview2", "directx", "vcredist-x64"])
+        #expect(s.runtimes[0].state == .installed && s.runtimes[0].version == "131.0.2903.112")
+        #expect(s.runtimes[1].state == .unspecified)
+        #expect(s.runtimes[1].detail.hasPrefix("no network; retry"))
+        #expect(s.runtimes[1].detail.unicodeScalars.count == AgentClient.maxGuestInfoText)
+        #expect(s.runtimes[2].version.count == 64)
+    }
+
     @Test func scriptedEventsArriveInOrderAndHostMessagesAreSeen() async throws {
         let s = try script("""
             {"steps": [

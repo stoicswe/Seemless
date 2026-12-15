@@ -1,0 +1,57 @@
+From: Seemless contributors
+Subject: [PATCH] hw/nvme: model and firmware-rev properties
+
+Why: a VM's "Present as a physical PC" option (docs/spikes/vm-identity.md)
+gives the system disk a plain model name instead of "QEMU NVMe Ctrl" and a
+firmware revision that is not the QEMU version. Windows shows the
+controller's Identify model as the disk's name (Device Manager, Disk
+Management, Get-PhysicalDisk). QEMU has a `serial` property but hardcodes
+the other two.
+
+What: two optional string properties on `nvme`, `model` (Identify MN, 40
+bytes) and `firmware-rev` (Identify FR, 8 bytes), space-padded and cut to
+size like `serial`. Unset, the controller reports exactly what it did before.
+The PCI IDs stay (Windows' stornvme binds by class code).
+
+Upstream: applies to utmapp/qemu and upstream QEMU's hw/nvme; kept local
+(CLAUDE.md).
+---
+diff --git a/hw/nvme/ctrl.c b/hw/nvme/ctrl.c
+index a43407e..b650e53 100644
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -8816,8 +8816,10 @@ static void nvme_init_ctrl(NvmeCtrl *n, PCIDevice *pci_dev)
+ 
+     id->vid = cpu_to_le16(pci_get_word(pci_conf + PCI_VENDOR_ID));
+     id->ssvid = cpu_to_le16(pci_get_word(pci_conf + PCI_SUBSYSTEM_VENDOR_ID));
+-    strpadcpy((char *)id->mn, sizeof(id->mn), "QEMU NVMe Ctrl", ' ');
+-    strpadcpy((char *)id->fr, sizeof(id->fr), QEMU_VERSION, ' ');
++    strpadcpy((char *)id->mn, sizeof(id->mn),
++              n->params.model ? n->params.model : "QEMU NVMe Ctrl", ' ');
++    strpadcpy((char *)id->fr, sizeof(id->fr),
++              n->params.firmware_rev ? n->params.firmware_rev : QEMU_VERSION, ' ');
+     strpadcpy((char *)id->sn, sizeof(id->sn), n->params.serial, ' ');
+ 
+     id->cntlid = cpu_to_le16(n->cntlid);
+@@ -9090,6 +9092,8 @@ static const Property nvme_props[] = {
+     DEFINE_PROP_LINK("subsys", NvmeCtrl, subsys, TYPE_NVME_SUBSYS,
+                      NvmeSubsystem *),
+     DEFINE_PROP_STRING("serial", NvmeCtrl, params.serial),
++    DEFINE_PROP_STRING("model", NvmeCtrl, params.model),
++    DEFINE_PROP_STRING("firmware-rev", NvmeCtrl, params.firmware_rev),
+     DEFINE_PROP_UINT32("cmb_size_mb", NvmeCtrl, params.cmb_size_mb, 0),
+     DEFINE_PROP_UINT32("num_queues", NvmeCtrl, params.num_queues, 0),
+     DEFINE_PROP_UINT32("max_ioqpairs", NvmeCtrl, params.max_ioqpairs, 64),
+diff --git a/hw/nvme/nvme.h b/hw/nvme/nvme.h
+index bb0d369..87f941d 100644
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -535,6 +535,8 @@ typedef struct NvmeCQueue {
+ 
+ typedef struct NvmeParams {
+     char     *serial;
++    char     *model;
++    char     *firmware_rev;
+     uint32_t num_queues; /* deprecated since 5.1 */
+     uint32_t max_ioqpairs;
+     uint16_t msix_qsize;

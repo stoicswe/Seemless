@@ -65,6 +65,53 @@ import Testing
         }
     }
 
+    @Test func systemSoundsSettingGoesInSetHostInfo() async throws {
+        try await withMock(try script(signedIn("Seemless")), connections: 3) { socket, mock in
+            final class Setting: @unchecked Sendable {
+                private let lock = NSLock()
+                private var v: Bool? = false
+                var value: Bool? { get { lock.withLock { v } } set { lock.withLock { v = newValue } } }
+            }
+            let setting = Setting()
+            let mute = Setting()
+            mute.value = true
+            var c = config(socket, setup: false)
+            c.systemSounds = { setting.value }
+            c.muteToastSounds = { mute.value ?? true }
+            let link = AgentLink(c) {}
+            // The mock keeps the last connection's messages.
+            func sent() async -> [Seemless_V1_SetHostInfo.SystemSounds] {
+                await mock.messages.compactMap { env -> Seemless_V1_SetHostInfo.SystemSounds? in
+                    if case .setHostInfo(let h) = env.body { h.systemSounds } else { nil }
+                }
+            }
+            let off = try #require(await link.sync())
+            #expect(off.systemSoundsSent == false && off.toastSoundsMutedSent == true)
+            #expect(await sent() == [.off])
+            #expect(await mock.messages.contains { if case .setHostInfo(let h) = $0.body { h.muteToastSounds } else { false } })
+            setting.value = true
+            mute.value = false // Mac notifications off: the guest's toasts may sound
+            let on = try #require(await link.sync())
+            #expect(on.systemSoundsSent == true && on.toastSoundsMutedSent == false)
+            #expect(await sent() == [.on])
+            #expect(await mock.messages.contains { if case .setHostInfo(let h) = $0.body { !h.muteToastSounds } else { false } })
+            // An unknown setting sends nothing about sounds.
+            setting.value = nil
+            let unknown = try #require(await link.sync())
+            #expect(unknown.systemSoundsSent == nil && unknown.toastSoundsMutedSent == nil)
+            #expect(await sent() == [.unspecified])
+        }
+    }
+
+    @Test func systemSoundsAreOffInNewAndOlderConfigs() throws {
+        #expect(VMConfig(name: "x").systemSounds == false)
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(VMConfig(name: "x", systemSounds: true))) as! [String: Any]
+        #expect(json["systemSounds"] as? Bool == true)
+        json.removeValue(forKey: "systemSounds") // a config.json from before the setting
+        let old = try JSONDecoder().decode(VMConfig.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(old.systemSounds == false)
+    }
+
     @Test func oobeLockedOrOldAgentsDoNotEndTheSetup() async throws {
         for json in [signedIn("defaultuser0"), signedIn("Seemless", locked: true),
                      #"{"capabilities": ["core.v1"], "steps": [{"send": {"sessionState": {"loggedOn": true, "user": "Seemless"}}}]}"#] {

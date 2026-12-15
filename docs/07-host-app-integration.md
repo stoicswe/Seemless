@@ -65,7 +65,9 @@ Windows…" on the empty library).
    components (QEMU stack, `image/` assets), the 3D guest driver (a warning
    only: without it Windows installs with basic graphics; since Q13 the
    step downloads UTM's signed release with a progress bar, or shows the
-   offline error with Try Again, and Install waits for a running download),
+   offline error with Try Again, and Install waits for a running download;
+   a second line does the same for NetKVM + vioserial from Fedora's
+   virtio-win RPM, owner 2026-12-14),
    and the user's
    own ISO with a link to Microsoft's download page. Seemless never ships or
    downloads Windows.

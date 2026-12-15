@@ -200,7 +200,7 @@ enum BenchFixtures {
         let failing = #",{"name":"pso_create_first","variant":"dxbc","unit":"ns","per_sample":1,"samples":[5]}"#
         var new = try BenchFixtures.report(BenchFixtures.raw(target: "host", quick: true, hash: "0x12345678", extraTests: failing))
         new.config["frames"] = 30
-        new.device.shaderModel = "6.0"
+        new.device?.shaderModel = "6.0"
         new.environment.powerSource = "Battery Power"
         let c = BenchComparison.compare(base, new)
         #expect(c.warnings.contains("different targets: guest vs host"))
@@ -414,5 +414,151 @@ enum BenchFixtures {
         #expect(cmd.environment["NPT_D3D12_LIBRARY_PATH"] == "/other.dylib")
         #expect(cmd.environment["VKD3D_SHADER_MODEL"] == "6_6")
         #expect(cmd.environment["NPT_BACKEND"] == "dxmt")
+    }
+}
+
+@Suite struct ZenBenchTests {
+    static let env = BenchReport.Environment(command: "seemlessctl bench zen", hostModel: "Mac15,3", macOS: "27.3",
+                                             powerSource: "AC Power", seemlessRevision: "abc", backendLibrary: "build/app/Seemless.app",
+                                             backendSHA256: nil, environment: [:], vm: nil)
+
+    static func sample(_ serial: UInt64, cpu: Double = 1, gpu: Double? = 2, visible: Int = 4, drawn: Int = 4) -> ZenBenchSample {
+        ZenBenchSample(pid: 7, serial: serial, wall: 1000 + Double(serial) / 60, cpuMs: cpu, gpuMs: gpu,
+                       latencyMs: gpu.map { $0 + 1 }, visible: visible, drawn: drawn)
+    }
+
+    @Test func parsesScenarios() throws {
+        #expect(try ZenBenchScenario.parse("4") == ZenBenchScenario(windows: 4, live: 4))
+        #expect(try ZenBenchScenario.parse("4:1").name == "w4l1")
+        #expect(try ZenBenchScenario.parse("2").name == "w2")
+        #expect(try ZenBenchScenario.parse("4:1").guestProgram(lifetimeSeconds: 90) == "zenbench-4-1-90.exe")
+        for bad in ["0", "17", "4:5", "4:-1", "x", "4:1:1", ""] {
+            #expect(throws: ZenBench.Failure.self) { try ZenBenchScenario.parse(bad) }
+        }
+    }
+
+    @Test func readsSampleLinesAndSkipsBadOnes() {
+        var data = Self.sample(1).line() + Self.sample(2, drawn: 0).line()
+        data += Data("not json\n".utf8)
+        data += Self.sample(3, cpu: -1).line()                     // negative time
+        data += Self.sample(4, visible: 1, drawn: 2).line()        // more drawn than visible
+        let (samples, skipped) = ZenBenchSample.read(data)
+        #expect(samples.map(\.serial) == [1, 2])
+        #expect(skipped == 3)
+    }
+
+    @Test func metricsPerScenario() {
+        let sc = ZenBenchScenario(windows: 4, live: 1)
+        let samples = [Self.sample(1, gpu: 2, drawn: 4), Self.sample(2, gpu: 4, drawn: 2), Self.sample(3, gpu: nil, drawn: 0)]
+        let m = ZenBench.metrics(sc, samples: samples, seconds: 2, cpu: .init(seemless: 0.5, windowServer: 1))
+        #expect(m["frame_cpu.w4l1"]?.summary.count == 3)
+        #expect(m["frame_gpu.w4l1"]?.summary.count == 2, "frames that drew nothing have no GPU time")
+        #expect(m["window_gpu.w4l1"]?.summary.max == 2)               // 4 ms / 2 windows, 2 ms / 4 windows
+        #expect(m["presents_rate.w4l1"]?.summary.p50 == 3)             // 6 presents in 2 s
+        #expect(m["frames_rate.w4l1"]?.summary.p50 == 1.5)
+        // A second process (per-app host) seeing the same frames counts once.
+        var two = samples
+        two += samples.map { var x = $0; x.pid = 8; return x }
+        #expect(ZenBench.metrics(sc, samples: two, seconds: 2, cpu: .init(seemless: 0.5, windowServer: 1))["frames_rate.w4l1"]?.summary.p50 == 1.5)
+        #expect(m["seemless_cpu.w4l1"]?.summary.p50 == 25)
+        #expect(m["cpu_per_window.w4l1"]?.summary.p50 == 6.25)
+        #expect(m["windowserver_cpu.w4l1"]?.summary.p50 == 50)
+        #expect(m["presents_rate.w4l1"]?.better == .lower)
+    }
+
+    @Test func reportRoundTripsAndCompares() throws {
+        let sc = ZenBenchScenario(windows: 2, live: 2)
+        let info = ZenBenchInfo(runs: [.init(scenario: sc, seconds: 2, frames: 3, processes: 1, skipped: 0)],
+                                appHosts: false, atlas: true, guestDisplay: "1464x996", warmupSeconds: 5,
+                                agentVersion: "0.0.13")
+        let base = ZenBench.report(label: "before", environment: Self.env, info: info,
+                                   metrics: ZenBench.metrics(sc, samples: [Self.sample(1, drawn: 2)], seconds: 2,
+                                                             cpu: .init(seemless: 1, windowServer: 1)),
+                                   errors: [])
+        let loaded = try BenchReport.load(try base.encoded())
+        #expect(loaded == base)
+        #expect(loaded.kind == "zen" && loaded.raw == nil && loaded.device == nil)
+        #expect(loaded.orderedMetricIDs.first == "frame_cpu.w2")
+        #expect(loaded.text().contains("bench zen · before"))
+        var after = base
+        after.label = "after"
+        after.metrics["seemless_cpu.w2"]?.summary.p50 = 10       // 50 % → 10 %
+        let c = BenchComparison.compare(base, after)
+        #expect(c.rows.first { $0.id == "seemless_cpu.w2" }?.verdict == .better)
+        #expect(c.worse.isEmpty)
+        #expect(c.warnings.isEmpty)
+    }
+
+    /// Reports written before Zen reports existed still load.
+    @Test func d3d12BaselinesStillLoad() throws {
+        let dir = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../docs/bench").standardizedFileURL
+        let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.contains("dxmt") || $0.lastPathComponent.contains("vkd3d") }
+        #expect(!files.isEmpty)
+        for f in files {
+            let r = try BenchReport.load(Data(contentsOf: f))
+            #expect(r.kind == "d3d12" && r.raw != nil && r.zen == nil, "\(f.lastPathComponent)")
+        }
+    }
+}
+
+@Suite struct ZenBenchProcessTests {
+    @Test func cpuTimeFormats() {
+        #expect(ZenBenchProcess.seconds("0:00.12") == 0.12)
+        #expect(ZenBenchProcess.seconds("38:38.59") == 38 * 60 + 38.59)
+        #expect(ZenBenchProcess.seconds("1:02:03.45") == 3723.45)
+        #expect(ZenBenchProcess.seconds("2-01:02:03") == 176_523.0)
+        #expect(ZenBenchProcess.seconds("x") == nil)
+        #expect(ZenBenchProcess.seconds("1:2:3:4") == nil)
+    }
+
+    @Test func picksTheAppAndItsHosts() {
+        let text = """
+          410     1 38:38.59 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon
+          900     1  0:01.50 /x/Seemless.app/Contents/MacOS/Seemless --root /r --open zen:vm
+          901     1  0:00.50 /r/app-hosts/vm/h/a.exe.app/Contents/MacOS/SeemlessAppHost --seemless-app-host {"appKey":"a","parentPID":900}
+          902     1  0:00.70 /r/app-hosts/vm/h/b.exe.app/Contents/MacOS/SeemlessAppHost --seemless-app-host {"appKey":"b","parentPID":9001}
+        bad line
+        """
+        let all = ZenBenchProcess.parse(text)
+        #expect(all.count == 4)
+        #expect(ZenBenchProcess.zen(all, appPID: 900).map(\.pid) == [900, 901])
+        var later = all
+        later[1].cpuSeconds = 3.5
+        later[2].cpuSeconds = 1.0
+        later.append(ZenBenchProcess(pid: 903, ppid: 1, cpuSeconds: 0.25, command: "new"))
+        #expect(ZenBenchProcess.used(from: ZenBenchProcess.zen(all, appPID: 900), to: ZenBenchProcess.zen(later, appPID: 900)) == 2.5)
+        #expect(ZenBenchProcess.used(from: [], to: [later[4]]) == 0.25)
+    }
+}
+
+@Suite struct ZenBenchLaunchTests {
+    @Test func appTakesTheSampleFolder() {
+        let a = AppLaunchArguments.parse(["--open", "zen:vm", "--zen-bench-out", "samples"],
+                                         currentDirectory: URL(filePath: "/tmp/b", directoryHint: .isDirectory))
+        #expect(a.zenBenchOut?.path(percentEncoded: false).hasPrefix("/tmp/b/samples") == true)
+        #expect(a.problems.isEmpty)
+        #expect(!AppLaunchArguments.parse(["--zen-bench-out"]).problems.isEmpty, "needs a value")
+    }
+
+    @Test func hostsGetItAsAnAbsolutePath() throws {
+        var l = AppHostLaunch(vm: "vm", appKey: "a", runDirectory: "/r", agentSocket: "/r/a", qmpSocket: "/r/q",
+                              pointsPerPixel: 1, activate: false, parentPID: 1, zenBenchOut: "/tmp/s")
+        #expect(try AppHostLaunch.parse(l.arguments).zenBenchOut == "/tmp/s")
+        l.zenBenchOut = "relative"
+        #expect(throws: AppHostError.self) { try AppHostLaunch.parse(l.arguments) }
+    }
+}
+
+@Suite struct ZenBenchVisibleTests {
+    static func s(_ pid: Int32, _ wall: Double, _ visible: Int) -> ZenBenchSample {
+        ZenBenchSample(pid: pid, serial: 1, wall: wall, cpuMs: 1, gpuMs: nil, latencyMs: nil, visible: visible, drawn: 0)
+    }
+
+    @Test func sumsTheLatestSampleOfEachProcess() {
+        let samples = [Self.s(1, 10.0, 0), Self.s(2, 10.2, 2), Self.s(2, 10.9, 4), Self.s(3, 8.0, 5), Self.s(1, 10.5, 1)]
+        #expect(ZenBench.visible(samples, at: 11) == 5)          // pid 1: 1, pid 2: 4, pid 3 too old
+        #expect(ZenBench.visible(samples, at: 10.3) == 2)        // pid 1: 0, pid 2: 2
+        #expect(ZenBench.visible([], at: 1) == 0)
     }
 }

@@ -80,12 +80,16 @@ and shows each Windows window as a native Mac window. The plan lives in
   `drivers status --guest-drivers <dir>`; `vm run --agent-link-skip
   all|time|hostinfo` (repeatable) is the agent-link debugging switch.
 - VM settings: `seemlessctl vm set` (cpus, memory, disk grow, boot order, TPM,
-  firmware wait, forwards), `vm media attach|detach|list`, `vm restart`,
+  firmware wait, forwards, `--system-sounds on|off` = Windows system sounds,
+  off by default, also while running (docs/06 "Windows system sounds"; in the
+  guest `seemless-agent-svc sounds`), `--physical-pc on|off` = Present as a physical PC:
+  SMBIOS/ACPI/disk identity, docs/spikes/vm-identity.md; check with
+  `vm probe-identity --out x.txt` on a stopped VM, snapshot the disk first), `vm media attach|detach|list`, `vm restart`,
   `vm firmware reset-vars|reset-tpm`, `vm screendump --out x.png` (see the
   guest screen yourself), `vm run --firmware-setup|--cd-prompt`,
   `vm open <installer.exe|.msi>` (Open in Seemless; VM must be running).
 - App (WP3.0): `scripts/build-app.sh [--open]` → `build/app/Seemless.app`.
-  Signed with `SEEMLESS_SIGN_IDENTITY`, else "Seemless Self-Signed", else the
+  Signed with `--sign-identity <id>` (or `SEEMLESS_SIGN_IDENTITY`), else "Seemless Self-Signed", else the
   first "Apple Development:" identity, else ad-hoc (`-` forces it); a stable
   identity keeps the Keychain's Always Allow for the Windows password across
   rebuilds.
@@ -105,10 +109,12 @@ and shows each Windows window as a native Mac window. The plan lives in
 - Release app (P1, WP8.1/8.2/8.5; runbook `docs/release.md`):
   `scripts/package-release.sh` → `build/release/` (self-contained
   `Seemless.app`, dmg, zip; audit, ad-hoc signing without
-  `SEEMLESS_SIGN_IDENTITY`; Preview 1 uses the owner's self-signed identity
+  `--sign-identity` (flags `--sign-identity`, `--keychain`,
+  `--notary-profile`; the `SEEMLESS_SIGN_*`/`SEEMLESS_NOTARY_PROFILE`
+  variables still work for CI, flags win); Preview 1 uses the owner's self-signed identity
   from `scripts/release/make-signing-cert.sh`, not notarized. Never create
   that identity yourself; test with a throwaway keychain and
-  `SEEMLESS_SIGN_KEYCHAIN`).
+  `--keychain`).
   `scripts/release/source-archive.sh` writes the source offer. Every
   library in the app is built from pinned source (`build-deps.sh` builds
   GLib, OpenSSL & co. hermetically, without Homebrew's bottles); the
@@ -129,13 +135,34 @@ and shows each Windows window as a native Mac window. The plan lives in
   `seemlessctl mock-agent --socket /tmp/x.sock [--script proto/mock/notepad.json]`
   serves a fake agent; `seemlessctl agent hello|info --socket <path>` (or
   `--name <vm>`) talks to it. `agent windows [--follow s]` prints a VM's
-  real window list, `agent hittest --id N x y` one hit test (WP5.2),
+  real window list, `agent hittest --id N x y` one hit test (WP5.2), `agent close --id N` closes a guest window,
   `agent programs [--search w] [--icons <dir>] [--launch <key|name>]` the installed
-  programs (ListApps/Launch, agent 0.0.13; the app's Programs grid, docs/05). `agent atlas [--seconds N]
+  programs (ListApps/Launch, agent 0.0.13; the app's Programs grid, docs/05),
+  `agent notifications [--follow s] [--activate id] [--dismiss id] [--icons dir]` the guest's
+  Windows toasts as the app would post them (notifications.v1, agent 0.0.15; per VM
+  `seemlessctl zen --notifications on|off`, VM ▸ Show Windows Notifications; docs/05
+  "Notifications"). `agent atlas [--seconds N]
   [--check-pixels]` holds the atlas lease, prints validated `AtlasFrame`s
   and checks every display frame's slots (WP5.4);
   per VM, `seemlessctl zen --atlas off` (VM ▸ Use Per-Window Capture in Zen) runs Zen without the atlas (tier 2 only). Socket paths must be under 104 bytes: use
   `/tmp`, not the scratchpad.
+- Guest programs and FineWine's runner (WP6.9, D18, process.v1, agent 0.0.17;
+  `docs/spikes/finewine-runner.md`): `seemlessctl agent launch --name <vm>
+  --path 'C:\…\x.exe' [--arg a]… | --app-key <key> [--wait tree|process]
+  [--kill-after s] [--force]` starts a program unelevated (Explorer as
+  parent) and exits with its code (& 0xFF); arguments that start with `-`
+  need `--arg=-x`. The agent channel takes one client: with the app in Zen
+  use the runner instead. `seemlessctl finewine install-runner|uninstall-runner|status
+  [--finewine-root <dir>]` writes FineWine's `Runtimes/seemless/runtime.json`
+  (never Steam; app: Settings ▸ General ▸ FineWine). The runner is
+  `Seemless.app/Contents/Helpers/seemless-finewine-runner` (contract v1 §2A,
+  argv only); `--root <dir>` is a Seemless-only test option. It talks to the
+  app's broker (`/tmp/seemless-<uid>/runner*.sock`) and starts the app with
+  `--runner-broker`; `seemlessctl finewine broker --root <r> --agent-socket
+  <mock socket>` is a broker without the app. Contract test:
+  `swift test --package-path kit --filter FineWineRunnerContractTests`
+  (fixtures in `kit/Tests/SeemlessKitTests/Fixtures/finewine-runner-v1/`;
+  mock agent script `proto/mock/process.json`).
 - Zen mode (Z1 preview, docs/05): needs a VM run with `--export-display`.
   `--open zen:<vm>` (app launch argument) enters it at launch,
   `seemlessctl developer --agent-socket <mock-agent socket>` (app: Settings ▸
@@ -178,9 +205,11 @@ and shows each Windows window as a native Mac window. The plan lives in
   `build/guest-drivers` (viogpu3d + netkvm + vioserial copied from
   `build/s3/drivers` and `build/wp42/drivers`). Releases download UTM's
   signed viogpu3d on first run (Q13): `seemlessctl drivers [status]`,
-  `drivers fetch [--root] [--url]`; the app's Driver download URL setting
-  (or `--drivers-url`) fetches
-  the same pinned file from a local server for tests. A developer's
+  `drivers fetch [--root] [--release <name>] [--url]`; NetKVM + vioserial
+  come the same way from Fedora's virtio-win RPM (283 MB; cached copy in
+  `build/virtio-win-0.1.302/`). The app's Driver download URL and virtio-win
+  download URL settings (or `--drivers-url`, `--virtio-drivers-url`) fetch
+  the same pinned files from a local server for tests. A developer's
   `build/guest-drivers` means no download: test the download with a bundle
   copied outside the repo. Per-VM display settings:
   `vms/<name>/display.json`.
@@ -189,6 +218,13 @@ and shows each Windows window as a native Mac window. The plan lives in
   build/prefix/lib/libvkd3d-proton-d3d12.dylib` (ladder rungs 1–3 on the
   host); `guest/tools/d3d12test/build.sh` builds the guest test exe.
   Runbook: `docs/spikes/WP7.5-d3d12-host-backend.md`.
+- App stack D3D12 (D3c, owner): `build-deps.sh dxmt` builds DXMT's umbrella
+  (`patches/dxmt-d3d12/`, D3D11 + DXGI + D3D12) into `build/prefix`; the app
+  uses it for D3D12 by default. The per-VM setting "Direct3D 12" (VM Settings ▸
+  Graphics & Network, `vm set --d3d12 dxmt|vkd3d-proton`) picks vkd3d-proton
+  as the fallback until titles run (WP7.10f). Releases bundle Apple's
+  `libmetalirconverter.dylib` unmodified (pinned SHA-256; audit exception by
+  hash; `sign-app.sh` keeps Apple's signature; docs/release.md).
 - D3D12 → Metal backend (WP7.10, D3c): `scripts/wp76/build-dxmt-d3d12.sh`
   (DXMT pin + `patches/dxmt-d3d12/` + generated DirectX-Headers; needs
   Xcode's Metal Toolchain) → `build/wp76/prefix/lib/libdxmt-native.dylib`
@@ -197,7 +233,10 @@ and shows each Windows window as a native Mac window. The plan lives in
   In the guest (WP7.10b): `bench d3d12 --library <dylib> --d3d11-library <dylib>
   --renderer-prefix build/wp76/virgl-prefix` (absolute paths; no capset overrides).
   `scripts/wp76/test-shader-frontend.sh` tests the DXIL front-end selection
-  and the Metal Shader Converter loader. D3D12 submits through Metal 4 by
+  and the Metal Shader Converter loader. With Apple's converter installed
+  (`/usr/local/lib`, header in `/usr/local/include/metal_irconverter/`, 4.0.4
+  pinned in versions.lock) DXIL compiles through it at SM 6.6 (WP7.10b part 2);
+  the host and guest ladders include an `sm66` compute check. D3D12 submits through Metal 4 by
   default (WP7.10d); Metal 3 is the per-VM setting "Direct3D 12 submission"
   (VM Settings ▸ Graphics & Network, `vm set --d3d12-submission metal3`, bench
   `--d3d12-submission`). **No environment switches anywhere (owner,
@@ -212,6 +251,10 @@ and shows each Windows window as a native Mac window. The plan lives in
   QMP, reads results after power-off) or `--target host [--library <dylib>]` (no VM).
   `bench compare before.json after.json` (exit 1 if worse), `bench show x.json`.
   Baselines in `docs/bench/`.
+- Zen bench (`docs/testing/zen-bench.md`): `guest/tools/zenbench/build.sh`, then, with
+  the VM running exported and Seemless quit, `seemlessctl bench zen --root <r> --name <vm>
+  [--scenarios 1,2,4,4:1] [--app <Seemless.app>] --out x.json`. It starts the app with
+  `--zen-bench-out <dir>` (per-frame samples) and reads CPU with `ps`.
 - Tests: `swift test --package-path kit` (integration tests boot real QEMU to
   firmware; they skip themselves if `build/prefix` is missing).
 - Smoke-boot the stack: `scripts/smoke-qemu.sh` (headless) or `--window`

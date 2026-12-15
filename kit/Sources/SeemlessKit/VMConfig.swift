@@ -16,6 +16,10 @@ public struct VMConfig: Codable, Sendable, Equatable {
     /// matters with the `dxmt` backend; passed to the renderer by
     /// `QEMUCommand` (there are no environment switches, owner 2026-12-14).
     public var d3d12Submission: D3D12Submission
+    /// Which library provides Direct3D 12 with the `dxmt` backend: DXMT's own
+    /// D3D12 (D3c, WP7.10; default) or vkd3d-proton on MoltenVK, kept as a
+    /// fallback until real titles run on DXMT (WP7.10f).
+    public var d3d12Implementation: D3D12Implementation
     public var network: NetworkMode
     public var portForwards: [PortForward]
     /// Stable MAC so Windows does not see a new NIC on every boot.
@@ -41,6 +45,15 @@ public struct VMConfig: Codable, Sendable, Equatable {
     /// the release this VM's setup installs. nil for a normal VM. Zen mode
     /// is off for these VMs for now (docs/05).
     public var wacos: WacOSRelease?
+    /// "Present as a physical PC" (owner, 2026-12-14): off by default. A
+    /// generic PC's SMBIOS, ACPI OEM IDs and device strings instead of
+    /// QEMU's (`HardwareIdentity`, docs/spikes/vm-identity.md).
+    public var hardwareIdentity: HardwareIdentity
+    /// "Windows system sounds" (owner, 2026-12-14): off by default, so the
+    /// only sound from the VM is the programs' audio. Applied by the agent
+    /// (`SetHostInfo.system_sounds`, docs/06 "Sounds"); can change while
+    /// the VM runs. On restores Windows' default scheme.
+    public var systemSounds: Bool
 
     public init(
         name: String = "default",
@@ -49,6 +62,7 @@ public struct VMConfig: Codable, Sendable, Equatable {
         diskSizeGiB: Int = 64,
         graphicsBackend: GraphicsBackend = .dxmt,
         d3d12Submission: D3D12Submission = .metal4,
+        d3d12Implementation: D3D12Implementation = .dxmt,
         network: NetworkMode = .user,
         portForwards: [PortForward] = [],
         macAddress: String = VMConfig.randomMAC(),
@@ -56,7 +70,9 @@ public struct VMConfig: Codable, Sendable, Equatable {
         media: [AttachedMedia] = [],
         offlineUntilSetupDone: Bool = false,
         quarantine: Quarantine? = nil,
-        wacos: WacOSRelease? = nil
+        wacos: WacOSRelease? = nil,
+        hardwareIdentity: HardwareIdentity = HardwareIdentity(),
+        systemSounds: Bool = false
     ) {
         self.name = name
         self.cpuCount = cpuCount
@@ -64,6 +80,7 @@ public struct VMConfig: Codable, Sendable, Equatable {
         self.diskSizeGiB = diskSizeGiB
         self.graphicsBackend = graphicsBackend
         self.d3d12Submission = d3d12Submission
+        self.d3d12Implementation = d3d12Implementation
         self.network = network
         self.portForwards = portForwards
         self.macAddress = macAddress
@@ -72,12 +89,15 @@ public struct VMConfig: Codable, Sendable, Equatable {
         self.offlineUntilSetupDone = offlineUntilSetupDone
         self.quarantine = quarantine
         self.wacos = wacos
+        self.hardwareIdentity = hardwareIdentity
+        self.systemSounds = systemSounds
     }
 
     private enum CodingKeys: String, CodingKey {
-        case name, cpuCount, memoryMiB, diskSizeGiB, graphicsBackend, d3d12Submission, network, portForwards, macAddress,
+        case name, cpuCount, memoryMiB, diskSizeGiB, graphicsBackend, d3d12Submission, d3d12Implementation, network,
+             portForwards, macAddress,
              boot, media,
-             offlineUntilSetupDone, quarantine, wacos
+             offlineUntilSetupDone, quarantine, wacos, hardwareIdentity, systemSounds
     }
 
     /// Fields added after the first release decode with defaults, so older
@@ -90,6 +110,7 @@ public struct VMConfig: Codable, Sendable, Equatable {
         diskSizeGiB = try c.decode(Int.self, forKey: .diskSizeGiB)
         graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .dxmt
         d3d12Submission = try c.decodeIfPresent(D3D12Submission.self, forKey: .d3d12Submission) ?? .metal4
+        d3d12Implementation = try c.decodeIfPresent(D3D12Implementation.self, forKey: .d3d12Implementation) ?? .dxmt
         network = try c.decodeIfPresent(NetworkMode.self, forKey: .network) ?? .user
         portForwards = try c.decodeIfPresent([PortForward].self, forKey: .portForwards) ?? []
         macAddress = try c.decode(String.self, forKey: .macAddress)
@@ -98,7 +119,13 @@ public struct VMConfig: Codable, Sendable, Equatable {
         offlineUntilSetupDone = try c.decodeIfPresent(Bool.self, forKey: .offlineUntilSetupDone) ?? false
         quarantine = try c.decodeIfPresent(Quarantine.self, forKey: .quarantine)
         wacos = try c.decodeIfPresent(WacOSRelease.self, forKey: .wacos)
+        hardwareIdentity = try c.decodeIfPresent(HardwareIdentity.self, forKey: .hardwareIdentity) ?? HardwareIdentity()
+        systemSounds = try c.decodeIfPresent(Bool.self, forKey: .systemSounds) ?? false
     }
+
+    /// The NIC's MAC on the command line: `macAddress`, or the hardware
+    /// identity's OUI with the same last three bytes.
+    public var effectiveMACAddress: String { hardwareIdentity.macAddress(base: macAddress) }
 
     /// Firmware-level settings: what the UEFI firmware tries first and which
     /// platform devices exist.
@@ -174,6 +201,14 @@ public struct VMConfig: Codable, Sendable, Equatable {
         case metal3
     }
 
+    /// The library behind Direct3D 12 (with the `dxmt` backend).
+    public enum D3D12Implementation: String, Codable, Sendable, CaseIterable {
+        /// DXMT's D3D12 on Metal (D3c). Default.
+        case dxmt
+        /// vkd3d-proton on MoltenVK (D3a, WP7.5): the fallback.
+        case vkd3dProton = "vkd3d-proton"
+    }
+
     public enum NetworkMode: String, Codable, Sendable {
         /// QEMU user networking (slirp). Default (docs/02, R11).
         case user
@@ -242,6 +277,7 @@ public struct VMConfig: Codable, Sendable, Equatable {
         if media.contains(where: { !$0.path.hasPrefix("/") }) {
             errors.append("media paths must be absolute")
         }
+        errors += hardwareIdentity.validationErrors()
         return errors
     }
 }

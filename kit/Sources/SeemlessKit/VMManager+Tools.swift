@@ -11,10 +11,12 @@ extension VMManager {
     }
 
     public enum ToolsError: Error, Equatable, CustomStringConvertible {
-        case noISO(String), badVersion(String), didNotReturn(String, String)
+        case noISO(String), badVersion(String), didNotReturn(String, String), didNotStop(Int)
 
         public var description: String {
             switch self {
+            case .didNotStop(let s):
+                return "the agent accepted the update but kept answering for \(s) s; see %ProgramData%\\Seemless\\logs\\tools-update.log in the guest"
             case .noISO(let p): return "no tools ISO at \(p) (build it with guest/tools/build.sh)"
             case .badVersion(let p): return "\(p) holds no valid tools version"
             case .didNotReturn(let want, let last):
@@ -67,14 +69,17 @@ extension VMManager {
         // Windows mounts a hot-plugged CD within a few seconds; until then the
         // agent answers "no volume labelled ...". Retry that for a while.
         let mountDeadline = ContinuousClock.now + .seconds(30)
+        // The connection that asked stays open: the old agent has stopped
+        // once it no longer answers there.
+        let asked: AgentClient
         while true {
             let client = try await agentClient(name, helloTimeout: .seconds(10))
             do {
                 let reply = try await client.request(.updateTools(request), timeout: .seconds(15))
-                await client.close()
                 guard case .ack = reply.body else {
                     throw AgentError.unexpectedReply(expected: "Ack", got: reply.body.map { "\($0)" } ?? "")
                 }
+                asked = client
                 break
             } catch AgentError.remote(let code, let message) where message.hasPrefix("no volume labelled") && ContinuousClock.now < mountDeadline {
                 await client.close()
@@ -82,26 +87,49 @@ extension VMManager {
                 let shown = String(message.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(200))
                 log("waiting for Windows to mount the CD (\(code): \(shown))")
                 try await Task.sleep(for: .seconds(2))
+            } catch AgentError.peerRestarted where ContinuousClock.now < mountDeadline {
+                // A fresh Hello: the service's set changed (its session
+                // agent joined, e.g. just after an earlier update) or it
+                // restarted. Ask again once it has settled; a second install
+                // of the same files is harmless.
+                await client.close()
+                log("the agent sent a fresh Hello; asking again")
+                try await Task.sleep(for: .seconds(5))
             } catch {
                 await client.close()
                 throw error
             }
         }
-        log("update started in the guest; waiting for the agent to come back")
-
+        log("update started in the guest; waiting for the old agent to stop")
         // install.cmd stops the service, swaps the files and starts it again.
-        let deadline = ContinuousClock.now + returnTimeout
-        var last = ""
-        try await Task.sleep(for: .seconds(3))
+        // A Hello counts only once the old agent has stopped: with --force
+        // both report the same version, and returning early left the update
+        // running in the guest while the next command connected.
+        let start = ContinuousClock.now
+        let deadline = start + returnTimeout
+        let stopDeadline = start + min(returnTimeout, ToolsUpdateWatch.stopLimit)
+        var watch = ToolsUpdateWatch(target: target)
+        while watch.phase == .oldAgent {
+            guard ContinuousClock.now < stopDeadline else {
+                await asked.close()
+                throw ToolsError.didNotStop(Int((ContinuousClock.now - start).components.seconds))
+            }
+            let answered = (try? await asked.request(.getGuestInfo(Seemless_V1_GetGuestInfo()), timeout: .seconds(2))) != nil
+            watch.oldAgent(answered: answered)
+            if answered { try await Task.sleep(for: .milliseconds(500)) }
+        }
+        await asked.close()
+        log("old agent stopped; waiting for the new one")
         while ContinuousClock.now < deadline {
             if let client = try? await agentClient(name, helloTimeout: .seconds(3)) {
-                last = GuestTools.version(fromBuild: await client.negotiated?.peerBuild ?? "")
+                let seen = GuestTools.version(fromBuild: await client.negotiated?.peerBuild ?? "")
                 await client.close()
-                if last == target { return last }
+                watch.agent(version: seen)
+                if case .done(let v) = watch.phase { return v }
             }
             try await Task.sleep(for: .seconds(2))
         }
-        throw ToolsError.didNotReturn(target, last)
+        throw ToolsError.didNotReturn(target, watch.lastSeen)
     }
 
     /// A fresh agent connection to VM `name` (core capabilities only).
@@ -111,6 +139,36 @@ extension VMManager {
         var options = AgentClient.Options()
         options.helloTimeout = helloTimeout
         return try await AgentClient.connect(socket: remote.record.run.agentSocket, options: options, connectTimeout: .seconds(2))
+    }
+}
+
+/// When an in-place tools update is over (sans-IO). The old agent answers
+/// for a moment after its Ack, and with `--force` it reports the same
+/// version as the new one, so its Hello must not count: first the old agent
+/// has to stop answering on the connection that asked, then a Hello with the
+/// target version ends the wait.
+public struct ToolsUpdateWatch: Sendable, Equatable {
+    public enum Phase: Sendable, Equatable { case oldAgent, newAgent, done(String) }
+    /// How long the old agent may keep answering after its Ack. install.cmd
+    /// waits 2 s, then stops the service (up to 30 s).
+    public static let stopLimit: Duration = .seconds(60)
+    public let target: String
+    public private(set) var phase: Phase = .oldAgent
+    /// The last version a Hello reported after the old agent stopped.
+    public private(set) var lastSeen = ""
+
+    public init(target: String) { self.target = target }
+
+    /// One query on the connection that asked for the update.
+    public mutating func oldAgent(answered: Bool) {
+        if phase == .oldAgent && !answered { phase = .newAgent }
+    }
+
+    /// A fresh connection's Hello reported `version`.
+    public mutating func agent(version: String) {
+        guard phase == .newAgent else { return }
+        lastSeen = version
+        if version == target { phase = .done(version) }
     }
 }
 
@@ -124,6 +182,8 @@ extension VMManager {
         links[name] = nil
         guard config.allows(.agent) else { return }
         var c = AgentLink.Configuration(socket: run.agentSocket, finishSetupWhenSignedIn: config.offlineUntilSetupDone)
+        c.systemSounds = { [store] in (try? store.load(name))?.systemSounds ?? false }
+        c.muteToastSounds = { [store] in DisplayPreferences.load(store.files(for: name)).notifications }
         c.keepRunning = { [weak vm] in
             guard let vm else { return false }
             switch await vm.state {

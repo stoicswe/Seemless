@@ -19,12 +19,14 @@
 # (the Windows account password, Credentials.swift). An ad-hoc signature is
 # only the binary's hash, so every rebuild looks like a new app and macOS
 # asks for the login password again. The identity is, in order:
-#   SEEMLESS_SIGN_IDENTITY   a name or SHA-1 from
+#   --sign-identity <id>     (or SEEMLESS_SIGN_IDENTITY) a name or SHA-1 from
 #                            `security find-identity -p codesigning`;
 #                            "-" forces ad-hoc
 #   "Seemless Self-Signed"   if scripts/release/make-signing-cert.sh made it
 #   the first "Apple Development:" identity in the keychain
 #   ad-hoc                   when there is none of these
+# --keychain <path> (or SEEMLESS_SIGN_KEYCHAIN) signs from another keychain
+# (tests). Flags win over the variables, which CI keeps using.
 #
 # A self-contained, signed release app (QEMU, libraries, firmware and image
 # assets inside the bundle) is scripts/package-release.sh, which starts from
@@ -39,6 +41,12 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --release) config=release ;;
     --open) open_after=1 ;;
+    --sign-identity) [[ $# -ge 2 ]] || { echo "--sign-identity needs a value" >&2; exit 2; }
+                     export SEEMLESS_SIGN_IDENTITY="$2"; shift ;;
+    --sign-identity=*) export SEEMLESS_SIGN_IDENTITY="${1#*=}" ;;
+    --keychain) [[ $# -ge 2 ]] || { echo "--keychain needs a value" >&2; exit 2; }
+                export SEEMLESS_SIGN_KEYCHAIN="$2"; shift ;;
+    --keychain=*) export SEEMLESS_SIGN_KEYCHAIN="${1#*=}" ;;
     --) shift; app_args=("$@"); break ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
@@ -56,6 +64,11 @@ bundle="$repo/build/app/Seemless.app"
 rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$bin" "$bundle/Contents/MacOS/Seemless"
+# FineWine's runner (WP6.9): Contents/Helpers/seemless-finewine-runner.
+kitconfig=debug; [[ $config == release ]] && kitconfig=release
+swift build --package-path "$repo/kit" -c "$kitconfig" --product seemless-finewine-runner
+mkdir -p "$bundle/Contents/Helpers"
+cp "$(swift build --package-path "$repo/kit" -c "$kitconfig" --show-bin-path)/seemless-finewine-runner" "$bundle/Contents/Helpers/"
 
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -116,9 +129,11 @@ if [[ -z $identity ]]; then
 fi
 sign_flags=(--force --sign "$identity")
 [[ -n "${SEEMLESS_SIGN_KEYCHAIN:-}" ]] && sign_flags+=(--keychain "$SEEMLESS_SIGN_KEYCHAIN")
-if ! codesign "${sign_flags[@]}" "$bundle" 2>"$repo/build/app/codesign.err"; then
+if ! { codesign "${sign_flags[@]}" "$bundle/Contents/Helpers/seemless-finewine-runner" &&
+        codesign "${sign_flags[@]}" "$bundle"; } 2>"$repo/build/app/codesign.err"; then
   echo "warning: signing with '$identity' failed ($(head -1 "$repo/build/app/codesign.err")); signing ad-hoc" >&2
   identity=-
+  codesign --force --sign - "$bundle/Contents/Helpers/seemless-finewine-runner"
   codesign --force --sign - "$bundle"
 fi
 rm -f "$repo/build/app/codesign.err"

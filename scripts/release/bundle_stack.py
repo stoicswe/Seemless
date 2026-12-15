@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Copy the host stack from build/prefix into a Seemless.app (WP8.1).
 
-    python3 -I scripts/release/bundle_stack.py <prefix> <Seemless.app> [--seemlessctl <path>]
+    python3 -I scripts/release/bundle_stack.py <prefix> <Seemless.app> [--seemlessctl <path>] [--helper <path>]...
 
 Layout (HostStack.Layout.appBundle in kit/Sources/SeemlessKit/QEMUCommand.swift):
 
     Contents/Helpers/      qemu-system-aarch64 qemu-img swtpm virgl_render_server [seemlessctl]
+                           [seemless-finewine-runner]
     Contents/Frameworks/   every non-system dylib they load, plus the dlopened ones
     Contents/Resources/qemu/   firmware, option ROMs, keymaps (QEMU gets -L)
 
@@ -22,6 +23,7 @@ scripts/build-deps.sh): a dependency resolving into Homebrew stops the
 build. Writes nothing outside the bundle. scripts/release/audit-bundle.sh checks the
 result.
 """
+import hashlib
 import os
 import shutil
 import subprocess
@@ -46,6 +48,36 @@ DLOPENED = [
     "lib/libvkd3d-proton-d3d12core.dylib", # vkd3d-proton d3d12 -> d3d12core
     "lib/libMoltenVK.dylib",               # vkd3d-proton, @loader_path/libMoltenVK.dylib; venus by leaf name
 ]
+
+# Apple's Metal Shader Converter (WP7.10b part 2, owner "Bundle it", docs/10
+# Q14): DXMT's DXIL front end, dlopened from next to libdxmt-native.dylib.
+# Copied verbatim and never relinked, thinned, stripped or re-signed (Apple's
+# binary and signature, owner 2026-12-14); checked against the SHA-256 pinned
+# in versions.lock (`metal-shader-converter`). Not built from source: the
+# owner installs Apple's package.
+METAL_SHADER_CONVERTER = "/usr/local/lib/libmetalirconverter.dylib"
+
+
+def pinned_sha256(repo, name):
+    for line in open(os.path.join(repo, "scripts", "versions.lock"), encoding="utf-8"):
+        fields = line.split()
+        if fields and fields[0] == name:
+            return fields[-1]
+    raise SystemExit(f"bundle_stack: {name} not in scripts/versions.lock")
+
+
+def add_vendor_verbatim(src, fw_dir, sha256):
+    if not os.path.isfile(src):
+        raise SystemExit(f"bundle_stack: {src} missing: install Apple's Metal Shader Converter "
+                         "(docs/release.md); the release bundles it (docs/10 Q14)")
+    with open(src, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    if digest != sha256:
+        raise SystemExit(f"bundle_stack: {src} has SHA-256 {digest}, versions.lock pins {sha256}")
+    dest = os.path.join(fw_dir, os.path.basename(src))
+    shutil.copy2(src, dest)
+    return dest
+
 
 # QEMU data files needed by the aarch64 virt machine we run (docs/02).
 QEMU_DATA = [
@@ -124,6 +156,12 @@ def main(argv):
     extra_helpers = []
     if "--seemlessctl" in argv:
         extra_helpers.append((os.path.realpath(argv[argv.index("--seemlessctl") + 1]), "seemlessctl"))
+    # --helper <path>: another of our executables for Contents/Helpers
+    # (seemless-finewine-runner, WP6.9), under its own file name.
+    for i, a in enumerate(argv):
+        if a == "--helper" and i + 1 < len(argv):
+            src = os.path.realpath(argv[i + 1])
+            extra_helpers.append((src, os.path.basename(argv[i + 1])))
 
     contents = os.path.join(app, "Contents")
     helpers_dir = os.path.join(contents, "Helpers")
@@ -211,6 +249,10 @@ def main(argv):
             shutil.copytree(s, d, dirs_exist_ok=True)
         else:
             shutil.copyfile(s, d)
+
+    repo = os.path.dirname(os.path.dirname(prefix))  # <repo>/build/prefix
+    msc = add_vendor_verbatim(METAL_SHADER_CONVERTER, fw_dir, pinned_sha256(repo, "metal-shader-converter"))
+    print(f"bundled Apple's {os.path.basename(msc)} unmodified (pinned SHA-256)")
 
     print(f"bundled {len(exe_dests)} helpers, {len(copied) - len(exe_dests)} libraries into {contents}")
     return 0

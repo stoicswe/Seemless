@@ -119,6 +119,8 @@ pub struct Win32Desktop {
     /// App key (lowercase image path) → AUMID, for `GetIcon`: a Store
     /// app's exe often has no icon of its own; its package logo does.
     key_aumids: std::collections::HashMap<String, String>,
+    /// process.v1 (set by the agent's main after the event channel exists).
+    pub spawner: Option<crate::win_process::Win32Spawner>,
 }
 
 impl Default for Win32Desktop {
@@ -132,7 +134,7 @@ impl Win32Desktop {
         // AttachThreadInput needs a message queue on this (the main) thread.
         let mut msg: MSG = unsafe { zeroed() };
         unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE) };
-        Self { images: Default::default(), frames: Default::default(), pid_aumids: Default::default(), key_aumids: Default::default() }
+        Self { images: Default::default(), frames: Default::default(), pid_aumids: Default::default(), key_aumids: Default::default(), spawner: None }
     }
 
     fn read(&mut self, h: HWND, work_area: &Rect) -> RawWindow {
@@ -421,6 +423,36 @@ impl Desktop for Win32Desktop {
     fn launch(&mut self, id: &str) -> Result<String, String> {
         crate::win_programs::launch(id).map(|how| format!("{how:?}"))
     }
+
+    fn program_for_aumid(&mut self, aumid: &str) -> Option<String> {
+        // A packaged app whose window the agent has seen.
+        if let Some((key, _)) = self.key_aumids.iter().find(|(_, a)| a.eq_ignore_ascii_case(aumid)) {
+            return Some(key.clone());
+        }
+        // A desktop program's AUMID is often its known-folder path
+        // (`{1AC14E77-…}\WindowsPowerShell\v1.0\powershell.exe`).
+        known_folder_path(aumid).map(|p| p.to_lowercase())
+    }
+
+    fn spawner(&mut self) -> Option<&mut dyn crate::process::Spawner> {
+        self.spawner.as_mut().map(|s| s as &mut dyn crate::process::Spawner)
+    }
+}
+
+/// `{GUID}\rest` → `<known folder>\rest`; None for anything else.
+fn known_folder_path(id: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
+    let rest = id.strip_prefix('{')?;
+    let (guid, path) = rest.split_once("}\\")?;
+    let hex: String = guid.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || path.is_empty() || path.contains("..") {
+        return None;
+    }
+    let guid = windows::core::GUID::from_u128(u128::from_str_radix(&hex, 16).ok()?);
+    let folder = unsafe { SHGetKnownFolderPath(&guid, KNOWN_FOLDER_FLAG(0), None) }.ok()?;
+    let base = unsafe { folder.to_string() }.ok();
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(folder.0 as *const _)) };
+    Some(format!("{}\\{path}", base?))
 }
 
 /// 5 ms polls after an activation step before trying the next one.

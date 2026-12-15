@@ -27,7 +27,7 @@ crates/
   session/      # session agent binary
   windows-model/# window enumeration, classification, rules.toml (pure logic, unit-testable with recorded dumps)
   capture/      # WGC + D3D11 atlas
-  shell/        # app catalogue, icons, jump lists, file associations, notifications
+  shell/        # app catalogue, icons, jump lists, file associations (notifications are in session/)
   clip/         # clipboard + drag and drop
   protogen/     # host dev tool: runs protoc-gen-swift via protox (scripts/gen-proto.sh)
 ```
@@ -75,7 +75,8 @@ runs it).
   so this guarantees each side sees the other's Hello whoever starts first.
   Major mismatch → host offers to update guest tools; minor only informs.
   Features are gated on capability strings (`core.v1`, `system.v1`,
-  `windows.v1`, `apps.v1`, `clipboard.v1`, `dragdrop.v1`, `atlas.v1`), used only when
+  `windows.v1`, `apps.v1`, `clipboard.v1`, `dragdrop.v1`, `atlas.v1`,
+  `notifications.v1`), used only when
   both sides list them. Hello limits (the guest is untrusted): build ≤ 256
   bytes, ≤ 64 capabilities, each 1–64 bytes of `[a-z0-9._-]`; the role must
   be the opposite of ours.
@@ -136,8 +137,11 @@ over unix sockets; only the `win` modules are Windows-only.
   session agent may send only window/app/clipboard/drag events, `OpenOnHost`
   and `ClipboardRequest` (requests), and replies to forwarded requests;
   anything else is dropped. It may claim only `windows.v1`, `apps.v1`,
-  `clipboard.v1`, `dragdrop.v1` and `atlas.v1` (WP5.4: `SetAtlas` is
-  forwarded, `AtlasFrame` passed up).
+  `clipboard.v1`, `dragdrop.v1`, `atlas.v1` (WP5.4: `SetAtlas` is
+  forwarded, `AtlasFrame` passed up) and `notifications.v1`
+  (`WatchNotifications`, `ActivateNotification`, `DismissNotification`
+  forwarded; `NotificationList` replies, `Notification` and
+  `NotificationRemoved` events passed up).
 - **Capabilities.** The service advertises `core.v1` plus the session
   agent's capabilities. When that set changes (agent connects or exits) it
   sends the host a fresh `Hello`, which the host treats as an agent restart.
@@ -165,6 +169,47 @@ over unix sockets; only the `win` modules are Windows-only.
   Checked on "Windows 11" (2026-12-14): an elevated console and an elevated
   Notepad resized with `agent atlas --resize`; with `ElevateSession` = 0
   the same resize fails (`SetWindowPos failed`).
+- **Runtimes (0.0.14, Q7).** Owner, 2026-12-14: the guest downloads
+  Microsoft's runtimes itself; Seemless ships no Microsoft file. A
+  background thread of the service (`svc/src/runtimes.rs` sans-IO,
+  `svc/src/win/runtimes.rs`) at every start:
+  - detects WebView2 Evergreen (EdgeUpdate client `pv`, machine-wide), the
+    VC++ 2015–2022 redistributable ARM64 and x64 (`VC\Runtimes\<arch>`
+    `Installed`/`Version`) and the DirectX End-User Runtime (`SysWOW64\
+    d3dx9_43.dll` + `d3dcompiler_43.dll`); installed ones are skipped;
+  - 60 s after start, one at a time, downloads the missing installer from
+    Microsoft's URL (`go.microsoft.com` fwlink 2124703, `aka.ms/vs/17/
+    release/vc_redist.{arm64,x64}.exe`, `download.microsoft.com/…/
+    dxwebsetup.exe`) with Windows' `curl.exe`, HTTPS only (redirects too),
+    into a new folder only SYSTEM and Administrators can open; the final
+    URL must still be one of those Microsoft hosts;
+  - runs it only if `Get-AuthenticodeSignature` reports `Valid` with
+    `O=Microsoft Corporation`, silently (`/silent /install`, `/install
+    /quiet /norestart`, `/Q`), at most 30 min; deletes the folder;
+  - no network (curl 5/6/7/28/35/55/56) or another installer running
+    (1618): retry after 2 min, doubling to 6 h, forever. Other failures:
+    retry after 30 min, 1 h; given up after 3 until the next service
+    start. A bad signature or a redirect off Microsoft's hosts: never run,
+    not retried. 3010 = installed, restart pending (never forced);
+  - logs `runtimes: …` when the state changes and reports it in
+    `GuestInfo.runtimes` (`RuntimeStatus` name/state/version/detail).
+    The host keeps only the four known names, each once, caps the text and
+    maps unknown states to unspecified (`AgentClient.sanitized`);
+    `seemlessctl agent info` prints `runtime:` lines.
+  `seemless-agent-svc runtimes [install]` prints (and installs) by hand.
+  New VMs get them at their first boot with a network (firstboot itself
+  has none); existing VMs at the next service start, e.g. `tools update`.
+  - Checked on wp42 (2026-12-14, 0.0.14): with the DirectX marker file
+    renamed and the VC++ ARM64 key deleted, the service reported both
+    pending; with the VM's link down both went `pending (download failed
+    (curl 6); no network? retry in 2 min)` and the agent kept answering;
+    with the link back the retry downloaded `dxwebsetup.exe`, checked its
+    signature and installed the DirectX runtime on ARM64 in 19 s
+    (`directx installed June 2010`). VC++ ARM64 ran in 7 s but stayed
+    "installer finished but not detected": the runtime was still installed
+    (only its registry key was gone), so the installer had nothing to do.
+    Detection trusts only that key; the service now logs each installer's
+    exit code.
 - **Power (0.0.12, D15).** At every start, before anything else, the
   service reads each setting of `svc/src/power.rs` `PLAN` from the active
   scheme (powrprof, AC and DC), writes those not at 0 and re-activates the
@@ -185,8 +230,9 @@ over unix sockets; only the `win` modules are Windows-only.
   - Finding: in the hang "right after `tools update`" (2026-12-14 01:36Z)
     the new service logged `cannot open the host port: Access is denied`
     once and nothing more until the VM was reset: the port admits one
-    opener, and something still held it (the old process or a handle of
-    its own; not proven). The service now repeats that error every minute
+    opener, and the old file object was still open. Cause found later
+    (QEMU never completed a write buffer; "Tools update hang" below,
+    `patches/qemu/0003`). The service now repeats that error every minute
     with how long it has lasted, logs when the port opens again, and
     closes the port (cancelling its pending read) when it stops. A first
     0.0.12 build reproduced the hang every time: its stop-closer kept the
@@ -350,6 +396,122 @@ service forwards them like the other session requests.
   line is ever run.
 
 
+### Session agent: notifications (notifications.v1, agent 0.0.15)
+
+Windows toasts for the host (owner request, 2026-12-14; docs/05
+"Notifications"). `session/src/notifications.rs` is sans-IO with tests;
+`win_notify.rs` reads Windows on its own thread.
+
+- **Source: WinRT `UserNotificationListener`** (chosen over a UI
+  Automation watch of toast windows, which would miss text and ids, and
+  over reading `wpndatabase.db`, an undocumented SQLite file). It gives
+  each toast's id (stable while it is in the notification centre), the
+  sender's AUMID and display name, its logo (`GetLogo`), the ToastGeneric
+  text lines and the creation time.
+- **Polling, not events:** `NotificationChanged` needs package identity
+  (MSIX or a sparse package), which the agent does not have. While a host
+  watches, the thread reads `GetNotificationsAsync(Toast)` once a second
+  (milliseconds for a few dozen toasts) and the sans-IO part works out
+  what changed. Nobody watching: no polling.
+- **Access:** for an unpackaged program `RequestAccessAsync` shows no
+  prompt; it returns what Windows' privacy setting allows (Settings ▸
+  Privacy & security ▸ Notifications: "Notification access" and "Let desktop
+  apps access your notifications"). The elevated session agent (D16) uses
+  the same setting. Denied is reported (`NOTIFICATION_ACCESS_DENIED`,
+  with a detail line), never worked around.
+- **Watch:** `WatchNotifications{enabled}` → after the next read,
+  `NotificationList{access, notifications ≤ 64 oldest first, detail}`; then
+  `Notification` (new id) and `NotificationRemoved` (id gone) events. A new
+  host Hello or pipe reconnect stops the watch; each host connection has to
+  ask again (so a short connection can just watch, read the list and close).
+- **Toasts as sent:** title = first text line (one line, ≤ 512 bytes), body
+  = the other lines joined with `\n` (≤ 2048 bytes), app name ≤ 256 bytes;
+  control characters (one line break kept in the body), bidi controls and
+  zero-width characters removed; text cut at a character boundary. AUMIDs
+  over 1024 bytes or with `"` are sent empty. Logos only when they are a
+  PNG of ≤ 64 KiB. `icon_id` = FNV-1a of `shell:AppsFolder\<AUMID>` (as in
+  `AppList`); `GetIcon` resolves it (the 128 newest senders).
+  `program_key` = the sender's `Window.app_key` when known: a packaged app
+  whose window the agent has seen (its process AUMID), or a desktop AUMID
+  that is a known-folder path (`{1AC14E77-…}\…\powershell.exe` → the
+  lowercase exe path).
+- **Activate / Dismiss:** only for an id listed to the current host
+  connection (else `INVALID`). Both remove the toast
+  (`RemoveNotification`). Activate also opens the sender: its front window
+  comes forward (the `Activate` path) if it has one, else
+  `shell:AppsFolder\<AUMID>` through Explorer, as from Start (the
+  agent is elevated and starts nothing itself). **Not the toast's own
+  action:** Windows offers no API to invoke another app's toast (its
+  `launch` arguments are not exposed to listeners), so a toast whose click
+  would open a specific document opens the app instead. Possible later:
+  invoke the toast in the notification centre with UI Automation.
+  The removal happens on the toast thread, so the next read may still
+  list the toast: the agent hides ids the host acted on until Windows
+  stops listing them (no second `Notification`, not in a new watcher's
+  list). A console program running inside Windows Terminal has no window
+  of its own exe (the window is Terminal's), so Activate opens a new
+  window of the program instead (seen with PowerShell on 'Windows 11').
+- **System senders** such as `Windows.SystemToast.AutoPlay` or
+  `Windows.Defender.SecurityCenter` are not in `shell:AppsFolder`: `GetIcon`
+  for their `icon_id` answers `INTERNAL` ("no shell item"); the host uses
+  the toast's logo or no image.
+
+### Session agent: processes (process.v1, agent 0.0.17)
+
+Programs started for a host and followed to their end: FineWine's runner
+(WP6.9, D18, `docs/spikes/finewine-runner.md`) and `seemlessctl agent
+launch`. `session/src/process.rs` is sans-IO with tests (path and argument
+rules, quoting, the launch table, output caps); `win_process.rs` is the
+Win32 side. Envelope 140–144.
+
+- **Unelevated, Explorer as parent** (checked on 'Windows 11', agent
+  0.0.17): the elevated session agent (D16) calls `CreateProcessW` with
+  `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` = the shell's process
+  (`GetShellWindow`). The program gets Explorer's filtered token: PowerShell
+  started this way reported parent `explorer.exe`, `Medium Mandatory Level`
+  and no Administrators role. The process and thread objects also get the
+  shell token's default DACL, user as owner and integrity label: without
+  that they carry the elevated creator's DACL and a High label (no
+  write-up), and the user's own Task Manager or `taskkill` gets "Access is
+  denied" (seen on the first 0.0.17 build).
+- **Packaged apps** (an AUMID) are always activated by the unelevated
+  helper `seemless-agent.exe --activate <aumid>` (same parent technique; its
+  exit code is the pid), never by the elevated agent itself: a full-trust
+  package such as the new Notepad takes the caller's token and ran
+  elevated. The activated process often starts the real instance and exits
+  at once (Notepad does), so package launches are followed by identity:
+  every session process whose AppUserModelID matches is followed and put
+  in the job when possible; the launch ends when none is left (checked
+  twice, a second apart, not in the first 3 s), with the last one's exit
+  code. Both wait modes behave this way for packages.
+- **Targets:** `LaunchProcess.app_key` must be in the agent's latest
+  `AppList` (as `Launch`), or `path` is a drive-absolute path on a fixed or
+  removable local drive (no UNC, `\\?\`, `..`, device names, forbidden
+  characters, trailing dots or spaces; ≤ 1024 UTF-16 units). `.exe` runs
+  directly, `.msi` through `msiexec.exe /i`, `.bat`/`.cmd` through
+  `cmd.exe /d /s /c` (arguments with cmd metacharacters refused). At most 64
+  arguments of ≤ 4 KiB, a command line ≤ 32 KiB, quoted by the
+  `CommandLineToArgvW` rules. Error 740 (needs elevation) → `DENIED`: the
+  agent never elevates for a host.
+- **One job object per launch** (no kill-on-close), created before the
+  suspended process runs, with a completion port: `WAIT_TREE` (default)
+  ends when the job is empty, `WAIT_PROCESS` when the first process exits.
+  Processes started for it through COM or DDE are outside the job (except
+  package processes, above). At most 32 launches at once.
+- **Output** (`capture_output`, console programs only): pipes duplicated
+  into Explorer and handed over with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`;
+  `ProcessOutput` chunks ≤ 4 KiB, ≤ 64 KiB/s and ≤ 4 MiB per launch, then
+  dropped and counted (`ProcessExited.output_dropped`).
+- **Terminate:** graceful = `WM_CLOSE` to the job's (and followed package
+  processes') visible top-level windows, `TerminateJobObject` when
+  `grace_ms` (default 10 s, at most 60 s) runs out; force = at once.
+  `ProcessExited{terminated, forced}` says which. A document with unsaved
+  changes asks to save, so the graceful end becomes forced after the grace.
+- **Host changes:** a new host Hello detaches every launch: the programs
+  keep running, their exits are no longer reported. The host's
+  `GuestProcesses` (SeemlessKit) ends its streams with `.lost` when the
+  agent restarts or the connection closes.
+
 ## Message catalogue (v1)
 
 Direction: H→G host to guest, G→H guest to host. This table is the contract;
@@ -361,7 +523,7 @@ Direction: H→G host to guest, G→H guest to host. This table is the contract;
 |---------|-----|---------|
 | `Hello`, `Ping`, `Pong` | both | Handshake, liveness |
 | `SessionState { logged_on, locked, user, secure_desktop }` | G→H | Host shows desktop mode when locked or on secure desktop |
-| `SetHostInfo { displays[], scale, work_area, locale, keyboard_layout, timezone, appearance(dark/light) }` | H→G | Agent applies resolution/DPI/work area/theme |
+| `SetHostInfo { displays[], scale, work_area, locale, keyboard_layout, timezone, appearance(dark/light), system_sounds(off/on) }` | H→G | Agent applies resolution/DPI/work area/theme; the service applies Windows' own sounds |
 | `TimeSync { unix_nanos }` | H→G | After start and resume |
 | `Shutdown { mode: shutdown|restart|logoff|hibernate }` | H→G | Graceful power |
 | `GuestInfo { os_build, driver_versions, agent_version, gpu_adapter }` | G→H | Diagnostics |
@@ -386,7 +548,63 @@ Direction: H→G host to guest, G→H guest to host. This table is the contract;
   `SystemUsesLightTheme` under `HKCU\…\Themes\Personalize`, then a
   `WM_SETTINGCHANGE "ImmersiveColorSet"` broadcast. Resolution follows the
   display path (docs/04); DPI, work area, locale, keyboard layout and time
-  zone are not applied yet.
+  zone are not applied yet. `system_sounds` (field 8, agent 0.0.16; an
+  unknown value is `INVALID`) is the service's: see "Windows system sounds".
+
+**Windows system sounds** (owner, 2026-12-14: off by default; the only
+sound from the VM is the programs' audio). Per-VM setting "Windows system
+sounds" (`VMConfig.systemSounds`, VM Settings ▸ Sound, `seemlessctl vm set
+--system-sounds on|off`; can change while the VM runs: the link reads
+config.json every tick and sends it in the next `SetHostInfo`).
+- Plan (sans-IO, `svc/src/sounds.rs`), Windows side `svc/src/win/sounds.rs`.
+  Off: `AppEvents\Schemes` = `.None`, every `Schemes\Apps\*\*\.Current`
+  empty (logon, logoff, unlock, UAC, errors, device, notification events),
+  `Control Panel\Sound` `Beep`/`ExtendedSounds` = `no`,
+  `NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND` = 0 (toast sounds), and in
+  HKLM `LogonUI\BootAnimation` + the `Policies\System` `DisableStartupSound`
+  = 1. On: scheme `.Default`, each `.Current` from its `.Default` (kept
+  `REG_EXPAND_SZ`), beeps `yes`, the notification value and the policy
+  removed. Volume, endpoints and per-app volume are never touched.
+- Toast sounds (owner, 2026-12-14: no Windows notification sounds on top of
+  the Mac's): `SetHostInfo.mute_toast_sounds` (field 9) keeps
+  `NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND` = 0 even with system sounds
+  on. The host sets it while the VM's Mac notifications are on
+  (`display.json` `notifications`, `zen --notifications`, default on; read
+  every tick), so toasts sound in Windows only with system sounds on and
+  Mac notifications off. Stored as `MuteToastSounds` next to `SystemSounds`
+  (absent = muted). Checked on 'Windows 11': on + Mac notifications on →
+  value 0; Mac notifications off → value removed; off → 0.
+- Where: the user's hive before each session-agent start (impersonated, like
+  the screen saver), `HKU\.DEFAULT` (logon screen), the default profile
+  `C:\Users\Default\NTUSER.DAT` (new users; `RegLoadKey` with
+  SeBackup/SeRestore) and HKLM at every service start, and all of them plus
+  the console user when the host changes the setting. Stored in
+  `HKLM\SOFTWARE\Seemless\Agent` `SystemSounds` (absent = off); only
+  differences are written, and each pass logs one line.
+- The session agent calls `SystemParametersInfo(SPI_SETBEEP)` at start (to
+  match the registry) and on the setting: `MessageBeep` and error dialogs
+  use a copy of the beep switch Windows takes at sign-in, so the registry
+  alone leaves them silent after "on" until the next sign-in (found on
+  'Windows 11'). Windows then writes `Beep` = `No`/`Yes`; the plan compares
+  yes/no without case.
+- New installs are silent from the first boot: `registry/sounds.reg` in the
+  `seemless-default` and `seemless-gaming` recipes (offline hives). The
+  `stock` recipe has none; the agent silences it at its first start.
+- In the guest: `seemless-agent-svc sounds` prints the setting, HKLM and the
+  calling user's events that still have a sound; `sounds off|on` stores and
+  applies.
+- Checked (agent 0.0.16, 'Windows 11', 2026-12-14; QMP `wavcapture` of the
+  guest's audio output, analysed for samples above peak 300; **not heard**,
+  only measured, and not visually checked). Before: scheme `.Default`, 43
+  events with a sound, `Beep` yes; the app's wav and the system events
+  (`SystemSounds` + `MessageBeep`) both produced audio. Off: 0 of 72
+  events with a sound, no audio from four system events, `PlaySound`
+  `SystemExclamation` returns false, `MessageBeep` silent; an app's wav
+  (`SoundPlayer` Alarm01, `PlaySound` with a file) still plays at the same
+  level (5.0 s, peak ~11000). On (while running): 49 events with a sound,
+  all four events and `MessageBeep` audible; off again: silent again. A cold
+  boot with off logs "already set" for HKLM, `.DEFAULT`, the default profile
+  and the user.
 
 **Host side: `AgentLink`** (`kit/Sources/SeemlessKit/Agent/AgentLink.swift`),
 run by whoever owns the VM process (`VMManager.start` for the app, `vm run`
@@ -439,9 +657,17 @@ Window ids are agent-assigned `u64`s, not raw HWNDs (HWNDs get reused).
 | `GetIcon { icon_id, size } → IconImage { icon_id, size, png }` (≤ 256), bulk transfer (512) | H→G | Icons at 32/64/256 inline on control (WP6.8: a host checks ≤ 512 KiB, PNG, ≤ 1024 px with ImageIO), 512 over bulk once it exists (until then `UNSUPPORTED`; other sizes and ids the agent never reported are `INVALID_ARGUMENT`). Agent 0.0.11 (WP6.8b): the shell's icon-only image, the package logo for packaged apps, as an unfiltered RGBA PNG (stored deflate, ~257 KiB at 256 px); the agent keeps the last 32. The per-app hosts ask through their relay for their own app's `icon_id` only (docs/05 "Per-app host processes") |
 | `Launch { app_key | path, args, files[], verb } → Ack` | H→G | Start a program. Agent 0.0.13: `app_key` from its latest `AppList` only (else `INVALID_ARGUMENT`); `path` is refused (`INVALID_ARGUMENT`), and `args`, `files`, `verb` are `UNSUPPORTED` until document opening is designed. The window arrives in the window feed |
 | `OpenOnHost { kind: url|path, value }` | G→H | Guest asks host to open a link/file with a Mac app (policy-checked) |
-| `Notification { app_key, title, body, icon_id, tag }` | G→H | Toast forwarding |
+| `Notification { id, app_key, app_name, title, body, icon_id, created_unix_ms, image_png, program_key }` | G→H | A Windows toast (notifications.v1, agent 0.0.15; see "Session agent: notifications"). `tag` (5) unused |
+| `WatchNotifications { enabled } → NotificationList { access, notifications[], detail }` / `Ack` | H→G | Start (reply: the toasts listed now) or stop watching; events follow while watching |
+| `NotificationRemoved { id }` | G→H | The toast left Windows' notification centre |
+| `ActivateNotification { id } → Ack` | H→G | Clicked on the Mac: open the sender, remove the toast |
+| `DismissNotification { id } → Ack` | H→G | Dismissed on the Mac: remove the toast |
 | `TrayItems { items[] }`, `TrayInvoke { id, action }` | G→H / H→G | Notification-area icons surfaced in the Mac menu bar extra (M6) |
 | `RunCommand { exe, args, elevated, capture_output }` | H→G | Diagnostics and scripted setup only; never exposed to untrusted input |
+| `LaunchProcess { launch_id, app_key | path, args[], working_dir, wait: tree|process, capture_output } → ProcessStarted { launch_id, pid, exe, capturing }` | H→G | Start a program unelevated and follow it (process.v1, agent 0.0.17; see "Session agent: processes"). `launch_id` is the host's, ≠ 0, unused |
+| `ProcessOutput { launch_id, stderr, data }` | G→H | Captured console output, ≤ 4 KiB per chunk |
+| `ProcessExited { launch_id, exit_code, terminated, output_dropped, forced }` | G→H | The launch ended (exit code as Windows reports it, `u32`) |
+| `TerminateProcess { launch_id, force, grace_ms } → Ack` | H→G | End a launch: graceful (`WM_CLOSE`, forced after `grace_ms`, default 10 s) or forced |
 
 ### Clipboard and drag and drop
 
@@ -473,6 +699,25 @@ host temp directory that is visible to the guest, and vice versa).
   control characters or outer spaces; one per key (case ignored). Program
   icons pass `AppHostIcon.decode` before they are cached
   (`<vm>/program-icons/<icon id>.png`) and again when read back.
+- Notifications (`GuestNotifications.validate`): id ≠ 0; title ≤ 512
+  bytes with no control characters; body ≤ 2048 bytes, line breaks only;
+  app name ≤ 256; AUMID and program key ≤ 1024 bytes without control,
+  bidi or zero-width characters; anything over is refused (the agent cuts
+  before sending). Creation times in the future read as now. A logo must
+  be a whole PNG (ends with `IEND`) of ≤ 64 KiB and ≤ 256 px that ImageIO
+  decodes, else it is dropped. At most 64 per list and live at once; one
+  Mac notification per Windows id (1024 remembered); the same sender, title
+  and body within 5 s posts once; posting is rate limited (5, then one per
+  2 s); the first list only posts toasts younger than 60 s. Per-app hosts
+  may activate or dismiss only toasts delivered to them
+  (`ZenHostPolicy.checkNotification`).
+- Processes (`GuestProcesses`, process.v1): events only for launch ids the
+  host started and has not seen end; output chunks over 4 KiB are cut and a
+  launch's output stops at 4 MiB; `ProcessStarted` must answer the launch
+  it was asked for. Paths, arguments and app keys are checked on the host
+  before they are sent (`GuestProcessRules`), and the agent checks them
+  again. The runner broker (WP6.9) re-validates every runner request and
+  only launches app keys from the agent's latest `AppList`.
 - `OpenOnHost`: `http/https/mailto` URLs only by default, and only when the
   guest is foreground due to recent user input (within 2 s), otherwise ask.
   Paths must resolve inside a shared folder after symlink resolution.
@@ -534,8 +779,39 @@ guest tools' `agent/` folder into Windows unless `--no-agent`, and
    block it; the copy is rolled back if it fails), then starts the service.
    The SCM does not kill a stopped service's child, so the script outlives
    the service it stops.
-5. The new service sends `Hello`; the host reconnects until the Hello
-   carries the new version (default 180 s), then unplugs the CD.
+5. The host keeps the connection that got the `Ack` and asks it for
+   `GetGuestInfo` every 0.5 s until it stops answering (the old service
+   has stopped; at most 60 s, else "kept answering"). Only then does it
+   reconnect until a Hello carries the new version (default 180 s), and
+   unplug the CD (`ToolsUpdateWatch`, tested). Until 2026-12-14, with
+   `--force` the old service's Hello (same version) ended the wait about
+   5 s in, while `install.cmd` was still running. A fresh Hello during the
+   `UpdateTools` request (`peerRestarted`: the service's session agent
+   joined, e.g. right after an earlier update) is retried after 5 s.
+
+**Tools update hang (fixed 2026-12-14, `patches/qemu/0003`).** "The agent
+does not answer after `tools update` until `vm restart`" was a QEMU bug,
+not the agent. When the guest writes while the host socket is closing,
+virtio-console's `flush_buf()` gets -1 and throttles the port with the
+buffer half sent. The close then *detached* that buffer
+(`discard_throttle_data()`) instead of returning it, so vioserial's write
+IRP never completed. The service's writer thread waited on it for good
+(replies stopped; host `Hello`s still arrived), and after a service
+restart the old file object could not close with its IRP pending, so the
+exclusive port answered `Access is denied` until a VM reset. QEMU trace
+of the hang: `virtio_console_flush_buf port 1, in_len 22, out_len -1`,
+`virtio_serial_throttle_port port 1, throttle 1`, `chr_event 4`, then no
+guest output again. The patch returns the buffer as used (length 0). It
+was easy to hit with `tools update --force` loops: the early return
+above put the next command's connections into the restart window. On
+wp42 the old stack hung at cycle 3 twice; the results with the fix are
+in STATUS.
+
+The same bug hit any client that closed while the agent was writing to
+it: the Zen bench saw the agent stop answering after about 3
+`agent windows` clients (a windows.v1 client gets a pushed snapshot and
+events) on a fresh boot, so quitting and reopening Zen a few times would
+have done it too (notes: `zen-bench-agent-hang.md`).
 
 A driver update that needs a reboot is logged (pnputil exit 3010), not
 forced. A quarantined VM with its agent connection off refuses updates.

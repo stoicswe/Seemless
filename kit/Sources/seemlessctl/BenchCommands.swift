@@ -13,7 +13,7 @@ struct BenchCommand: AsyncParsableCommand {
         CLAUDE.md: no performance change without before/after numbers. Run a bench before \
         and after a change, then `bench compare before.json after.json`.
         """,
-        subcommands: [D3D12.self, Compare.self, Show.self])
+        subcommands: [D3D12.self, Zen.self, Compare.self, Show.self])
 
     struct D3D12: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
@@ -44,7 +44,7 @@ struct BenchCommand: AsyncParsableCommand {
 
         @OptionGroup var vm: VMSelection
         @Option(help: "Where the workload runs: guest (a VM) or host (this Mac, no VM).") var target: Target = .guest
-        @Option(help: ArgumentHelp("D3D12 library under test (NPT_D3D12_LIBRARY_PATH). Default: the stack's vkd3d-proton.",
+        @Option(help: ArgumentHelp("D3D12 library under test (NPT_D3D12_LIBRARY_PATH). Default: the VM's D3D12 setting (guest) or DXMT (host).",
                                    valueName: "dylib"))
         var library: String?
         @Option(help: ArgumentHelp("D3D11 and DXGI library for the renderer (the DXMT umbrella under test). Default: the stack's.",
@@ -77,7 +77,12 @@ struct BenchCommand: AsyncParsableCommand {
         func run() async throws {
             setvbuf(stdout, nil, _IOLBF, 0)
             let stack = try vm.stack()
-            let lib = library.map { URL(filePath: $0).standardizedFileURL } ?? stack.d3d12Library
+            // Default: the VM's D3D12 setting (guest), DXMT (host).
+            var defaultImplementation = VMConfig.D3D12Implementation.dxmt
+            if target == .guest, let c = try? VMStore(layout: vm.layout, stack: stack).load(vm.name) {
+                defaultImplementation = c.d3d12Implementation
+            }
+            let lib = library.map { URL(filePath: $0).standardizedFileURL } ?? stack.d3d12Library(for: defaultImplementation)
             guard FileManager.default.fileExists(atPath: lib.path(percentEncoded: false)) else {
                 throw ValidationError("library not found: \(lib.path(percentEncoded: false))")
             }

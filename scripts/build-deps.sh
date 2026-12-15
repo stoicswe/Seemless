@@ -262,14 +262,43 @@ build_epoxy() {
   stamp epoxy libepoxy
 }
 
+# DXMT (D3c, WP7.10): D3D11 + DXGI + D3D12 in one native umbrella,
+# libdxmt-native.dylib. UTM's pin + the patches/dxmt-d3d12 series (upstream
+# 3Shain/dxmt's D3D12 merged in, native port, guest fixes, Metal 4
+# submission, Apple's Metal Shader Converter as the DXIL front end; see
+# docs/spikes/WP7.6-d3d12-metal4.md) + D3D12 headers generated from
+# Microsoft DirectX-Headers. The series stacks, so the tree is reset to the
+# pin and the whole series applied in order. Apple's converter header
+# (/usr/local/include/metal_irconverter/, versions.lock
+# `metal-shader-converter`) is a build-time input; without it DXIL runs on
+# airconv at SM 6.1. vkd3d-proton (`vkd3d` below) stays as the per-VM
+# fallback D3D12.
 build_dxmt() {
   done_already dxmt && return
   [[ -x "$LLVM15/bin/clang" ]] || die "LLVM 15 missing: brew install llvm@15"
+  xcrun metal --version >/dev/null 2>&1 || die "no Metal Toolchain: xcodebuild -downloadComponent MetalToolchain"
   fetch dxmt
-  local s="$SRC/dxmt"
+  fetch directx-headers
+  local s="$SRC/dxmt" p
+  git -C "$s" reset -q --hard
+  git -C "$s" clean -fdq -e build-native -e subprojects
+  for p in "$ROOT"/patches/dxmt-d3d12/*.patch; do
+    git -C "$s" apply --whitespace=nowarn --check "$p" 2>/dev/null \
+      || die "patch dxmt-d3d12/$(basename "$p") does not apply to pinned dxmt"
+    run "patch-dxmt-d3d12-$(basename "$p" .patch)" git -C "$s" apply --whitespace=nowarn "$p"
+  done
+  run dxmt-headers python3 -I "$ROOT/scripts/wp76/gen-d3d12-headers.py" "$SRC/directx-headers" "$s/include/native/directx12"
+  if [[ -f /usr/local/include/metal_irconverter/metal_irconverter.h ]]; then
+    log "dxmt: building with Apple's Metal Shader Converter header (DXIL front end, SM 6.6)"
+  else
+    log "dxmt: no /usr/local/include/metal_irconverter/metal_irconverter.h: DXIL stays on airconv (SM 6.1)"
+  fi
   run dxmt-setup meson setup --wipe "$s/build-native" "$s" \
-    "-Dnative_llvm_path=$LLVM15" --buildtype=release "--prefix=$PREFIX"
+    "-Dnative_llvm_path=$LLVM15" -Denable_d3d12=true --buildtype=release "--prefix=$PREFIX"
+  run dxmt-build ninja -C "$s/build-native"
   run dxmt-install meson install -C "$s/build-native"
+  nm -gU "$PREFIX/lib/libdxmt-native.dylib" | grep -q " _D3D12CreateDevice$" \
+    || die "libdxmt-native.dylib has no D3D12CreateDevice (patches/dxmt-d3d12 not applied?)"
   stamp dxmt dxmt
 }
 
@@ -319,7 +348,7 @@ build_swtpm() {
 build_qemu() {
   done_already qemu && return
   fetch qemu
-  apply_patches qemu   # 0001: ui/seemless display backend (docs/04, D4); 0002: hvf RAS regs (hibernate resume)
+  apply_patches qemu   # 0001: ui/seemless display backend (docs/04, D4); 0002: hvf RAS regs (hibernate resume); 0003: virtio-serial close (tools update hang); 0004: nvme model/firmware-rev (physical PC identity)
   local s="$SRC/qemu"
   mkdir -p "$s/build"
   ( cd "$s/build"
@@ -417,7 +446,7 @@ if [[ "$1" == fetch ]]; then
   fetch webkit-angle /Source/ThirdParty/ANGLE/ /Configurations/ /Tools/ccache/
   for n in pcre2 glib gvdb proxy-libintl json-glib openssl libslirp libpng libjpeg-turbo pixman \
            libepoxy dxmt virglrenderer libtpms swtpm qemu moltenvk "${MVK_DEPS[@]}" \
-           vkd3d-proton-npt directx-native; do fetch "$n"; done
+           vkd3d-proton-npt directx-native directx-headers; do fetch "$n"; done
   exit 0
 fi
 [[ "$1" == all ]] && set -- "${ORDER[@]}"

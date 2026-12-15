@@ -62,7 +62,12 @@ public enum GuestLaunch {
     }
 
     /// Builds the launch drive for `installer` in `directory`.
-    public static func makeDrive(for installer: URL, in directory: URL, assets: ImageAssets? = nil) async throws -> Request {
+    /// `autoRun` false (FineWine's `run-file`, WP6.9): no request file, so
+    /// the guest's launcher task ignores the drive; a marker file
+    /// (`markerName(id)`) lets the host find the drive letter, and the
+    /// agent's `LaunchProcess` runs the file.
+    public static func makeDrive(for installer: URL, in directory: URL, assets: ImageAssets? = nil,
+                                 autoRun: Bool = true) async throws -> Request {
         let path = installer.path(percentEncoded: false)
         guard isSupported(installer) else { throw LaunchError.unsupportedType(installer.lastPathComponent) }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
@@ -82,7 +87,11 @@ public enum GuestLaunch {
         do {
             try await FATImage.withMounted(image, readOnly: false) { root in
                 try FileManager.default.copyItem(at: installer, to: root.appending(path: name))
-                try Data("\(id)\r\n\(name)\r\n".utf8).write(to: root.appending(path: requestFile))
+                if autoRun {
+                    try Data("\(id)\r\n\(name)\r\n".utf8).write(to: root.appending(path: requestFile))
+                } else {
+                    try Data("\(id)\r\n".utf8).write(to: root.appending(path: markerName(id)))
+                }
                 try Data("""
                     Sent from the Mac with "Open in Seemless".\r
                     \r
@@ -105,6 +114,9 @@ public enum GuestLaunch {
         }
         return Request(id: id, fileName: name, image: image)
     }
+
+    /// The marker on a drive made with `autoRun: false`.
+    public static func markerName(_ id: String) -> String { "seemless-runner-\(id.prefix(16)).txt" }
 
     static func crlf(_ data: Data) -> Data {
         let text = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")

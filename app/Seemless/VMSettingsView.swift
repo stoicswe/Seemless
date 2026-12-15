@@ -10,11 +10,13 @@ struct VMSettingsView: View {
     let locked: Bool
     @State private var config: VMConfig
     @State private var saving = false
+    @State private var systemSounds: Bool
 
     init(original: VMConfig, locked: Bool) {
         self.original = original
         self.locked = locked
         _config = State(initialValue: original)
+        _systemSounds = State(initialValue: original.systemSounds)
     }
 
     var body: some View {
@@ -47,6 +49,14 @@ struct VMSettingsView: View {
                         ForEach(VMConfig.GraphicsBackend.allCases, id: \.self) { Text(Format.graphics($0)) }
                     }
                     if config.graphicsBackend == .dxmt {
+                        Picker(selection: $config.d3d12Implementation) {
+                            ForEach(VMConfig.D3D12Implementation.allCases, id: \.self) { Text(Format.d3d12Implementation($0)) }
+                        } label: {
+                            Text("Direct3D 12")
+                            Text("DXMT is the default. vkd3d-proton is the fallback while games are tested on DXMT.")
+                        }
+                    }
+                    if config.graphicsBackend == .dxmt && config.d3d12Implementation == .dxmt {
                         Picker(selection: $config.d3d12Submission) {
                             ForEach(VMConfig.D3D12Submission.allCases, id: \.self) { Text(Format.d3d12Submission($0)) }
                         } label: {
@@ -71,6 +81,19 @@ struct VMSettingsView: View {
                     }
                 }
                 .disabled(locked)
+                Section("Sound") {
+                    // Applied at once, also while the VM runs.
+                    Toggle(isOn: Binding(get: { systemSounds }, set: { on in
+                        systemSounds = on
+                        Task { await model.setSystemSounds(original.name, on) }
+                    })) {
+                        Text("Windows system sounds")
+                        Text("Off: only programs make sound (no startup, sign-in, error or notification sounds). On: Windows’ default sounds. Applies right away.")
+                    }
+                }
+                HardwareIdentityFields(identity: $config.hardwareIdentity,
+                                       changed: config.hardwareIdentity != original.hardwareIdentity)
+                    .disabled(locked)
                 QuarantineFields(config: $config)
                     .disabled(locked)
                 let errors = config.validationErrors()
@@ -94,7 +117,9 @@ struct VMSettingsView: View {
                 Button("Save") {
                     saving = true
                     Task {
-                        if await model.save(config) { dismiss() }
+                        var c = config
+                        c.systemSounds = systemSounds
+                        if await model.save(c) { dismiss() }
                         saving = false
                     }
                 }
@@ -183,5 +208,56 @@ private struct PortForwardsEditor: View {
                 .textFieldStyle(.roundedBorder)
             }
         }
+    }
+}
+
+/// "Present as a physical PC" (`HardwareIdentity`, docs/spikes/vm-identity.md).
+struct HardwareIdentityFields: View {
+    @Binding var identity: HardwareIdentity
+    /// True when the edit differs from the saved identity (warn about reactivation).
+    var changed: Bool
+
+    var body: some View {
+        Section("Hardware Identity") {
+            Toggle(isOn: Binding(get: { identity.enabled }, set: { on in
+                identity.enabled = on
+                if on { identity = identity.withSeed() }
+            })) {
+                Text("Present as a physical PC")
+                Text(HardwareIdentity.summary)
+            }
+            if identity.enabled {
+                Picker("Kind of PC", selection: $identity.profile) {
+                    Text("Laptop").tag(HardwareIdentity.Profile.laptop)
+                    Text("Desktop").tag(HardwareIdentity.Profile.desktop)
+                }
+                TextField("Manufacturer", text: optional($identity.manufacturer), prompt: Text("Contoso"))
+                TextField("Model", text: optional($identity.model),
+                          prompt: Text(identity.profile == .laptop ? "Contoso Book 14" : "Contoso Mini 5"))
+                let values = identity.values(cpuBrand: HardwareIdentity.hostCPUBrand)
+                LabeledContent("Serial number") {
+                    HStack {
+                        Text(values.systemSerial).font(.body.monospaced()).textSelection(.enabled)
+                        Button("New") { identity.seed = HardwareIdentity.randomSeed() }
+                            .help("New random serial numbers and UUID")
+                    }
+                }
+                TextField(text: optional($identity.macOUI), prompt: Text("keep the 02:… MAC")) {
+                    Text("Network card OUI")
+                    Text("Six hex digits of a vendor prefix you may use. Seemless picks none: every real one belongs to a vendor.")
+                }
+                .font(.body.monospaced())
+            }
+            if changed && identity.enabled {
+                Label("Windows sees different hardware at the next start and may ask to be activated again. Take a disk snapshot first.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func optional(_ value: Binding<String?>) -> Binding<String> {
+        Binding(get: { value.wrappedValue ?? "" },
+                set: { value.wrappedValue = $0.isEmpty ? nil : $0 })
     }
 }

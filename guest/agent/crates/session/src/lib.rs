@@ -6,7 +6,8 @@
 //! cursor shapes, WP5.3) and `atlas.v1` (WP5.4: the lease and capture
 //! targets here, the pixels in the `capture` crate's thread) and the
 //! installed-programs part of `apps.v1` ([`programs`]: `ListApps`,
-//! `Launch`). Other
+//! `Launch`) and `notifications.v1` ([`notifications`]: Windows toasts).
+//! Other
 //! forwarded requests get `Error UNSUPPORTED`; clipboard (WP4.5) and the
 //! rest plug in here as they are built.
 //!
@@ -14,12 +15,18 @@
 //! [`windows::Desktop`].
 
 pub mod icon;
+pub mod notifications;
+pub mod process;
 pub mod programs;
 pub mod windows;
 #[cfg(windows)]
 pub mod win;
 #[cfg(windows)]
 pub mod win_icon;
+#[cfg(windows)]
+pub mod win_notify;
+#[cfg(windows)]
+pub mod win_process;
 #[cfg(windows)]
 pub mod win_programs;
 
@@ -29,12 +36,13 @@ use std::time::Instant;
 
 use capture::model::Lease;
 use capture::Target;
-use proto::v1::{error, Ack, Appearance, AtlasFrame, Envelope, Error as ProtoError, Hello, Role};
+use proto::v1::{error, set_host_info, Ack, Appearance, AtlasFrame, Envelope, Error as ProtoError, Hello, Role};
+use notifications::{Notifications, Poll, ToastCommand};
 use windows::{CursorKind, CursorReporter, Desktop, Windows};
 use windows_model::Rules;
 
 /// Capabilities this build of the session agent implements.
-pub const CAPABILITIES: &[&str] = &[capability::WINDOWS, capability::APPS, capability::ATLAS];
+pub const CAPABILITIES: &[&str] = &[capability::WINDOWS, capability::APPS, capability::ATLAS, capability::NOTIFICATIONS, capability::PROCESS];
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -44,8 +52,14 @@ pub enum Action {
     Log(String),
     /// Switch Windows' light/dark theme for this user (SetHostInfo, WP4.4).
     SetAppearance(Appearance),
+    /// Windows' beep switch for this session (`SPI_SETBEEP`): error dialogs
+    /// and `MessageBeep` read a copy Windows takes at sign-in, so the
+    /// service's registry write alone does not reach them (system sounds).
+    SetBeep(bool),
     /// For the atlas thread (WP5.4).
     Atlas(capture::Command),
+    /// For the toast thread (notifications.v1).
+    Toasts(ToastCommand),
 }
 
 /// The host's atlas lease and what the atlas captures.
@@ -64,16 +78,21 @@ pub struct Core {
     pub host: Option<Hello>,
     /// The appearance last applied, so repeats do not rebroadcast.
     appearance: Option<Appearance>,
+    /// The beep switch last applied (system sounds).
+    beep: Option<bool>,
     windows: Windows,
     cursor: CursorReporter,
     /// The pointer's shape as last read, for hosts that connect later.
     cursor_now: Option<CursorKind>,
     atlas: AtlasState,
+    notifications: Notifications,
+    /// The connected host's launches (process.v1).
+    processes: process::Processes,
 }
 
 impl Core {
     pub fn new(build: impl Into<String>, rules: Rules) -> Self {
-        Self { build: build.into(), seq: 0, service: None, host: None, appearance: None, windows: Windows::new(rules), cursor: CursorReporter::default(), cursor_now: None, atlas: AtlasState::default() }
+        Self { build: build.into(), seq: 0, service: None, host: None, appearance: None, beep: None, windows: Windows::new(rules), cursor: CursorReporter::default(), cursor_now: None, atlas: AtlasState::default(), notifications: Notifications::default(), processes: process::Processes::default() }
     }
 
     fn hello(&self) -> Hello {
@@ -100,6 +119,7 @@ impl Core {
         if std::mem::take(&mut self.atlas.on) {
             out.push(Action::Atlas(capture::Command::Hide));
         }
+        out.extend(self.notifications.reset().map(Action::Toasts));
         let hello = self.hello();
         out.insert(0, Action::Send(self.envelope(0, Body::Hello(hello))));
         out
@@ -173,6 +193,75 @@ impl Core {
         self.service.is_some() && self.windows.active()
     }
 
+    /// Whether the host watches notifications (the toast thread polls then).
+    pub fn watching_notifications(&self) -> bool {
+        self.notifications.watching()
+    }
+
+    /// From the toast thread: the notification centre as read now.
+    pub fn toasts_polled(&mut self, poll: Poll, desk: &mut dyn Desktop) -> Vec<Action> {
+        if self.service.is_none() {
+            return Vec::new();
+        }
+        let windows = &mut self.windows;
+        let sends = self.notifications.polled(poll, |n| {
+            if !n.app_key.is_empty() {
+                n.icon_id = windows.note_sender_icon(&n.app_key);
+                n.program_key = desk.program_for_aumid(&n.app_key).map(|k| notifications::key(&k)).unwrap_or_default();
+            }
+        });
+        sends.into_iter().map(|(r, b)| Action::Send(self.envelope(r, b))).collect()
+    }
+
+    /// `ActivateNotification` (`open`) or `DismissNotification`: only for a
+    /// toast this agent listed. Opening brings the sender's front window
+    /// forward (as `Activate` does) or starts the sender through the shell
+    /// by its AUMID, as a click on the toast in Windows opens its app;
+    /// either way Windows then drops the toast.
+    fn act_on_toast(&mut self, seq: u64, id: u64, open: bool, desk: &mut dyn Desktop) -> Vec<Action> {
+        let Some(n) = self.notifications.take(id) else {
+            let e = ProtoError { code: error::Code::Invalid as i32, message: format!("no notification {id}") };
+            return vec![Action::Send(self.envelope(seq, Body::Error(e)))];
+        };
+        let mut out = Vec::new();
+        if let Ok(windows_id) = u32::try_from(n.id) {
+            out.push(Action::Toasts(ToastCommand::Remove(windows_id)));
+        }
+        if open {
+            let window = (!n.program_key.is_empty()).then(|| self.windows.front_window_of(&n.program_key)).flatten();
+            let line = if let Some(w) = window {
+                let reply = self.windows.request(&Body::Activate(proto::v1::Activate { id: w }), desk);
+                let how = self.windows.last_activation.take().unwrap_or_default();
+                match reply {
+                    Some(Body::Activated(_)) => format!("notification {id}: window {w} ({how})"),
+                    other => format!("notification {id}: activating window {w} failed: {other:?}"),
+                }
+            } else if !n.app_key.is_empty() {
+                match desk.launch(&n.app_key) {
+                    Ok(how) => format!("notification {id}: opened {} ({how})", n.app_key),
+                    Err(e) => format!("notification {id}: opening {} failed: {e}", n.app_key),
+                }
+            } else {
+                format!("notification {id}: no sender to open")
+            };
+            out.push(Action::Log(line));
+        }
+        out.push(Action::Send(self.envelope(seq, Body::Ack(Ack {}))));
+        out
+    }
+
+    /// From the process watchers (process.v1): output and exits for the
+    /// host. Sent only while a host is connected (else they are lost; the
+    /// launches were detached when it left).
+    pub fn process_event(&mut self, event: process::Event, now: Instant) -> Vec<Action> {
+        let (bodies, log) = self.processes.event(event, now);
+        let mut out: Vec<Action> = log.into_iter().map(Action::Log).collect();
+        if self.service.is_some() {
+            out.extend(bodies.into_iter().map(|b| Action::Send(self.envelope(0, b))));
+        }
+        out
+    }
+
     pub fn handle(&mut self, env: Envelope, desk: &mut dyn Desktop) -> Vec<Action> {
         self.handle_at(env, desk, Instant::now())
     }
@@ -213,6 +302,13 @@ impl Core {
                     out.push(Action::Atlas(capture::Command::Hide));
                 }
                 out.push(Action::Atlas(capture::Command::Resend));
+                // ...and without notifications until it asks.
+                out.extend(self.notifications.reset().map(Action::Toasts));
+                // Launch ids belong to one host connection: the old host's
+                // programs go on running, unfollowed.
+                if let Some(sp) = desk.spawner() {
+                    out.extend(self.processes.detach_all(sp).into_iter().map(Action::Log));
+                }
                 out
             }
             _ if env.reply_to != 0 => Vec::new(),
@@ -226,6 +322,18 @@ impl Core {
                 {
                     self.appearance = Some(a);
                     actions.push(Action::SetAppearance(a));
+                }
+                // Windows' own sounds: the service has set the registry.
+                let beep = match set_host_info::SystemSounds::try_from(info.system_sounds) {
+                    Ok(set_host_info::SystemSounds::On) => Some(true),
+                    Ok(set_host_info::SystemSounds::Off) => Some(false),
+                    _ => None,
+                };
+                if let Some(b) = beep
+                    && self.beep != Some(b)
+                {
+                    self.beep = Some(b);
+                    actions.push(Action::SetBeep(b));
                 }
                 actions.push(Action::Send(self.envelope(env.seq, Body::Ack(Ack {}))));
                 actions
@@ -248,6 +356,35 @@ impl Core {
                 out.push(Action::Send(self.envelope(env.seq, Body::Ack(Ack {}))));
                 out
             }
+            Body::WatchNotifications(w) => {
+                let (replies, cmds) = self.notifications.watch(env.seq, w.enabled);
+                let mut out: Vec<Action> = cmds.into_iter().map(Action::Toasts).collect();
+                out.extend(replies.into_iter().map(|(r, b)| Action::Send(self.envelope(r, b))));
+                out
+            }
+            Body::LaunchProcess(req) => {
+                let Some(sp) = desk.spawner() else {
+                    let e = ProtoError { code: error::Code::Unsupported as i32, message: "no process starter".into() };
+                    return vec![Action::Send(self.envelope(env.seq, Body::Error(e)))];
+                };
+                let windows = &self.windows;
+                let r = self.processes.launch(&req, |k| windows.listed_program(k), sp, now);
+                let mut out: Vec<Action> = r.log.into_iter().map(Action::Log).collect();
+                out.push(Action::Send(self.envelope(env.seq, r.body)));
+                out
+            }
+            Body::TerminateProcess(t) => {
+                let Some(sp) = desk.spawner() else {
+                    let e = ProtoError { code: error::Code::Unsupported as i32, message: "no process starter".into() };
+                    return vec![Action::Send(self.envelope(env.seq, Body::Error(e)))];
+                };
+                let r = self.processes.terminate(t.launch_id, t.force, t.grace_ms, sp);
+                let mut out: Vec<Action> = r.log.into_iter().map(Action::Log).collect();
+                out.push(Action::Send(self.envelope(env.seq, r.body)));
+                out
+            }
+            Body::ActivateNotification(a) => self.act_on_toast(env.seq, a.id, true, desk),
+            Body::DismissNotification(d) => self.act_on_toast(env.seq, d.id, false, desk),
             body if Windows::handles(&body) => {
                 let reply = self.windows.request(&body, desk).expect("handled by windows");
                 let mut out = vec![Action::Send(self.envelope(env.seq, reply))];
@@ -317,6 +454,22 @@ mod tests {
     }
 
     #[test]
+    fn host_info_sets_the_beep_switch_once() {
+        use proto::v1::{set_host_info::SystemSounds, SetHostInfo};
+        let mut c = Core::new("s", Rules::defaults());
+        let mut d = desk();
+        c.connected();
+        c.handle(Envelope { seq: 1, reply_to: 1, body: Some(Body::Hello(service_hello())) }, &mut d);
+        let info = |s: SystemSounds| Some(Body::SetHostInfo(SetHostInfo { system_sounds: s as i32, ..Default::default() }));
+        let out = c.handle(Envelope { seq: 2, reply_to: 0, body: info(SystemSounds::Off) }, &mut d);
+        assert_eq!(out[0], Action::SetBeep(false));
+        assert_eq!(c.handle(Envelope { seq: 3, reply_to: 0, body: info(SystemSounds::Off) }, &mut d).len(), 1);
+        assert_eq!(c.handle(Envelope { seq: 4, reply_to: 0, body: info(SystemSounds::Unspecified) }, &mut d).len(), 1);
+        let out = c.handle(Envelope { seq: 5, reply_to: 0, body: info(SystemSounds::On) }, &mut d);
+        assert_eq!(out[0], Action::SetBeep(true));
+    }
+
+    #[test]
     fn disconnects_on_a_bad_service() {
         let mut c = Core::new("s", Rules::defaults());
         let mut d = desk();
@@ -366,9 +519,37 @@ mod tests {
     }
 
     #[test]
-    fn claims_windows_apps_and_atlas() {
+    fn claims_windows_apps_atlas_notifications_and_process() {
         let c = Core::new("s", Rules::defaults());
-        assert_eq!(c.hello().capabilities, vec!["windows.v1".to_owned(), "apps.v1".to_owned(), "atlas.v1".to_owned()]);
+        assert_eq!(c.hello().capabilities, vec!["windows.v1".to_owned(), "apps.v1".to_owned(), "atlas.v1".to_owned(), "notifications.v1".to_owned(), "process.v1".to_owned()]);
+    }
+
+    #[test]
+    fn launches_report_exit_and_detach_when_the_host_changes() {
+        use proto::v1::{launch_process, LaunchProcess, ProcessExited, TerminateProcess};
+        let mut c = Core::new("s", Rules::defaults());
+        let mut d = desk();
+        c.connected();
+        c.handle(Envelope { seq: 1, reply_to: 1, body: Some(Body::Hello(service_hello())) }, &mut d);
+        c.handle(Envelope { seq: 2, reply_to: 0, body: Some(Body::Hello(handshake::hello(Role::Host, "host", &[]))) }, &mut d);
+        let req = LaunchProcess { launch_id: 9, target: Some(launch_process::Target::Path(r"C:\Windows\System32\cmd.exe".into())), args: vec!["/c".into(), "exit 7".into()], ..Default::default() };
+        let out = c.handle(Envelope { seq: 3, reply_to: 0, body: Some(Body::LaunchProcess(req)) }, &mut d);
+        let sent: Vec<_> = out.iter().filter_map(|a| if let Action::Send(e) = a { Some(e) } else { None }).collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].reply_to, 3);
+        assert!(matches!(&sent[0].body, Some(Body::ProcessStarted(s)) if s.launch_id == 9 && s.pid == 4242));
+        assert_eq!(d.spawner.started.len(), 1);
+        let out = c.handle(Envelope { seq: 4, reply_to: 0, body: Some(Body::TerminateProcess(TerminateProcess { launch_id: 9, force: false, grace_ms: 0 })) }, &mut d);
+        assert!(out.iter().any(|a| matches!(a, Action::Send(e) if e.reply_to == 4 && matches!(e.body, Some(Body::Ack(_))))));
+        let out = c.process_event(process::Event::Exited { launch_id: 9, exit_code: 7, terminated: true, forced: false }, Instant::now());
+        assert!(out.iter().any(|a| matches!(a, Action::Send(e) if e.reply_to == 0 && e.body == Some(Body::ProcessExited(ProcessExited { launch_id: 9, exit_code: 7, terminated: true, output_dropped: 0, forced: false })))));
+        // A second launch, then a new host: it is detached, its exit not sent.
+        let req = LaunchProcess { launch_id: 10, target: Some(launch_process::Target::Path(r"C:\x.exe".into())), ..Default::default() };
+        c.handle(Envelope { seq: 5, reply_to: 0, body: Some(Body::LaunchProcess(req)) }, &mut d);
+        c.handle(Envelope { seq: 6, reply_to: 0, body: Some(Body::Hello(handshake::hello(Role::Host, "host 2", &[]))) }, &mut d);
+        assert_eq!(d.spawner.detached, vec![10]);
+        let out = c.process_event(process::Event::Exited { launch_id: 10, exit_code: 0, terminated: false, forced: false }, Instant::now());
+        assert!(!out.iter().any(|a| matches!(a, Action::Send(_))));
     }
 
     #[test]
@@ -442,6 +623,63 @@ mod tests {
         assert!(matches!(&out[..], [Action::Send(Envelope { reply_to: 0, body: Some(Body::CursorShape(_)), .. })]), "{out:?}");
         let out = c.handle(Envelope { seq: 3, reply_to: 0, body: Some(Body::Hello(host)) }, &mut d);
         assert_eq!(shape(&out), 1, "a reconnected host hears it again");
+    }
+
+    #[test]
+    fn notifications_watch_activate_and_dismiss() {
+        use notifications::RawToast;
+        use proto::v1::{ActivateNotification, DismissNotification, WatchNotifications};
+        const NOTEPAD_AUMID: &str = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
+        let mut c = Core::new("s", Rules::defaults());
+        let mut d = desk();
+        let key = windows_model::tracker::app_key(d.windows.iter().find(|w| w.class == "Notepad").unwrap());
+        d.aumid_programs.push((NOTEPAD_AUMID.into(), key.clone()));
+        c.connected();
+        c.handle(Envelope { seq: 1, reply_to: 1, body: Some(Body::Hello(service_hello())) }, &mut d);
+        let host = handshake::hello(Role::Host, "host", &["windows.v1", "notifications.v1"]);
+        c.handle(Envelope { seq: 2, reply_to: 0, body: Some(Body::Hello(host.clone())) }, &mut d);
+        let toast = |id, aumid: &str| RawToast { id, aumid: aumid.into(), app_name: "Notepad".into(), texts: vec!["Saved".into(), "notes.txt".into()], created_unix_ms: 5, logo: None };
+
+        let out = c.handle(Envelope { seq: 3, reply_to: 0, body: Some(Body::WatchNotifications(WatchNotifications { enabled: true })) }, &mut d);
+        assert_eq!(out, vec![Action::Toasts(ToastCommand::Watch(true)), Action::Toasts(ToastCommand::PollNow)]);
+        assert!(c.watching_notifications());
+        let out = c.toasts_polled(Poll::Toasts(vec![toast(11, NOTEPAD_AUMID), toast(12, "Some.Desktop.App")]), &mut d);
+        let Action::Send(Envelope { reply_to: 3, body: Some(Body::NotificationList(l)), .. }) = &out[0] else { panic!("{out:?}") };
+        assert_eq!(l.notifications.len(), 2);
+        let np = &l.notifications[0];
+        assert_eq!((np.id, np.title.as_str(), np.body.as_str()), (11, "Saved", "notes.txt"));
+        assert_eq!(np.program_key, key);
+        assert_eq!(np.icon_id, programs::icon_id(NOTEPAD_AUMID));
+        assert_eq!(l.notifications[1].program_key, "", "unknown program");
+        // GetIcon now resolves the sender's icon id.
+        let out = c.handle(Envelope { seq: 4, reply_to: 0, body: Some(Body::GetIcon(proto::v1::GetIcon { icon_id: np.icon_id, size: 64 })) }, &mut d);
+        assert!(matches!(&out[0], Action::Send(Envelope { reply_to: 4, body: Some(Body::Error(_)), .. })), "the fake has no icon, but it was asked");
+        assert!(d.calls.contains(&format!("icon shell:AppsFolder\\{NOTEPAD_AUMID} 64")), "{:?}", d.calls);
+
+        // Clicked on the Mac: Notepad has a window, so it comes forward; the toast goes.
+        let out = c.handle(Envelope { seq: 5, reply_to: 0, body: Some(Body::ActivateNotification(ActivateNotification { id: 11 })) }, &mut d);
+        assert_eq!(out[0], Action::Toasts(ToastCommand::Remove(11)));
+        assert!(matches!(&out[1], Action::Log(l) if l.starts_with("notification 11: window")), "{out:?}");
+        assert!(matches!(&out[2], Action::Send(Envelope { reply_to: 5, body: Some(Body::Ack(_)), .. })));
+        // A sender without windows starts through the shell.
+        let out = c.handle(Envelope { seq: 6, reply_to: 0, body: Some(Body::ActivateNotification(ActivateNotification { id: 12 })) }, &mut d);
+        assert!(d.calls.contains(&"launch Some.Desktop.App".to_owned()), "{out:?}");
+        // Gone, or never listed: Invalid.
+        for (seq, body) in [(7, Body::ActivateNotification(ActivateNotification { id: 11 })), (8, Body::DismissNotification(DismissNotification { id: 99 }))] {
+            let out = c.handle(Envelope { seq, reply_to: 0, body: Some(body) }, &mut d);
+            assert!(matches!(&out[0], Action::Send(Envelope { body: Some(Body::Error(e)), .. }) if e.code == error::Code::Invalid as i32));
+        }
+        // A new toast arrives as an event, and Dismiss removes it.
+        let out = c.toasts_polled(Poll::Toasts(vec![toast(13, NOTEPAD_AUMID)]), &mut d);
+        assert!(matches!(&out[..], [Action::Send(Envelope { reply_to: 0, body: Some(Body::Notification(n)), .. })] if n.id == 13), "{out:?}");
+        let out = c.handle(Envelope { seq: 9, reply_to: 0, body: Some(Body::DismissNotification(DismissNotification { id: 13 })) }, &mut d);
+        assert_eq!(out[0], Action::Toasts(ToastCommand::Remove(13)));
+        assert_eq!(out.len(), 2, "no window activation for a dismissal: {out:?}");
+
+        // A new host stops the watch.
+        let out = c.handle(Envelope { seq: 10, reply_to: 0, body: Some(Body::Hello(host)) }, &mut d);
+        assert!(out.contains(&Action::Toasts(ToastCommand::Watch(false))));
+        assert!(!c.watching_notifications());
     }
 
     #[test]

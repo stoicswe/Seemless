@@ -74,7 +74,8 @@ public actor VMProcess {
     }
 
     public var command: QEMUCommand {
-        QEMUCommand(config: config, stack: stack, files: files, run: run, options: options)
+        QEMUCommand(config: config, stack: stack, files: files, run: run, options: options,
+                    features: config.hardwareIdentity.enabled ? stack.qemuFeatures : [])
     }
 
     public var qemuPID: Int32? { qemu?.processIdentifier }
@@ -138,6 +139,8 @@ public actor VMProcess {
         }
         try fm.createDirectory(at: files.tpmState, withIntermediateDirectories: true)
         try fm.createDirectory(at: files.logs, withIntermediateDirectories: true)
+        // SMBIOS tables for "Present as a physical PC" (QEMUCommand.supportFiles).
+        for file in command.supportFiles { try file.contents.write(to: file.url) }
         try fm.createDirectory(at: files.shaderCache, withIntermediateDirectories: true)
     }
 

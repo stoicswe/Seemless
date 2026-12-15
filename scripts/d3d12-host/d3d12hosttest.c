@@ -38,6 +38,7 @@ static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { printf("FAIL: " __VA_ARGS__); printf("\n"); failures++; } } while (0)
 
 #include "ladder_rung3.h"
+#include "ladder_sm66.h"
 
 static int rung3_wait(ID3D12Fence *fence, UINT64 value)
 {
@@ -61,6 +62,32 @@ static void rung3_report(const struct rung3_result *r, const char *kind)
             r->corner[0], r->corner[1], r->corner[2], r->corner[3], r->fnv1a);
     CHECK(r->covered > 1000 && r->covered < 3000, "rung3 coverage %u out of range", r->covered);
     CHECK(r->corner[0] == 0 && r->corner[1] == 0 && r->corner[2] == 0, "rung3 corner not clear colour");
+}
+
+/* WP7.10b part 2: SM 6.6 compute (16-bit types) through a descriptor table,
+ * when the device reports SM 6.6. */
+static void sm66_run(ID3D12Device *device, PFN_rung3_serialize serialize)
+{
+    D3D12_FEATURE_DATA_SHADER_MODEL sm = { D3D_SHADER_MODEL_6_6 };
+    struct sm66_result r;
+
+    if (FAILED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)))
+            || sm.HighestShaderModel < D3D_SHADER_MODEL_6_6)
+    {
+        printf("sm66: skipped, device reports SM %u.%u\n", sm.HighestShaderModel >> 4, sm.HighestShaderModel & 0xf);
+        return;
+    }
+    sm66_compute(device, serialize, &r);
+    if (FAILED(r.hr))
+    {
+        printf("FAIL: sm66 %s hr %#x\n", r.failed_step, (unsigned)r.hr);
+        failures++;
+        return;
+    }
+    printf("sm66: cs_6_6 pack_u8 over uint16_t4 via a descriptor table: %08x %08x %08x %08x, %u wrong\n",
+            r.got[0], r.got[1], r.got[2], r.got[3], r.bad);
+    CHECK(r.bad == 0, "sm66 results differ (expected %08x %08x %08x %08x)",
+            r.expected[0], r.expected[1], r.expected[2], r.expected[3]);
 }
 
 static const char *fl_name(D3D_FEATURE_LEVEL fl)
@@ -292,6 +319,7 @@ int main(int argc, char **argv)
             rung3_triangle(device, serialize, 1, &r3);
             rung3_report(&r3, "DXIL");
             CHECK(r3.fnv1a == dxbc_hash, "rung3 DXIL and DXBC frames differ");
+            sm66_run(device, serialize);
             if (ppm && SUCCEEDED(r3.hr))
             {
                 /* RUNG3_PPM=<file>: the frame as a binary PPM, for looking at. */

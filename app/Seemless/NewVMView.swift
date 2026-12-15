@@ -99,13 +99,13 @@ struct NewVMView: View {
                         Label("Windows shows Microsoft’s licence terms when it first starts. You read and accept them yourself in the Windows window; Seemless never accepts them for you.",
                               systemImage: "doc.text")
                             .font(.callout).foregroundStyle(.secondary)
-                        if model.drivers == nil {
-                            Label(model.isDownloadingDrivers ? "Downloading the 3D graphics driver…"
-                                    : "3D graphics driver not downloaded: Windows installs with basic graphics only.",
+                        if model.isDownloadingDrivers || model.needsDriverDownload {
+                            Label(model.isDownloadingDrivers ? "Downloading the Windows drivers…"
+                                    : "Windows drivers not downloaded: without them Windows has basic graphics, no network and no Seemless agent.",
                                   systemImage: "exclamationmark.triangle")
                                 .foregroundStyle(.orange)
                             if !model.isDownloadingDrivers, model.needsDriverDownload {
-                                Button("Download the Driver") { model.downloadGuestDrivers() }
+                                Button("Download the Drivers") { model.downloadGuestDrivers() }
                             }
                         }
                         if model.assets == nil {

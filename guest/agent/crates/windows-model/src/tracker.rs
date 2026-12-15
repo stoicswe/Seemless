@@ -142,6 +142,16 @@ impl Tracker {
     pub fn app_key_for_icon(&self, icon_id: u64) -> Option<&str> {
         self.icons.get(&icon_id).map(String::as_str)
     }
+    /// The front-most reported unowned window of a program (`app_key`, case
+    /// ignored), for opening a notification's sender.
+    pub fn front_window_of(&self, app_key: &str) -> Option<u64> {
+        self.order
+            .iter()
+            .rev()
+            .filter_map(|h| self.known.get(h))
+            .find(|k| k.window.owner_id == 0 && k.window.app_key.eq_ignore_ascii_case(app_key))
+            .map(|k| k.id)
+    }
     /// `(id, hwnd)` of the reported windows that are not minimised, back to
     /// front: what the atlas captures (WP5.4).
     pub fn on_screen(&self) -> Vec<(u64, u64)> {

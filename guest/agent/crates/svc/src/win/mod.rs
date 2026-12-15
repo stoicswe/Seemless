@@ -4,12 +4,16 @@
 //! `seemless-agent-svc.exe console`    the same loop in a console (debugging)
 //! `seemless-agent-svc.exe info`       print GuestInfo and exit
 //! `seemless-agent-svc.exe power`      print the power settings (`power apply` applies them first)
+//! `seemless-agent-svc.exe runtimes`   print the Microsoft runtimes (`runtimes install` installs missing ones)
+//! `seemless-agent-svc.exe sounds`     print Windows' sound settings (`sounds off|on` stores and applies first)
 //!
 //! Install and remove with `guest/tools/agent/install.cmd` / `uninstall.cmd`
 //! (`sc.exe`; auto-start, restart on failure).
 
 pub mod info;
 pub mod power;
+pub mod runtimes;
+pub mod sounds;
 pub mod supervisor;
 pub mod system;
 pub mod tools;
@@ -65,8 +69,18 @@ fn serve_until_stopped(supervise: bool) {
     // The guest never sleeps (owner, 2026-12-14): re-applied at every start
     // because Windows updates can reset the scheme.
     crate::log(&power::apply());
+    // Windows' own sounds (owner, 2026-12-14: off unless the VM's setting
+    // turns them on): re-applied at every start, like the power plan.
+    for line in sounds::apply_machine_wide(sounds::setting()) {
+        crate::log(&line);
+    }
 
-    let router = Router::new(build.clone(), tools::WinSystem { agent_version: build });
+    // Microsoft runtimes downloaded in the guest (Q7), in the background.
+    let runtime_status: runtimes::Shared = Default::default();
+    if let Err(e) = runtimes::spawn(runtime_status.clone()) {
+        crate::log(&format!("runtimes thread: {e}"));
+    }
+    let router = Router::new(build.clone(), tools::WinSystem { agent_version: build, runtimes: runtime_status });
     // The open port's closer, so a stop cancels its pending read and closes
     // it before the process exits. After an in-place update (WP4.3) the new
     // service once got "Access is denied" on the port for hours, the port
@@ -207,7 +221,7 @@ pub fn main() {
             if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
                 let err = unsafe { GetLastError() };
                 eprintln!("seemless-agent-svc: not started by the service manager (error {err}).");
-                eprintln!("Usage: seemless-agent-svc [console [--supervise] | info | power [apply]]  (install with install.cmd)");
+                eprintln!("Usage: seemless-agent-svc [console [--supervise] | info | power [apply] | runtimes [install] | sounds [off|on]]  (install with install.cmd)");
                 std::process::exit(2);
             }
         }
@@ -219,6 +233,12 @@ pub fn main() {
                 println!("driver:  {} {}", d.name, d.version);
             }
         }
+        Some("runtimes") => runtimes::cli(args.get(1).map(String::as_str) == Some("install")),
+        Some("sounds") => sounds::cli(match args.get(1).map(String::as_str) {
+            Some("off") => Some(crate::sounds::Want::Silent),
+            Some("on") => Some(crate::sounds::Want::WindowsDefault),
+            _ => None,
+        }),
         Some("power") => {
             if args.get(1).map(String::as_str) == Some("apply") {
                 println!("{}", power::apply());
@@ -226,7 +246,7 @@ pub fn main() {
             print!("{}", power::dump());
         }
         Some(other) => {
-            eprintln!("unknown command {other:?}. Usage: seemless-agent-svc [console [--supervise] | info | power [apply]]");
+            eprintln!("unknown command {other:?}. Usage: seemless-agent-svc [console [--supervise] | info | power [apply] | runtimes [install] | sounds [off|on]]");
             std::process::exit(2);
         }
     }

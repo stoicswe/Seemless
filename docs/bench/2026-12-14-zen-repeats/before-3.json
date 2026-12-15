@@ -1,0 +1,305 @@
+{
+  "adapter" : "zen",
+  "config" : {
+    "app_hosts" : 1,
+    "atlas" : 1,
+    "warmup_ms" : 5000
+  },
+  "createdAt" : "2026-12-14T20:14:56Z",
+  "environment" : {
+    "backendLibrary" : "build/bench/apps/Seemless-before.app/",
+    "backendSHA256" : "0c83501d70071bf12e28ae451a20a0caac58ab05488b6c421ef7002e60c6da4f",
+    "command" : "kit/.build/debug/seemlessctl bench zen --root build/p2/root --name 'Windows 11' --start-timeout 60 --scenarios 1,4:1 --app build/bench/apps/Seemless-before.app --label 'before repeat 3' --out build/bench/zen/rep/before-3.json",
+    "environment" : {
+
+    },
+    "hostModel" : "Mac15,3",
+    "macOS" : "Version 27.3 (Build 26C60)",
+    "powerSource" : "AC Power",
+    "seemlessRevision" : "5361c70-dirty",
+    "vm" : {
+      "cpus" : 4,
+      "graphicsBackend" : "dxmt",
+      "memoryMiB" : 8192,
+      "name" : "Windows 11"
+    }
+  },
+  "errors" : [
+
+  ],
+  "hashes" : {
+
+  },
+  "kind" : "zen",
+  "label" : "before repeat 3",
+  "metrics" : {
+    "cpu_per_window.w1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1,
+        "max" : 7.013879250288378,
+        "mean" : 7.013879250288378,
+        "min" : 7.013879250288378,
+        "p50" : 7.013879250288378,
+        "p95" : 7.013879250288378,
+        "p99" : 7.013879250288378
+      },
+      "unit" : "%"
+    },
+    "cpu_per_window.w4l1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1,
+        "max" : 2.3175170496183504,
+        "mean" : 2.3175170496183504,
+        "min" : 2.3175170496183504,
+        "p50" : 2.3175170496183504,
+        "p95" : 2.3175170496183504,
+        "p99" : 2.3175170496183504
+      },
+      "unit" : "%"
+    },
+    "frame_cpu.w1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1303,
+        "max" : 28.743792,
+        "mean" : 4.871053082118191,
+        "min" : 0.029125,
+        "p50" : 0.5115,
+        "p95" : 16.6745,
+        "p99" : 25.004
+      },
+      "unit" : "ms"
+    },
+    "frame_cpu.w4l1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1231,
+        "max" : 21.063542,
+        "mean" : 8.656754735174664,
+        "min" : 0.016625,
+        "p50" : 4.626041,
+        "p95" : 20.629583,
+        "p99" : 20.832791
+      },
+      "unit" : "ms"
+    },
+    "frame_gpu.w1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1301,
+        "max" : 24.320124999576365,
+        "mean" : 0.39984262104055895,
+        "min" : 0.03300000025774352,
+        "p50" : 0.04037500002596062,
+        "p95" : 0.7046250011626398,
+        "p99" : 12.037374999636086
+      },
+      "unit" : "ms"
+    },
+    "frame_gpu.w4l1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1230,
+        "max" : 26.640874999429798,
+        "mean" : 0.7560019986387517,
+        "min" : 0.03354166619828902,
+        "p50" : 0.2362916675338056,
+        "p95" : 1.1781250013882527,
+        "p99" : 14.10099999884551
+      },
+      "unit" : "ms"
+    },
+    "frames_rate.w1" : {
+      "better" : "higher",
+      "summary" : {
+        "count" : 1,
+        "max" : 60.92723108750504,
+        "mean" : 60.92723108750504,
+        "min" : 60.92723108750504,
+        "p50" : 60.92723108750504,
+        "p95" : 60.92723108750504,
+        "p99" : 60.92723108750504
+      },
+      "unit" : "frames/s"
+    },
+    "frames_rate.w4l1" : {
+      "better" : "higher",
+      "summary" : {
+        "count" : 1,
+        "max" : 57.926162194521595,
+        "mean" : 57.926162194521595,
+        "min" : 57.926162194521595,
+        "p50" : 57.926162194521595,
+        "p95" : 57.926162194521595,
+        "p99" : 57.926162194521595
+      },
+      "unit" : "frames/s"
+    },
+    "latency.w1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1301,
+        "max" : 40.749,
+        "mean" : 7.122739779400463,
+        "min" : 0.377209,
+        "p50" : 2.759792,
+        "p95" : 24.483375,
+        "p99" : 28.790333
+      },
+      "unit" : "ms"
+    },
+    "latency.w4l1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1230,
+        "max" : 41.196958,
+        "mean" : 11.311280394308936,
+        "min" : 0.681,
+        "p50" : 14.806959,
+        "p95" : 27.553417,
+        "p99" : 28.905084
+      },
+      "unit" : "ms"
+    },
+    "presents_rate.w1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1,
+        "max" : 60.8337126975012,
+        "mean" : 60.8337126975012,
+        "min" : 60.8337126975012,
+        "p50" : 60.8337126975012,
+        "p95" : 60.8337126975012,
+        "p99" : 60.8337126975012
+      },
+      "unit" : "presents/s"
+    },
+    "presents_rate.w4l1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1,
+        "max" : 209.77646715124067,
+        "mean" : 209.77646715124067,
+        "min" : 209.77646715124067,
+        "p50" : 209.77646715124067,
+        "p95" : 209.77646715124067,
+        "p99" : 209.77646715124067
+      },
+      "unit" : "presents/s"
+    },
+    "seemless_cpu.w1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1,
+        "max" : 7.013879250288378,
+        "mean" : 7.013879250288378,
+        "min" : 7.013879250288378,
+        "p50" : 7.013879250288378,
+        "p95" : 7.013879250288378,
+        "p99" : 7.013879250288378
+      },
+      "unit" : "%"
+    },
+    "seemless_cpu.w4l1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1,
+        "max" : 9.270068198473401,
+        "mean" : 9.270068198473401,
+        "min" : 9.270068198473401,
+        "p50" : 9.270068198473401,
+        "p95" : 9.270068198473401,
+        "p99" : 9.270068198473401
+      },
+      "unit" : "%"
+    },
+    "window_gpu.w1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1301,
+        "max" : 24.320124999576365,
+        "mean" : 0.39984262104055895,
+        "min" : 0.03300000025774352,
+        "p50" : 0.04037500002596062,
+        "p95" : 0.7046250011626398,
+        "p99" : 12.037374999636086
+      },
+      "unit" : "ms"
+    },
+    "window_gpu.w4l1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1230,
+        "max" : 26.640874999429798,
+        "mean" : 0.40480030486581725,
+        "min" : 0.027479166874400107,
+        "p50" : 0.05921874981140718,
+        "p95" : 0.6247083329071756,
+        "p99" : 12.758124999891152
+      },
+      "unit" : "ms"
+    },
+    "windowserver_cpu.w1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1,
+        "max" : 53.960111032218414,
+        "mean" : 53.960111032218414,
+        "min" : 53.960111032218414,
+        "p50" : 53.960111032218414,
+        "p95" : 53.960111032218414,
+        "p99" : 53.960111032218414
+      },
+      "unit" : "%"
+    },
+    "windowserver_cpu.w4l1" : {
+      "better" : "lower",
+      "summary" : {
+        "count" : 1,
+        "max" : 44.1387003561835,
+        "mean" : 44.1387003561835,
+        "min" : 44.1387003561835,
+        "p50" : 44.1387003561835,
+        "p95" : 44.1387003561835,
+        "p99" : 44.1387003561835
+      },
+      "unit" : "%"
+    }
+  },
+  "quick" : false,
+  "schema" : "seemless.bench/1",
+  "target" : "guest",
+  "zen" : {
+    "agentVersion" : "seemless-agent-svc 0.0.13 (5361c7049c9d+dirty)",
+    "appHosts" : true,
+    "atlas" : true,
+    "guestDisplay" : "1280x720",
+    "runs" : [
+      {
+        "frames" : 1303,
+        "name" : "w1",
+        "processes" : 1,
+        "scenario" : {
+          "live" : 1,
+          "windows" : 1
+        },
+        "seconds" : 21.386168003082275,
+        "skipped" : 0
+      },
+      {
+        "frames" : 1231,
+        "name" : "w4l1",
+        "processes" : 1,
+        "scenario" : {
+          "live" : 1,
+          "windows" : 4
+        },
+        "seconds" : 21.251192092895508,
+        "skipped" : 0
+      }
+    ],
+    "warmupSeconds" : 5
+  }
+}

@@ -30,6 +30,14 @@ pub mod capability {
     pub const DRAG_DROP: &str = "dragdrop.v1";
     /// SetAtlas and AtlasFrame: per-window pixels through the atlas overlay (WP5.4).
     pub const ATLAS: &str = "atlas.v1";
+    /// Windows toasts to the host: WatchNotifications, NotificationList,
+    /// Notification, NotificationRemoved, ActivateNotification,
+    /// DismissNotification (docs/06 "Session agent: notifications").
+    pub const NOTIFICATIONS: &str = "notifications.v1";
+    /// Guest processes followed to their exit: LaunchProcess,
+    /// ProcessStarted, ProcessOutput, ProcessExited, TerminateProcess
+    /// (docs/06 "Session agent: processes"; the FineWine runner, WP6.9).
+    pub const PROCESS: &str = "process.v1";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

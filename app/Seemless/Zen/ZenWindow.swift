@@ -147,6 +147,9 @@ final class ZenRenderer {
     let device: MTLDevice
     let queue: MTLCommandQueue
     let pipeline: MTLRenderPipelineState
+    /// Compares a window's crop of the frame with the pixels it last
+    /// presented (`ZenCropView` change check).
+    let compare: MTLComputePipelineState
     private let display: DisplayClient
     /// Textures for the current surface ring only: a new ring (display
     /// resize) drops the old one, so its IOSurfaces are released.
@@ -172,14 +175,28 @@ final class ZenRenderer {
             constexpr sampler s(filter::linear, address::clamp_to_edge);
             return float4(t.sample(s, crop.xy + v.uv * crop.zw).rgb, 1);
         }
+        // r = (x, y, width, height) of the crop in `cur`, in pixels; `last`
+        // holds what the window presented. Any difference sets *changed.
+        kernel void cmain(texture2d<float, access::read> cur [[texture(0)]],
+                          texture2d<float, access::read> last [[texture(1)]],
+                          constant uint4 &r [[buffer(0)]],
+                          device atomic_uint *changed [[buffer(1)]],
+                          uint2 g [[thread_position_in_grid]]) {
+            if (g.x >= r.z || g.y >= r.w) return;
+            if (any(cur.read(uint2(r.x + g.x, r.y + g.y)).rgb != last.read(g).rgb))
+                atomic_store_explicit(changed, 1u, memory_order_relaxed);
+        }
         """
         guard let lib = try? device.makeLibrary(source: src, options: nil) else { return nil }
         let pd = MTLRenderPipelineDescriptor()
         pd.vertexFunction = lib.makeFunction(name: "vmain")
         pd.fragmentFunction = lib.makeFunction(name: "fmain")
         pd.colorAttachments[0].pixelFormat = .bgra8Unorm
-        guard let p = try? device.makeRenderPipelineState(descriptor: pd) else { return nil }
+        guard let p = try? device.makeRenderPipelineState(descriptor: pd),
+              let cf = lib.makeFunction(name: "cmain"),
+              let c = try? device.makeComputePipelineState(function: cf) else { return nil }
         pipeline = p
+        compare = c
     }
 
     /// The latest scanout frame as a texture (cached per IOSurface of the ring).
@@ -218,6 +235,26 @@ final class ZenCropView: NSView {
     var hasDrawn: Bool { lastSerial != 0 }
     /// Frames drawn so far (Zen diagnostics).
     private(set) var framesDrawn = 0
+    /// Frames the change check found identical to what this view shows.
+    private(set) var framesSkipped = 0
+    /// What the view last presented: its crop of the frame at frame
+    /// resolution, for the change check (`need()`).
+    private var shown: MTLTexture?
+    private var shownRect: PixelRect?
+
+    /// A crop in frame pixels.
+    struct PixelRect: Equatable {
+        var x: Int, y: Int, width: Int, height: Int
+    }
+
+    /// What the view needs for the latest frame.
+    enum Need {
+        case nothing
+        /// Draw: new crop or size, nothing shown yet.
+        case draw
+        /// Same crop as last time: draw only if its pixels changed.
+        case check(MTLTexture, UInt64, PixelRect)
+    }
     private var lastCrop = (u: 0.0, v: 0.0, width: 0.0, height: 0.0)
     private var tracking: NSTrackingArea?
 
@@ -300,6 +337,72 @@ final class ZenCropView: NSView {
         render()
     }
 
+    /// The crop for this draw: the provider's, or `textureRect`; nil holds
+    /// the last picture.
+    private func currentCrop() -> Crop? {
+        if let cropProvider { return cropProvider() }
+        return textureRect
+    }
+
+    /// `crop` (0…1) in pixels of `t`, clamped to it.
+    static func pixelRect(_ crop: Crop, in t: MTLTexture) -> PixelRect? {
+        let w = Double(t.width), h = Double(t.height)
+        let x0 = max(0, min(w, (crop.u * w).rounded())), y0 = max(0, min(h, (crop.v * h).rounded()))
+        let x1 = max(0, min(w, ((crop.u + crop.width) * w).rounded())), y1 = max(0, min(h, ((crop.v + crop.height) * h).rounded()))
+        guard x1 > x0, y1 > y0 else { return nil }
+        return PixelRect(x: Int(x0), y: Int(y0), width: Int(x1 - x0), height: Int(y1 - y0))
+    }
+
+    /// What this view needs for the latest frame (the session's per-frame pass).
+    func need() -> Need {
+        guard window != nil, let (texture, serial) = renderer.currentTexture(),
+              let rect = currentCrop(), rect.width > 0, rect.height > 0 else { return .nothing }
+        if serial == lastSerial && rect == lastCrop { return .nothing }
+        if rect == lastCrop, lastSerial != 0, let shown, let pr = Self.pixelRect(rect, in: texture), pr == shownRect,
+           shown.pixelFormat == texture.pixelFormat {
+            return .check(texture, serial, pr)
+        }
+        return .draw
+    }
+
+    /// Encodes the change check: sets `changed` (at `offset`) if the crop
+    /// differs from what the view shows.
+    func encodeCheck(_ texture: MTLTexture, _ r: PixelRect, into enc: MTLComputeCommandEncoder,
+                     changed: MTLBuffer, offset: Int) {
+        guard let shown else { return }
+        enc.setTexture(texture, index: 0)
+        enc.setTexture(shown, index: 1)
+        var rect = SIMD4<UInt32>(UInt32(r.x), UInt32(r.y), UInt32(r.width), UInt32(r.height))
+        enc.setBytes(&rect, length: MemoryLayout<SIMD4<UInt32>>.size, index: 0)
+        enc.setBuffer(changed, offset: offset, index: 1)
+        enc.dispatchThreads(MTLSize(width: r.width, height: r.height, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+    }
+
+    /// The check found this frame identical to what the view shows.
+    func unchanged(serial: UInt64) {
+        lastSerial = serial
+        framesSkipped += 1
+    }
+
+    /// Keeps a copy of the crop just drawn, for the next change check.
+    private func keepShown(_ texture: MTLTexture, _ rect: Crop, into cb: MTLCommandBuffer) {
+        guard let r = Self.pixelRect(rect, in: texture) else { shown = nil; shownRect = nil; return }
+        if shown == nil || shown!.width != r.width || shown!.height != r.height || shown!.pixelFormat != texture.pixelFormat {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: texture.pixelFormat, width: r.width,
+                                                             height: r.height, mipmapped: false)
+            d.usage = .shaderRead
+            d.storageMode = .private
+            shown = renderer.device.makeTexture(descriptor: d)
+        }
+        guard let shown, let blit = cb.makeBlitCommandEncoder() else { self.shown = nil; shownRect = nil; return }
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: r.x, y: r.y, z: 0),
+                  sourceSize: MTLSize(width: r.width, height: r.height, depth: 1),
+                  to: shown, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        blit.endEncoding()
+        shownRect = r
+    }
+
     /// Draws the latest frame if it, the crop or the size changed.
     func render() {
         guard let cb = renderer.queue.makeCommandBuffer() else { return }
@@ -312,13 +415,7 @@ final class ZenCropView: NSView {
     @discardableResult
     func encode(into cb: MTLCommandBuffer) -> Bool {
         guard let window, let (texture, serial) = renderer.currentTexture() else { return false }
-        let rect: Crop
-        if let cropProvider {
-            guard let r = cropProvider() else { return false }
-            rect = r
-        } else {
-            rect = textureRect
-        }
+        guard let rect = currentCrop() else { return false }
         guard serial != lastSerial || rect != lastCrop, rect.width > 0, rect.height > 0 else { return false }
         let fit = ZenGeometry.fit(crop: rect, content: contentSize, view: bounds.size)
         guard fit.size.width > 0, fit.size.height > 0, let drawable = metalLayer.nextDrawable() else { return false }
@@ -344,6 +441,7 @@ final class ZenCropView: NSView {
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
         cb.present(drawable)
+        keepShown(texture, rect, into: cb)
         return true
     }
 

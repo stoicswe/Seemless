@@ -28,6 +28,8 @@ struct GeneralSettingsTab: View {
                             placeholder: "Where macOS saves screenshots")
             } header: { Text("Screenshots") }
 
+            FineWineSection(folder: $prefs.fineWineFolder)
+
             ProblemsSection(problems: prefs.problems)
         }
         .formStyle(.grouped)
@@ -40,7 +42,70 @@ struct GeneralSettingsTab: View {
         var stored = AppPreferences.load()
         stored.storageRoot = new.storageRoot
         stored.screenshotDirectory = new.screenshotDirectory
+        stored.fineWineFolder = new.fineWineFolder
         stored.save()
+    }
+}
+
+/// Settings ▸ General ▸ FineWine (WP6.9): registers Seemless as a FineWine
+/// runtime, so FineWine can run programs in a VM (docs/spikes/finewine-runner.md).
+/// Off by default. The state is FineWine's runtime file itself
+/// (`FineWineRegistration`; `seemlessctl finewine install-runner` does the same).
+private struct FineWineSection: View {
+    @Binding var folder: String?
+    @State private var status: FineWineRegistration.Status?
+    @State private var problem: String?
+    @State private var confirmRemove: [String] = []
+
+    private var registration: FineWineRegistration {
+        FineWineRegistration(root: AppPreferences.checkedFolder(folder) ?? FineWineRegistration.defaultRoot)
+    }
+
+    var body: some View {
+        Section {
+            Toggle("Run FineWine programs in a VM", isOn: Binding(get: { isOn }, set: { set($0) }))
+                .disabled(status?.state == .noFineWine && !isOn)
+            Text("Adds “\(FineWineRegistration.runtimeName)” to FineWine’s runtimes. A FineWine prefix that uses it runs its programs in one of your Windows VMs, each as its own Mac app.")
+                .font(.caption).foregroundStyle(.secondary)
+            if let status { Text(status.line).font(.caption).foregroundStyle(.secondary) }
+            if let problem { Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
+            FolderField(title: "FineWine folder", path: $folder,
+                        placeholder: FineWineRegistration.defaultRoot.path(percentEncoded: false))
+        } header: { Text("FineWine") }
+        .onAppear(perform: reload)
+        .onChange(of: folder) { reload() }
+        .confirmationDialog("Prefixes use the Seemless runtime", isPresented: Binding(
+            get: { !confirmRemove.isEmpty }, set: { if !$0 { confirmRemove = [] } })) {
+            Button("Remove Anyway", role: .destructive) { remove(force: true) }
+        } message: {
+            Text("\(confirmRemove.joined(separator: ", ")) will stop working until Seemless is added again.")
+        }
+    }
+
+    private var isOn: Bool {
+        switch status?.state {
+        case .registered?, .stale?: return true
+        default: return false
+        }
+    }
+
+    private func reload() { status = registration.status(app: Bundle.main.bundleURL) }
+
+    private func set(_ on: Bool) {
+        problem = nil
+        if on {
+            do { try registration.install(app: Bundle.main.bundleURL) } catch { problem = error.description }
+        } else {
+            remove(force: false)
+        }
+        reload()
+    }
+
+    private func remove(force: Bool) {
+        do { try registration.uninstall(force: force) } catch {
+            if case .inUse(let names) = error { confirmRemove = names } else { problem = error.description }
+        }
+        reload()
     }
 }
 
@@ -63,7 +128,8 @@ struct DeveloperLocationsSection: View {
             FolderField(title: "Guest drivers folder", path: $prefs.guestDrivers,
                         placeholder: "Downloaded, or build/guest-drivers")
             TextField("Driver download URL", text: optional($prefs.driversURL), prompt: Text("The pinned release’s URL"))
-            Text("Fetches the same pinned file from another server (tests); its SHA-256 still decides. Folder changes apply at the next launch.")
+            TextField("virtio-win download URL", text: optional($prefs.virtioDriversURL), prompt: Text("The pinned RPM’s URL"))
+            Text("Fetch the same pinned files from another server (tests); their SHA-256 still decides. Folder changes apply at the next launch.")
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("Log display size requests", isOn: $prefs.logDisplaySizeRequests)
             ForEach(prefs.problems, id: \.self) { p in
@@ -81,6 +147,7 @@ struct DeveloperLocationsSection: View {
         stored.imageAssets = new.imageAssets
         stored.guestDrivers = new.guestDrivers
         stored.driversURL = new.driversURL
+        stored.virtioDriversURL = new.virtioDriversURL
         stored.logDisplaySizeRequests = new.logDisplaySizeRequests
         stored.save()
     }

@@ -718,6 +718,457 @@ Checked in the guest:
 - the swapchain present on Metal 4 (rung 4, WP7.10f);
 - placement sparse resources (WP7.10e).
 
+## 10. WP7.10b part 2: DXIL through Apple's Metal Shader Converter, SM 6.6 (2026-12-14)
+
+**Result.** When Apple's converter is loaded (`libmetalirconverter.dylib`
+4.0.4, owner-installed in `/usr/local/lib`; later next to
+`libdxmt-native.dylib`), DXIL pipelines compile with it, and the device
+reports SM 6.6 with native 16-bit ops. DXBC stays on airconv. Without the
+converter, DXIL runs on airconv at SM 6.1, as in WP7.10b part 1.
+
+Checks (`patches/dxmt-d3d12/0005`):
+- **Host ladder** (Metal 4 and Metal 3, `MTL_DEBUG_LAYER=1`): rung 3 DXIL
+  `af00704d`, the same image as DXBC. New **sm66** check:
+  `cs_6_6 pack_u8 over uint16_t4 via a descriptor table: 04030201 40302010
+  fcfdfeff 00ff00ff, 0 wrong`, then `PASSED (0 failures)`.
+- **Guest ladder** (wp75; `build/wp76/bench/msc-ladder.{txt,qemu.log}`):
+  - `12.GetCaps SHADER_MODELS: 8 models (highest 0x66, dxil=1)` and
+    `highest shader model 6.6`, so Windows accepts SM 6.6 from the driver;
+  - rung 3 DXIL `0xaf00704d = host reference`;
+  - `sm66: … = expected`, `PASSED (0 failures)`;
+  - the QEMU log shows the first graphics and the first compute PSO going
+    through the converter.
+- **D3D11:** 181/181, identical to shipping. The front-end tests pass (the
+  installed converter is selected at SM 6.6).
+
+**How DXMT meets the converter's binding model** (`d3d12_msc.hpp`):
+- **Root arguments.** The converter lays root parameters out exactly like
+  DXMT's qword slots (8-byte aligned, constants inline; checked with
+  `IRRootSignatureGetResourceLocations`: offsets 0/16/24/32/40 for a mixed
+  root signature). So the same encoding is bound at buffer 2, its
+  top-level argument buffer.
+- **Descriptor tables.** Every shader-visible and staging CBV/SRV/UAV and
+  sampler heap keeps a **shadow** in the converter's 24-byte
+  `IRDescriptorTableEntry` format, updated on every write and copy. The
+  table pointers in the converter's copy of the root arguments are
+  translated into the bound heaps' shadows (`SetDescriptorHeaps`).
+- **Vertex input.** The input layout becomes a Metal vertex descriptor:
+  `[[attribute(11 + reflected index)]]`, vertex buffer n at buffer 6 + n,
+  dynamic strides through the new `WMTRenderCommandSetVertexBufferWithStride`
+  (Metal 3 and Metal 4 encoders). Draw parameters go to buffer 4 and the
+  index type to buffer 5, per draw, when the vertex shader needs them.
+- **Compute.** The threadgroup size comes from the converter's reflection.
+- **Mixed pipelines.** A pipeline is all-converter or all-airconv: the two
+  compilers' stage interfaces differ. Binding switches when the pipeline
+  kind changes.
+- **Build.** The header (`metal_irconverter.h`) is a build-time input
+  (`-idirafter /usr/local/include`). The library is resolved with `dlsym`
+  from the loader's handle, never linked, and D3DMetal copies are still
+  refused.
+
+**Not wired yet** (each logged once where it applies):
+- typed buffer views past element 255: DXMT's texel view covers the whole
+  buffer, while the converter's entry carries only an 8-bit element offset;
+- UAV counters (append/consume);
+- dual-source blending: such pipelines stay on airconv;
+- geometry and tessellation pipelines: they stay on airconv;
+- SM 6.6 dynamic resources (`ResourceDescriptorHeap`): binding tier 2, so
+  apps don't use them.
+
+**Not tested:** textures and samplers through converter-compiled shaders.
+The shadow entries exist, but no test samples a texture yet. This goes
+first into WP7.10f's title work.
+
+**Bench** (before = patches 0001–0004 with airconv DXIL, `build/wp76/prefix-710d`;
+after = 0001–0005; frames `0xdaec8345` everywhere; another session's VM
+ran alongside, hence the wide spreads).
+
+Host, 8 interleaved runs each:
+
+| metric | unit | before: airconv DXIL, SM 6.1 (median of 8) | spread | after: converter DXIL, SM 6.6 (median of 8) | spread | after vs before |
+|---|---|---|---|---|---|---|
+| `batch_record.dxbc` | ms | 0.1859 | 18% | 0.195 | 47% | +4.9% |
+| `batch_record.dxil` | ms | 0.1858 | 9% | 0.1657 | 14% | -10.8% |
+| `batch_record_rate.dxbc` | draws/s | 5.344e+07 | 18% | 5.108e+07 | 40% | -4.4% |
+| `batch_record_rate.dxil` | draws/s | 5.378e+07 | 10% | 5.993e+07 | 13% | +11.5% |
+| `batch_time.dxbc` | ms | 4.007 | 11% | 4.172 | 23% | +4.1% |
+| `batch_time.dxil` | ms | 3.276 | 8% | 3.032 | 17% | -7.4% |
+| `batch_time_rate.dxbc` | draws/s | 2.488e+06 | 11% | 2.381e+06 | 21% | -4.3% |
+| `batch_time_rate.dxil` | draws/s | 3.047e+06 | 10% | 3.293e+06 | 16% | +8.1% |
+| `device_create` | ms | 7.647 | 77% | 7.856 | 194% | +2.7% |
+| `frame_record.dxbc` | ms | 0.01004 | 15% | 0.01015 | 27% | +1.0% |
+| `frame_record.dxil` | ms | 0.01035 | 22% | 0.009375 | 67% | -9.5% |
+| `frame_time.dxbc` | ms | 0.1933 | 4% | 0.1954 | 9% | +1.1% |
+| `frame_time.dxil` | ms | 0.1953 | 29% | 0.1945 | 57% | -0.4% |
+| `pso_create_first.dxbc` | ms | 1.398 | 816% | 1.288 | 833% | -7.9% |
+| `pso_create_first.dxil` | ms | 1.143 | 710% | 1.674 | 2854% | +46.4% |
+| `pso_create_repeat.dxbc` | ms | 0.4042 | 9% | 0.3919 | 20% | -3.0% |
+| `pso_create_repeat.dxil` | ms | 0.4563 | 40% | 0.5661 | 24% | +24.1% |
+| `pso_create_variant.dxbc` | ms | 0.4273 | 1005% | 0.4003 | 322% | -6.3% |
+| `pso_create_variant.dxil` | ms | 0.4832 | 902% | 0.5981 | 789% | +23.8% |
+| `submit_latency` | ms | 0.03802 | 68% | 0.03729 | 135% | -1.9% |
+| `upload_cpu_write` | ms | 0.5283 | 36% | 0.5272 | 31% | -0.2% |
+| `upload_cpu_write_rate` | MB/s | 6.068e+04 | 36% | 6.189e+04 | 37% | +2.0% |
+| `upload_gpu_copy` | ms | 1.158 | 28% | 1.098 | 37% | -5.2% |
+| `upload_gpu_copy_rate` | MB/s | 2.817e+04 | 27% | 2.931e+04 | 32% | +4.0% |
+
+- DXIL batch: −7%, and recording −11%.
+- DXIL PSO creation: slower (repeat and variant +24%, first +46%), because
+  every PSO now runs Apple's converter and there is no cache yet. That is
+  WP7.10e's pipeline-cache work.
+- DXBC: unchanged within the spread.
+
+Guest, 3 runs against WP7.10d's three Metal 4 runs:
+
+| metric | unit | before: WP7.10d Metal 4, airconv DXIL (median of 3) | spread | after: converter DXIL (median of 3) | spread | after vs before |
+|---|---|---|---|---|---|---|
+| `batch_record.dxbc` | ms | 0.9027 | 3% | 0.9342 | 5% | +3% |
+| `batch_record.dxil` | ms | 0.9032 | 2% | 0.9353 | 8% | +4% |
+| `batch_record_rate.dxbc` | draws/s | 1.104e+07 | 3% | 1.07e+07 | 6% | -3% |
+| `batch_record_rate.dxil` | draws/s | 1.104e+07 | 2% | 1.067e+07 | 9% | -3% |
+| `batch_time.dxbc` | ms | 5.266 | 3% | 6.068 | 19% | +15% |
+| `batch_time.dxil` | ms | 3.886 | 7% | 3.86 | 6% | -1% |
+| `batch_time_rate.dxbc` | draws/s | 1.886e+06 | 3% | 1.642e+06 | 21% | -13% |
+| `batch_time_rate.dxil` | draws/s | 2.543e+06 | 7% | 2.578e+06 | 6% | +1% |
+| `device_create` | ms | 39.36 | 7% | 38.35 | 25% | -3% |
+| `frame_record.dxbc` | ms | 0.02533 | 2% | 0.02675 | 5% | +6% |
+| `frame_record.dxil` | ms | 0.02546 | 2% | 0.0265 | 6% | +4% |
+| `frame_time.dxbc` | ms | 0.2351 | 3% | 0.2327 | 5% | -1% |
+| `frame_time.dxil` | ms | 0.2352 | 2% | 0.2382 | 4% | +1% |
+| `pso_create_first.dxbc` | ms | 0.3847 | 10% | 0.2583 | 69% | -33% |
+| `pso_create_first.dxil` | ms | 0.2033 | 15% | 0.1472 | 24% | -28% |
+| `pso_create_repeat.dxbc` | ms | 0.005375 | 3% | 0.005417 | 5% | +1% |
+| `pso_create_repeat.dxil` | ms | 0.004083 | 2% | 0.004167 | 3% | +2% |
+| `pso_create_variant.dxbc` | ms | 0.008041 | 1% | 0.007875 | 4% | -2% |
+| `pso_create_variant.dxil` | ms | 0.005875 | 4% | 0.005875 | 6% | +0% |
+| `submit_latency` | ms | 0.1241 | 24% | 0.1227 | 13% | -1% |
+| `upload_cpu_write` | ms | 0.5391 | 6% | 0.5216 | 1% | -3% |
+| `upload_cpu_write_rate` | MB/s | 6.132e+04 | 2% | 6.406e+04 | 3% | +4% |
+| `upload_gpu_copy` | ms | 2.203 | 2% | 2.221 | 10% | +1% |
+| `upload_gpu_copy_rate` | MB/s | 1.498e+04 | 2% | 1.5e+04 | 11% | +0% |
+
+- DXIL: the same within noise.
+- DXBC batch: +15% with a 19% spread. The DXBC paths are untouched by this
+  change, so this is treated as the concurrent VM's noise, to recheck on a
+  quiet Mac.
+
+**Bundling** (owner: "Bundle it", docs/10 Q14):
+- recorded so far: the pin (version + dylib SHA-256 in `versions.lock`) and
+  the THIRD_PARTY "In use" row;
+- done since: the shipped row and `package-release.sh`, together with
+  switching the app's stack to the DXMT umbrella (§11).
+
+## 11. The app's stack switches to DXMT's D3D12; Apple's converter bundled (2026-12-14)
+
+Coordinator for the owner: option (a) of WP7.10b part 2, under D3c's "get
+this done".
+
+**What changed:**
+- **Stack:** `build-deps.sh dxmt` now builds DXMT's umbrella into
+  `build/prefix`: UTM's pin + the whole `patches/dxmt-d3d12/` series (reset
+  first, because the patches stack) + generated D3D12 headers +
+  `-Denable_d3d12=true`, built against Apple's converter header.
+  virglrenderer is rebuilt with `patches/virglrenderer/0002` (the DXIL
+  capset).
+- **Per-VM setting:** "Direct3D 12" (`VMConfig.d3d12Implementation`),
+  DXMT by default, vkd3d-proton as the fallback until WP7.10f's titles run.
+  It appears in VM Settings ▸ Graphics & Network, `vm set --d3d12` and
+  `vm show`. QEMU gets DXMT for D3D11 and DXGI in both cases. The
+  submission setting (Metal 4/3) applies only to DXMT.
+- **Release:**
+  - `bundle_stack.py` copies Apple's `libmetalirconverter.dylib` 4.0.4
+    verbatim after checking the SHA-256 pinned in `versions.lock`;
+  - `audit-bundle.sh` exempts only that file, and only with that hash and
+    Apple's signature;
+  - `sign-app.sh` keeps Apple's signature.
+  - It is universal and 60 MB (docs/release.md). Thinning it is open owner
+    question Q15.
+
+**Rebuild:** `build-deps.sh --force dxmt virgl` in a window the coordinator
+arranged. Every VM from `build/prefix` was stopped, and the other sessions
+were told afterwards.
+
+**Checks on the app's own stack (`build/prefix`):**
+- **D3D11** (UTM's suite against the new umbrella): `[SUMMARY] passed=181
+  failed=0`, output identical to shipping.
+- **Host ladder:**
+  - DXMT: `DXIL front end: Metal Shader Converter`, `highest shader model
+    6.6`, rung 3 DXBC and DXIL `af00704d`, `sm66 … 0 wrong`, `PASSED`;
+  - vkd3d-proton (the fallback): SM 6.0, rung 3 `af00704d`, sm66 skipped,
+    `PASSED`.
+- **Guest ladder** (wp75, the app's defaults, no override flags):
+  - the QEMU log shows `loaded D3D11 library: …/build/prefix/lib/libdxmt-native.dylib`
+    and the same for D3D12;
+  - `SHADER_MODELS: 8 models (highest 0x66, dxil=1)`;
+  - rung 3 DXBC and DXIL `0xaf00704d = host reference`;
+  - `sm66: … = expected`, `PASSED (0 failures)`.
+- **Release:** `scripts/package-release.sh` (ad-hoc signed):
+  - `bundled Apple's libmetalirconverter.dylib unmodified (pinned SHA-256)`;
+  - `audit: 29 Mach-O files, 0 problems, 0 warnings`;
+  - `sign: verified`;
+  - dmg 61 MB, zip 54 MB, the app 252 MB.
+  - In the bundle the dylib still has the pinned hash and
+    `Authority=Software Signing`.
+  - `d3d12hosttest` on the bundled `libdxmt-native.dylib` finds the
+    converter in `Seemless.app/Contents/Frameworks` and passes sm66.
+  - Apple's `LICENSE.txt` and `Acknowledgements.rtf` are in
+    `Resources/Licenses/apple-metal-shader-converter/`.
+
+**Bench, before (vkd3d-proton + MoltenVK, today's stack) and after (DXMT)**
+on the app's stack. The guest "before" uses the documented overrides
+(`--capset-caps 0xf7 --vkd3d-shader-model 6_6`), without which vkd3d-proton
+gets no DXIL. Another session's VM ran during "after", so spreads are wide:
+
+Host (median of 5): before = vkd3d-proton + MoltenVK (SM 6.0), after = DXMT umbrella (SM 6.6)
+
+| metric | unit | before | spread | after | spread | after vs before |
+|---|---|---|---|---|---|---|
+| `batch_record.dxbc` | ms | 0.627 | 2% | 0.1852 | 8% | -70% |
+| `batch_record.dxil` | ms | 0.6215 | 3% | 0.1594 | 32% | -74% |
+| `batch_record_rate.dxbc` | draws/s | 1.593e+07 | 2% | 5.386e+07 | 8% | +238% |
+| `batch_record_rate.dxil` | draws/s | 1.608e+07 | 3% | 6.271e+07 | 25% | +290% |
+| `batch_time.dxbc` | ms | 3.493 | 1% | 3.892 | 8% | +11% |
+| `batch_time.dxil` | ms | 3.409 | 1% | 2.761 | 22% | -19% |
+| `batch_time_rate.dxbc` | draws/s | 2.859e+06 | 1% | 2.561e+06 | 8% | -10% |
+| `batch_time_rate.dxil` | draws/s | 2.918e+06 | 1% | 3.62e+06 | 19% | +24% |
+| `device_create` | ms | 59.09 | 3319% | 7.873 | 252% | -87% |
+| `frame_record.dxbc` | ms | 0.02029 | 2% | 0.009666 | 34% | -52% |
+| `frame_record.dxil` | ms | 0.02021 | 2% | 0.008917 | 16% | -56% |
+| `frame_time.dxbc` | ms | 0.176 | 0% | 0.1923 | 47% | +9% |
+| `frame_time.dxil` | ms | 0.1747 | 1% | 0.1935 | 8% | +11% |
+| `pso_create_first.dxbc` | ms | 0.8161 | 3954% | 1.253 | 66% | +53% |
+| `pso_create_first.dxil` | ms | 0.843 | 1842% | 1.73 | 2776% | +105% |
+| `pso_create_repeat.dxbc` | ms | 0.2125 | 1% | 0.3889 | 17% | +83% |
+| `pso_create_repeat.dxil` | ms | 0.2121 | 7% | 0.5332 | 27% | +151% |
+| `pso_create_variant.dxbc` | ms | 0.3863 | 1016% | 0.4001 | 45% | +4% |
+| `pso_create_variant.dxil` | ms | 0.359 | 984% | 0.5665 | 878% | +58% |
+| `submit_latency` | ms | 0.03679 | 3% | 0.03529 | 75% | -4% |
+| `upload_cpu_write` | ms | 0.5112 | 1% | 0.4822 | 8% | -6% |
+| `upload_cpu_write_rate` | MB/s | 6.533e+04 | 2% | 6.913e+04 | 8% | +6% |
+| `upload_gpu_copy` | ms | 1.028 | 7% | 1.073 | 33% | +4% |
+| `upload_gpu_copy_rate` | MB/s | 3.219e+04 | 8% | 3.126e+04 | 26% | -3% |
+
+hashes {('0xdaec8345', '0xdaec8345')} errors 0
+
+Guest (median of 3): before = vkd3d-proton + MoltenVK (SM 6.6), after = DXMT umbrella (SM 6.6)
+
+| metric | unit | before | spread | after | spread | after vs before |
+|---|---|---|---|---|---|---|
+| `batch_record.dxbc` | ms | 0.9175 | 13% | 0.9077 | 9% | -1% |
+| `batch_record.dxil` | ms | 0.8898 | 8% | 0.9063 | 9% | +2% |
+| `batch_record_rate.dxbc` | draws/s | 1.089e+07 | 12% | 1.101e+07 | 8% | +1% |
+| `batch_record_rate.dxil` | draws/s | 1.122e+07 | 8% | 1.102e+07 | 9% | -2% |
+| `batch_time.dxbc` | ms | 4.563 | 39% | 5.35 | 194% | +17% |
+| `batch_time.dxil` | ms | 4.392 | 10% | 3.821 | 240% | -13% |
+| `batch_time_rate.dxbc` | draws/s | 2.13e+06 | 31% | 1.849e+06 | 69% | -13% |
+| `batch_time_rate.dxil` | draws/s | 2.274e+06 | 10% | 2.612e+06 | 75% | +15% |
+| `device_create` | ms | 384 | 73% | 42.31 | 13% | -89% |
+| `frame_record.dxbc` | ms | 0.02671 | 11% | 0.02596 | 13% | -3% |
+| `frame_record.dxil` | ms | 0.02621 | 1% | 0.0255 | 17% | -3% |
+| `frame_time.dxbc` | ms | 0.223 | 46% | 0.2392 | 58% | +7% |
+| `frame_time.dxil` | ms | 0.2199 | 4% | 0.2335 | 90% | +6% |
+| `pso_create_first.dxbc` | ms | 0.3232 | 89% | 0.2784 | 21% | -14% |
+| `pso_create_first.dxil` | ms | 0.2955 | 56% | 0.1697 | 4% | -43% |
+| `pso_create_repeat.dxbc` | ms | 0.005333 | 19% | 0.005334 | 9% | +0% |
+| `pso_create_repeat.dxil` | ms | 0.004167 | 7% | 0.004208 | 6% | +1% |
+| `pso_create_variant.dxbc` | ms | 0.0075 | 22% | 0.007583 | 2% | +1% |
+| `pso_create_variant.dxil` | ms | 0.005959 | 11% | 0.005792 | 4% | -3% |
+| `submit_latency` | ms | 0.1371 | 30% | 0.1254 | 17% | -9% |
+| `upload_cpu_write` | ms | 0.512 | 6% | 0.5225 | 25% | +2% |
+| `upload_cpu_write_rate` | MB/s | 6.544e+04 | 8% | 6.377e+04 | 22% | -3% |
+| `upload_gpu_copy` | ms | 2.248 | 11% | 2.419 | 75% | +8% |
+| `upload_gpu_copy_rate` | MB/s | 1.444e+04 | 11% | 1.366e+04 | 57% | -5% |
+
+hashes {('0xdaec8345', '0xdaec8345')} errors 0
+
+- **Host:**
+  - recording is 3–4× cheaper;
+  - the DXIL batch is 19% faster and device creation 87% faster;
+  - the DXBC batch is +11% and the frame interval +10%: the known Metal 4
+    per-draw cost (WP7.10e);
+  - PSO creation is slower: the converter runs per PSO with no cache, and
+    the Metal 3 compiler too (WP7.10e).
+- **Guest:**
+  - device creation is 9× faster;
+  - the DXIL batch is 13% faster;
+  - the DXBC batch is +17%, within its 194% spread;
+  - the rest is the same within noise.
+- **Reports:** `docs/bench/2026-12-14-{host,guest}-app-stack-dxmt.json`.
+
+## 12. WP7.10e: pipeline cache, and the Metal 4 per-draw gap (2026-12-14)
+
+Owner: "Keep Metal 4, tune it later". The coordinator asked for the
+pipeline cache, async PSOs, tiled tier 2 and profiling of the gap.
+
+### Profiling the Metal 4 per-draw gap
+
+The gap is in the **fragment stage's argument emission, for DXBC
+pipelines only** (airconv-compiled). Interleaved host runs of the same dylib
+on the 10,000-draw batch, ms:
+
+| | Metal 3 | Metal 4 |
+|---|---|---|
+| DXBC (airconv) | 2.8–2.9 | 4.0–4.2 |
+| DXIL (Apple's converter, WP7.10b part 2) | 2.6–3.0 | 2.8–3.1 |
+
+So DXIL pipelines are already at parity, and the remaining gap is airconv's.
+Most D3D12 titles ship DXIL (SM 6), so in practice it is small.
+
+**Experiments** (temporary switches, reverted):
+- skipping the per-draw fragment rebind takes DXBC Metal 4 to 3.3 ms (the
+  image is wrong then, so this only locates the cost); skipping the vertex
+  rebind changes nothing;
+- fragment argument-table size (3, 8, 31 slots): no change;
+- airconv's root arguments bound as a plain buffer (`air.buffer`) instead
+  of an argument buffer (`air.indirect_buffer`): no change;
+- the root arguments in the `device` address space instead of `constant`:
+  no change.
+
+**Profile:** Metal 4 spends the time in AGX's
+`emitFragmentProgramVariantAndArguments` with a
+`ConfigurableLayoutUserArgumentTable`; Metal 3 uses the
+`FixedLayoutUserArgumentTable` path.
+
+**Hypothesis:** something in airconv's fragment functions (not their root
+argument binding) makes the configurable layout re-emit everything on every
+address change. Next steps:
+- compare the two compilers' fragment function signatures (`metal-objdump`
+  of both libraries);
+- or build pipelines through `MTL4Compiler`.
+
+Neither was done here.
+
+### Pipeline cache (`patches/dxmt-d3d12/0006`)
+
+An in-memory cache for the renderer process (`d3d12_pipeline_cache`) holds:
+- **Compiled shader functions,** keyed by bytecode + root signature + the
+  state each compile depends on:
+  - airconv VS: input layout;
+  - airconv PS: render-target formats, dual-source blending, sample mask;
+  - converter PS: integer-RT mask, sample mask.
+- **Pixel-shader reflections,** keyed by bytecode alone, so a variant's
+  colour attachments are known without parsing the shader again.
+- **Whole render pipeline states,** keyed by the zero-filled
+  `WMTRenderPipelineInfo` (functions included) plus the vertex descriptor.
+- **Whole compute pipelines,** keyed by bytecode + root signature.
+
+Every key includes the Metal device. Depth-stencil and rasterizer state are
+still made per PSO.
+
+One bug found and fixed on the way: the cache's static destructor ran at
+`exit()` while the renderer's threads still held its lock (`os_unfair_lock`
+corruption abort). The cache is now never destroyed.
+
+**Checks:**
+- host ladder, Metal 4 and Metal 3: rung 3 `af00704d`, `sm66 … 0 wrong`,
+  `PASSED (0 failures)`;
+- D3D11 181/181, identical to shipping;
+- front-end test `PASSED`.
+
+**Bench** (before = the app's stack, `build/prefix`, patches 0001–0005;
+after = 0001–0006; frames `0xdaec8345` everywhere; another session's VM ran
+during the guest runs):
+
+Host (median of 6, interleaved): before = app stack (0001–0005), after = + 0006 pipeline cache
+
+| metric | unit | before | spread | after | spread | after vs before |
+|---|---|---|---|---|---|---|
+| `batch_record.dxbc` | ms | 0.1875 | 4% | 0.1903 | 3% | +2% |
+| `batch_record.dxil` | ms | 0.165 | 3% | 0.1647 | 3% | -0% |
+| `batch_record_rate.dxbc` | draws/s | 5.3e+07 | 5% | 5.252e+07 | 3% | -1% |
+| `batch_record_rate.dxil` | draws/s | 6.016e+07 | 3% | 6.067e+07 | 3% | +1% |
+| `batch_time.dxbc` | ms | 3.963 | 9% | 3.91 | 3% | -1% |
+| `batch_time.dxil` | ms | 2.876 | 9% | 2.931 | 9% | +2% |
+| `batch_time_rate.dxbc` | draws/s | 2.518e+06 | 8% | 2.553e+06 | 3% | +1% |
+| `batch_time_rate.dxil` | draws/s | 3.466e+06 | 8% | 3.381e+06 | 9% | -2% |
+| `device_create` | ms | 7.022 | 68% | 7.112 | 40% | +1% |
+| `frame_record.dxbc` | ms | 0.01 | 7% | 0.009687 | 6% | -3% |
+| `frame_record.dxil` | ms | 0.009042 | 7% | 0.009 | 7% | -0% |
+| `frame_time.dxbc` | ms | 0.1903 | 3% | 0.1905 | 1% | +0% |
+| `frame_time.dxil` | ms | 0.1902 | 2% | 0.1908 | 2% | +0% |
+| `pso_create_first.dxbc` | ms | 1.225 | 904% | 1.376 | 827% | +12% |
+| `pso_create_first.dxil` | ms | 1.63 | 19% | 1.696 | 32% | +4% |
+| `pso_create_repeat.dxbc` | ms | 0.3889 | 6% | 0.004083 | 3% | -99% |
+| `pso_create_repeat.dxil` | ms | 0.5424 | 16% | 0.006167 | 11% | -99% |
+| `pso_create_variant.dxbc` | ms | 0.4042 | 8% | 0.03704 | 37% | -91% |
+| `pso_create_variant.dxil` | ms | 0.6055 | 14% | 0.034 | 18% | -94% |
+| `submit_latency` | ms | 0.03481 | 9% | 0.03538 | 10% | +2% |
+| `upload_cpu_write` | ms | 0.4961 | 5% | 0.5012 | 6% | +1% |
+| `upload_cpu_write_rate` | MB/s | 6.719e+04 | 6% | 6.57e+04 | 9% | -2% |
+| `upload_gpu_copy` | ms | 1.064 | 2% | 1.069 | 7% | +0% |
+| `upload_gpu_copy_rate` | MB/s | 3.134e+04 | 1% | 3.112e+04 | 5% | -1% |
+
+hashes {('0xdaec8345', '0xdaec8345')} errors 0
+
+Guest (median of 3, interleaved): before = app stack (0001–0005), after = + 0006 pipeline cache
+
+| metric | unit | before | spread | after | spread | after vs before |
+|---|---|---|---|---|---|---|
+| `batch_record.dxbc` | ms | 1.018 | 25% | 0.9374 | 8% | -8% |
+| `batch_record.dxil` | ms | 1.003 | 29% | 1.008 | 15% | +1% |
+| `batch_record_rate.dxbc` | draws/s | 9.792e+06 | 23% | 1.067e+07 | 8% | +9% |
+| `batch_record_rate.dxil` | draws/s | 9.97e+06 | 24% | 9.663e+06 | 17% | -3% |
+| `batch_time.dxbc` | ms | 6.89 | 29% | 5.63 | 35% | -18% |
+| `batch_time.dxil` | ms | 7.106 | 95% | 5.597 | 67% | -21% |
+| `batch_time_rate.dxbc` | draws/s | 1.45e+06 | 25% | 1.771e+06 | 33% | +22% |
+| `batch_time_rate.dxil` | draws/s | 1.406e+06 | 108% | 1.776e+06 | 73% | +26% |
+| `device_create` | ms | 51.03 | 80% | 47.79 | 12% | -6% |
+| `frame_record.dxbc` | ms | 0.02758 | 10% | 0.02679 | 0% | -3% |
+| `frame_record.dxil` | ms | 0.02788 | 98% | 0.02767 | 5% | -1% |
+| `frame_time.dxbc` | ms | 0.345 | 32% | 0.245 | 11% | -29% |
+| `frame_time.dxil` | ms | 0.379 | 349% | 0.2829 | 47% | -25% |
+| `pso_create_first.dxbc` | ms | 0.3165 | 69% | 0.2727 | 38% | -14% |
+| `pso_create_first.dxil` | ms | 0.1714 | 76% | 0.1818 | 4% | +6% |
+| `pso_create_repeat.dxbc` | ms | 0.005542 | 8% | 0.005584 | 9% | +1% |
+| `pso_create_repeat.dxil` | ms | 0.004125 | 7% | 0.004167 | 2% | +1% |
+| `pso_create_variant.dxbc` | ms | 0.007625 | 11% | 0.007625 | 6% | +0% |
+| `pso_create_variant.dxil` | ms | 0.006166 | 3% | 0.006083 | 4% | -1% |
+| `submit_latency` | ms | 0.1401 | 62% | 0.1832 | 38% | +31% |
+| `upload_cpu_write` | ms | 0.5812 | 4% | 0.6177 | 48% | +6% |
+| `upload_cpu_write_rate` | MB/s | 5.706e+04 | 4% | 5.402e+04 | 52% | -5% |
+| `upload_gpu_copy` | ms | 2.794 | 40% | 3.871 | 44% | +39% |
+| `upload_gpu_copy_rate` | MB/s | 1.15e+04 | 29% | 8492 | 85% | -26% |
+
+hashes {('0xdaec8345', '0xdaec8345')} errors 0
+
+- **Host:**
+  - repeating a PSO: 0.39–0.54 ms → 0.004–0.006 ms (−99%);
+  - a variant that shares shaders: 0.40–0.61 ms → 0.034–0.037 ms
+    (−91 to −94%);
+  - a cold first PSO: unchanged, as expected;
+  - draws, frames, uploads: unchanged.
+- **Guest:** PSO numbers are unchanged, because Triton defers PSO creation
+  on the guest side (see the bench caveats). The batch and frame changes
+  are within the spreads of a shared machine.
+
+### Async PSOs
+
+D3D12 has no asynchronous PSO API. Titles create PSOs on their own threads,
+and DXMT's creation, now with the cache, is thread-safe.
+`ID3D12PipelineLibrary` (the app-facing persistent cache) still returns
+`E_NOTIMPL`. A persistent on-disk cache (Metal binary archives or the
+converter's metallibs, kept between launches) is the follow-up. It needs a
+per-VM cache directory, which the app would pass to the renderer (D17).
+
+### Tiled resources tier 2
+
+**Not built.** DXMT has no reserved resources (`CreateReservedResource`
+returns `E_NOTIMPL`, `TiledResourcesTier` 0). Triton already shims them in
+the guest: it reports tier 2 and backs reserved resources with committed
+memory (guest log: `host TiledResourcesTier=0 -> reserved resources
+committed-backing shim`). So titles that need tier 2 get it, minus the
+memory savings.
+
+A host implementation (Metal 4 placement sparse buffers and textures,
+`UpdateTileMappings`/`CopyTileMappings` through `MTL4CommandQueue`) is
+large. It stays in the roadmap as WP7.10e's remainder.
+
+### Bringing 0006 into the app's stack
+
+The app's stack (`build/prefix`) picks up 0006 at its next
+`build-deps.sh --force dxmt`. It was not rebuilt here, because another
+session's VM was running from it.
+
 ## Reproduce this note's runs
 
 ```bash

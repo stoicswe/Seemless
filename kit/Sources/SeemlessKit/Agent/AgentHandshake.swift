@@ -22,6 +22,12 @@ public enum AgentHandshake {
         public static let dragDrop = "dragdrop.v1"
         /// SetAtlas and AtlasFrame: per-window pixels through the atlas overlay (WP5.4).
         public static let atlas = "atlas.v1"
+        /// Windows toasts: WatchNotifications, NotificationList, Notification,
+        /// NotificationRemoved, ActivateNotification, DismissNotification.
+        public static let notifications = "notifications.v1"
+        /// LaunchProcess, ProcessStarted, ProcessOutput, ProcessExited,
+        /// TerminateProcess (docs/06 "Session agent: processes"; WP6.9).
+        public static let process = "process.v1"
     }
 
     public struct Negotiated: Sendable, Equatable {

@@ -145,13 +145,13 @@ public actor VMManager {
     /// `replaceAfter` are unplugged first.
     @discardableResult
     public func launch(_ name: String, installer: URL, assets: ImageAssets? = nil,
-                       replaceAfter: Duration = .seconds(120)) async throws -> GuestLaunch.Request {
+                       replaceAfter: Duration = .seconds(120), autoRun: Bool = true) async throws -> GuestLaunch.Request {
         let state = await status(of: name).state
         guard state == .running || state == .paused else { throw GuestLaunch.LaunchError.notRunning(name) }
         // Hot-plugs a USB drive with the Mac's file: a file transfer.
         guard try store.load(name).allows(.files) else { throw ManagerError.quarantined(name, .files) }
         let directory = launchDirectory(name)
-        let request = try await GuestLaunch.makeDrive(for: installer, in: directory, assets: assets)
+        let request = try await GuestLaunch.makeDrive(for: installer, in: directory, assets: assets, autoRun: autoRun)
         do {
             try await withQMP(name) { qmp in
                 await GuestLaunch.removeStale(qmp: qmp, directory: directory, olderThan: replaceAfter)
@@ -293,7 +293,13 @@ public actor VMManager {
     /// Saves a changed config. The VM must be stopped. A bigger
     /// `diskSizeGiB` grows the disk (Windows still has to extend its
     /// partition); a smaller one is refused.
-    public func update(_ config: VMConfig) async throws {
+    /// Saves a stopped VM's settings and returns what was saved.
+    @discardableResult
+    public func update(_ config: VMConfig) async throws -> VMConfig {
+        var config = config
+        // "Present as a physical PC" gets its random serials the first time
+        // it is switched on (HardwareIdentity.seed).
+        if config.hardwareIdentity.enabled { config.hardwareIdentity = config.hardwareIdentity.withSeed() }
         let errors = config.validationErrors()
         guard errors.isEmpty else { throw VMStore.StoreError.invalidConfig(errors) }
         try await requireStopped(config.name)
@@ -305,6 +311,18 @@ public actor VMManager {
             try await DiskTool(stack: stack).resize(store.files(for: config.name).systemDisk, toGiB: config.diskSizeGiB)
         }
         try store.save(config)
+        return config
+    }
+
+    /// "Windows system sounds" on or off. Unlike `update`, allowed while the
+    /// VM runs: the agent link sends it with its next sync (`AgentLink`).
+    @discardableResult
+    public func setSystemSounds(_ name: String, _ on: Bool) async throws -> VMConfig {
+        var config = try store.load(name)
+        config.systemSounds = on
+        try store.save(config)
+        await links[name]?.link.syncNow()
+        return config
     }
 
     /// Attaches a file as a USB drive from the next start on.

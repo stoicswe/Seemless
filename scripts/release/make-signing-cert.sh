@@ -3,10 +3,10 @@
 # keychain (Preview 1: owner, 2026-11-24, "We will use a self-sign cert for
 # now"). Run it once, yourself, on the Mac that builds releases.
 #
-#   scripts/release/make-signing-cert.sh ["Seemless Self-Signed"]
+#   scripts/release/make-signing-cert.sh [--keychain <path>] ["Seemless Self-Signed"]
 #
 # Then package with:
-#   SEEMLESS_SIGN_IDENTITY="Seemless Self-Signed" scripts/package-release.sh
+#   scripts/package-release.sh --sign-identity "Seemless Self-Signed"
 #
 # What it does:
 #   1. Makes a 2048-bit RSA key and a 10-year self-signed certificate with
@@ -30,11 +30,23 @@
 # (exports every identity in the keychain; pick the Seemless one in
 # Keychain Access ▸ My Certificates ▸ right-click ▸ Export if you have more.)
 #
-# SEEMLESS_CERT_KEYCHAIN=<path> imports into another keychain instead of the
-# login keychain (used to test this script with a throwaway keychain).
+# --keychain <path> (or SEEMLESS_CERT_KEYCHAIN=<path>) imports into another
+# keychain instead of the login keychain (used to test this script with a
+# throwaway keychain). The flag wins over the variable.
 set -euo pipefail
 
-name="${1:-Seemless Self-Signed}"
+name=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --keychain) [[ $# -ge 2 ]] || { echo "--keychain needs a value" >&2; exit 2; }
+                export SEEMLESS_CERT_KEYCHAIN="$2"; shift ;;
+    --keychain=*) export SEEMLESS_CERT_KEYCHAIN="${1#*=}" ;;
+    -*) echo "unknown option: $1" >&2; exit 2 ;;
+    *) [[ -z $name ]] || { echo "one certificate name only" >&2; exit 2; }; name="$1" ;;
+  esac
+  shift
+done
+name="${name:-Seemless Self-Signed}"
 keychain="${SEEMLESS_CERT_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
 openssl=/usr/bin/openssl   # LibreSSL: its PKCS#12 defaults are ones `security import` accepts
 
@@ -79,4 +91,4 @@ fi
 
 security find-identity -p codesigning "$keychain" | grep -F "\"$name\"" || true
 echo
-echo "Next: SEEMLESS_SIGN_IDENTITY=\"$name\" scripts/package-release.sh"
+echo "Next: scripts/package-release.sh --sign-identity \"$name\""

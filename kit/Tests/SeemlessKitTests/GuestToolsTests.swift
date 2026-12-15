@@ -64,3 +64,32 @@ import Testing
         #expect(found?.root.standardizedFileURL.path == inRepo.root.standardizedFileURL.path)
     }
 }
+
+@Suite struct ToolsUpdateWatchTests {
+    @Test func forcedUpdateIgnoresTheOldAgentsHello() {
+        // --force: the old agent reports the target version too.
+        var w = ToolsUpdateWatch(target: "0.0.14 (abc)")
+        w.agent(version: "0.0.14 (abc)")
+        #expect(w.phase == .oldAgent, "a Hello before the old agent stopped does not count")
+        w.oldAgent(answered: true)
+        #expect(w.phase == .oldAgent)
+        w.oldAgent(answered: false)
+        #expect(w.phase == .newAgent)
+        w.agent(version: "0.0.14 (abc)")
+        #expect(w.phase == .done("0.0.14 (abc)"))
+    }
+
+    @Test func otherVersionsKeepWaitingAndAreReported() {
+        var w = ToolsUpdateWatch(target: "0.0.14 (abc)")
+        w.oldAgent(answered: false)
+        w.agent(version: "0.0.13 (def)")
+        #expect(w.phase == .newAgent)
+        #expect(w.lastSeen == "0.0.13 (def)")
+        w.oldAgent(answered: true) // a late answer does not undo the stop
+        #expect(w.phase == .newAgent)
+        w.agent(version: "0.0.14 (abc)")
+        #expect(w.phase == .done("0.0.14 (abc)"))
+        w.agent(version: "0.0.13 (def)")
+        #expect(w.phase == .done("0.0.14 (abc)"), "done stays done")
+    }
+}

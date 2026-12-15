@@ -22,6 +22,8 @@ struct ZenCommand: AsyncParsableCommand {
         var atlas: String?
         @Option(help: ArgumentHelp("Display scaling, also used by Zen: standard or retina.", valueName: "mode"))
         var scaling: String?
+        @Option(help: ArgumentHelp("Windows notifications as Mac notifications: on or off.", valueName: "on|off"))
+        var notifications: String?
 
         func run() async throws {
             let files = vm.files
@@ -32,6 +34,7 @@ struct ZenCommand: AsyncParsableCommand {
             let before = p
             if let appHosts { p.zenAppHosts = try onOff(appHosts, "--app-hosts") }
             if let atlas { p.zenAtlas = try onOff(atlas, "--atlas") }
+            if let notifications { p.notifications = try onOff(notifications, "--notifications") }
             if let scaling {
                 guard let s = DisplayScaling(rawValue: scaling) else { throw ValidationError("--scaling must be standard or retina") }
                 p.scaling = s
@@ -40,6 +43,7 @@ struct ZenCommand: AsyncParsableCommand {
             print("app-hosts \(p.zenAppHosts ? "on" : "off")")
             print("atlas     \(p.zenAtlas ? "on" : "off")")
             print("scaling   \(p.scaling.rawValue)")
+            print("notifications \(p.notifications ? "on" : "off")")
         }
     }
 }

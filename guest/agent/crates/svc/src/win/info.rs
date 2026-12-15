@@ -28,7 +28,7 @@ const SCSI: &str = "{4d36e97b-e325-11ce-bfc1-08002be10318}";
 const MAX_DRIVERS: usize = 32;
 const MAX_TEXT: usize = 128;
 
-fn reg_string(key: &str, value: &str) -> Option<String> {
+pub(crate) fn reg_string(key: &str, value: &str) -> Option<String> {
     let k = wide(key);
     let v = wide(value);
     let mut buf = vec![0u16; 512];
@@ -41,7 +41,7 @@ fn reg_string(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len.min(buf.len())]))
 }
 
-fn reg_dword(key: &str, value: &str) -> Option<u32> {
+pub(crate) fn reg_dword(key: &str, value: &str) -> Option<u32> {
     let k = wide(key);
     let v = wide(value);
     let mut out = 0u32;
@@ -116,5 +116,5 @@ pub fn guest_info(agent_version: &str) -> GuestInfo {
     }
     drivers.dedup_by(|a, b| a.name == b.name && a.version == b.version);
     drivers.truncate(MAX_DRIVERS);
-    GuestInfo { os_build: os_build(), driver_versions: drivers, agent_version: cap(agent_version), gpu_adapter }
+    GuestInfo { os_build: os_build(), driver_versions: drivers, agent_version: cap(agent_version), gpu_adapter, runtimes: Vec::new() }
 }

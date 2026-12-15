@@ -277,10 +277,31 @@ import Testing
         FirstRun.HostFacts(isAppleSilicon: arm, macOSMajor: os, freeBytes: free, missingStackFiles: missing, drivers: drivers)
     }
 
-    @Test func readyMac() {
-        let r = FirstRun.requirements(facts())
-        #expect(FirstRun.canInstall(facts()))
+    /// A drivers folder with the three INFs a release installs.
+    func allDrivers() throws -> GuestDrivers {
+        let root = FileManager.default.temporaryDirectory.appending(path: "seemless-drv-\(UUID().uuidString)")
+        for (folder, inf) in [("viogpu3d", "viogpu3d.inf"), ("netkvm", "netkvm.inf"), ("vioserial", "vioser.inf")] {
+            let dir = root.appending(path: folder)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data().write(to: dir.appending(path: inf))
+        }
+        return GuestDrivers(root: root)
+    }
+
+    @Test func readyMac() throws {
+        let drivers = try allDrivers()
+        defer { try? FileManager.default.removeItem(at: drivers.root) }
+        let r = FirstRun.requirements(facts(drivers: drivers))
+        #expect(FirstRun.canInstall(facts(drivers: drivers)))
         #expect(r.filter { !$0.met }.map(\.id) == [.windowsISO])
+    }
+
+    @Test func graphicsWithoutVirtioDriversOnlyWarns() throws {
+        let root = try tempDrivers(withGraphics: true)  // viogpu3d + netkvm, no vioserial
+        defer { try? FileManager.default.removeItem(at: root) }
+        let f = facts(drivers: GuestDrivers(root: root))
+        #expect(FirstRun.canInstall(f))
+        #expect(FirstRun.requirements(f).filter { !$0.met }.map(\.id) == [.virtioDrivers, .windowsISO])
     }
 
     @Test func blockingProblems() {
@@ -297,6 +318,8 @@ import Testing
         #expect(FirstRun.canInstall(f))
         let gpu = FirstRun.requirements(f).first { $0.id == .graphicsDriver }!
         #expect(!gpu.met && !gpu.blocking)
+        let virtio = FirstRun.requirements(f).first { $0.id == .virtioDrivers }!
+        #expect(!virtio.met && !virtio.blocking)
     }
 
     @Test func currentMacFactsAreReadable() {

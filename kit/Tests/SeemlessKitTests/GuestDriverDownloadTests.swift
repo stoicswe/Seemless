@@ -189,6 +189,22 @@ private final class ProgressLog: @unchecked Sendable {
         #expect(pin.size > 0)
     }
 
+    @Test func virtioWinPinMatchesVersionsLock() throws {
+        let repo = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let lock = try String(contentsOf: repo.appending(path: "scripts/versions.lock"), encoding: .utf8)
+        let pin = GuestDriverRelease.virtioWin
+        let line = try #require(lock.split(separator: "\n").first { $0.hasPrefix(pin.name + " ") })
+        let fields = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        #expect(fields == [pin.name, pin.url.absoluteString, pin.tag, pin.sha256])
+        #expect(pin.sha256.wholeMatch(of: /[0-9a-f]{64}/) != nil)
+        #expect(pin.url.absoluteString.hasPrefix("https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-\(pin.tag)/"))
+        #expect(pin.format == .rpm)
+        #expect(pin.components.map(\.driverFolder) == ["netkvm", "vioserial"])
+        #expect(pin.components.allSatisfy { $0.archiveFolder.hasSuffix("/w11/ARM64") })
+        #expect(GuestDriverRelease.all.map(\.name) == [GuestDriverRelease.lockName, "virtio-win"])
+    }
+
     // MARK: Download, verify, install
 
     @Test func downloadsVerifiesAndInstalls() async throws {
@@ -365,5 +381,142 @@ private final class ProgressLog: @unchecked Sendable {
         // The hidden record is not counted as a driver.
         try Data("{}".utf8).write(to: f.store.recordFile)
         #expect(found.driverNames == ["viogpu3d"])
+    }
+
+    // MARK: virtio-win (RPM)
+
+    /// A cpio archive laid out like Fedora's RPM: the w11 files are hard
+    /// links of 2k25's (so a partial unpack would fail), with debug symbols,
+    /// other drivers, an ISO stand-in and the licence. `/usr/bin/tar` reads
+    /// it exactly as it reads the RPM's cpio payload.
+    func makeRPMFixture(withVioserial: Bool = true) throws -> Fixture {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appending(path: "seemless-rpm-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let tree = dir.appending(path: "tree", directoryHint: .isDirectory)
+        let share = tree.appending(path: "usr/share/virtio-win", directoryHint: .isDirectory)
+        let byDriver = share.appending(path: "drivers/by-driver")
+        func file(_ path: String, _ text: String) throws {
+            let url = byDriver.appending(path: path)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: url)
+        }
+        func link(_ from: String, _ to: String) throws {
+            let dest = byDriver.appending(path: to)
+            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.linkItem(at: byDriver.appending(path: from), to: dest)
+        }
+        var drivers: [(String, String)] = [("NetKVM", "netkvm")]
+        if withVioserial { drivers.append(("vioserial", "vioser")) }
+        for (folder, base) in drivers {
+            for ext in ["inf", "sys", "cat", "pdb"] {
+                try file("\(folder)/2k25/ARM64/\(base).\(ext)", "\(base).\(ext) arm64")
+                try link("\(folder)/2k25/ARM64/\(base).\(ext)", "\(folder)/w11/ARM64/\(base).\(ext)")
+            }
+            try file("\(folder)/w11/amd64/\(base).inf", "\(base) amd64")
+        }
+        try file("viostor/w11/ARM64/viostor.inf", "viostor")
+        try Data("not an iso".utf8).write(to: share.appending(path: "virtio-win-0.1.302.iso"))
+        let doc = tree.appending(path: "usr/share/doc/virtio-win")
+        try fm.createDirectory(at: doc, withIntermediateDirectories: true)
+        try Data("BSD licence text".utf8).write(to: doc.appending(path: "virtio-win_license.txt"))
+
+        let archive = dir.appending(path: "fixture.cpio")
+        let tar = Process()
+        tar.executableURL = URL(filePath: "/usr/bin/tar")
+        tar.arguments = ["--format", "newc", "-c", "-f", archive.path(percentEncoded: false),
+                         "-C", tree.path(percentEncoded: false), "."]
+        try tar.run()
+        tar.waitUntilExit()
+        let data = try Data(contentsOf: archive)
+        var release = GuestDriverRelease.virtioWin
+        release.sha256 = try GuestDriverInstaller.sha256(of: archive)
+        release.size = Int64(data.count)
+        let store = GuestDriverStore(layout: StorageLayout(root: dir.appending(path: "root", directoryHint: .isDirectory)))
+        return Fixture(dir: dir, zip: data, release: release, store: store)
+    }
+
+    @Test func virtioWinInstallsOnlyNetKVMAndVioserialForARM64() async throws {
+        let f = try makeRPMFixture()
+        defer { try? FileManager.default.removeItem(at: f.dir) }
+        let s = try await server(f)
+        defer { s.stop() }
+        let drivers = try await GuestDriverInstaller(release: f.release.fetched(from: s.url), store: f.store).install()
+        let fm = FileManager.default
+        let top = try fm.contentsOfDirectory(atPath: f.store.directory.path(percentEncoded: false)).sorted()
+        #expect(top == [".release-virtio-win", "netkvm", "vioserial", "virtio-win_license.txt"])
+        let netkvm = try fm.contentsOfDirectory(atPath: f.store.directory.appending(path: "netkvm").path(percentEncoded: false)).sorted()
+        #expect(netkvm == ["netkvm.cat", "netkvm.inf", "netkvm.sys"])  // no .pdb
+        let inf = try String(contentsOf: f.store.directory.appending(path: "netkvm/netkvm.inf"), encoding: .utf8)
+        #expect(inf == "netkvm.inf arm64")  // the hard link's data, not amd64
+        #expect(drivers.hasNetworkAndAgentDrivers && !drivers.hasGraphicsDriver)
+        #expect(f.store.installed(f.release) != nil)
+        #expect(f.store.record(f.release)?.sha256 == f.release.sha256)
+        // Neither the archive nor the unpacked tree is left behind.
+        let cache = try fm.contentsOfDirectory(atPath: f.store.downloads.path(percentEncoded: false))
+        #expect(cache.isEmpty)
+    }
+
+    @Test func bothReleasesShareTheStore() async throws {
+        let gpu = try makeFixture()
+        let net = try makeRPMFixture()
+        defer { try? FileManager.default.removeItem(at: gpu.dir); try? FileManager.default.removeItem(at: net.dir) }
+        let s1 = try await server(gpu)
+        let s2 = try await server(net)
+        defer { s1.stop(); s2.stop() }
+        let store = gpu.store
+        #expect(store.needsDownload(found: nil, release: net.release))
+        try await GuestDriverInstaller(release: gpu.release.fetched(from: s1.url), store: store).install()
+        // The store now holds viogpu3d only: virtio-win is still needed.
+        let found = GuestDrivers.locate(supportDirectory: store.directory, executable: URL(filePath: "/nonexistent/x"),
+                                        currentDirectory: URL(filePath: "/nonexistent"))
+        #expect(found?.root.standardizedFileURL == store.directory.standardizedFileURL)
+        #expect(store.needsDownload(found: found, release: net.release))
+        try await GuestDriverInstaller(release: net.release.fetched(from: s2.url), store: store).install()
+        let all = try #require(GuestDrivers.locate(supportDirectory: store.directory, executable: URL(filePath: "/nonexistent/x"),
+                                                   currentDirectory: URL(filePath: "/nonexistent")))
+        #expect(all.driverNames == ["netkvm", "viogpu3d", "vioser"])
+        #expect(all.hasGraphicsDriver && all.hasNetworkAndAgentDrivers)
+        #expect(store.installed(gpu.release) != nil && store.installed(net.release) != nil)
+        #expect(!store.needsDownload(found: all, release: gpu.release))
+        #expect(!store.needsDownload(found: all, release: net.release))
+    }
+
+    @Test func virtioWithoutTheGraphicsDriverIsStillFound() async throws {
+        let net = try makeRPMFixture()
+        defer { try? FileManager.default.removeItem(at: net.dir) }
+        let s = try await server(net)
+        defer { s.stop() }
+        try await GuestDriverInstaller(release: net.release.fetched(from: s.url), store: net.store).install()
+        // The graphics download failed or is pending: installs still get the network and agent drivers.
+        let found = try #require(GuestDrivers.locate(supportDirectory: net.store.directory, executable: URL(filePath: "/nonexistent/x"),
+                                                     currentDirectory: URL(filePath: "/nonexistent")))
+        #expect(found.driverNames == ["netkvm", "vioser"])
+        #expect(net.store.needsDownload(found: found, release: .pinned))
+    }
+
+    @Test func rpmMissingAComponentIsRejected() async throws {
+        let f = try makeRPMFixture(withVioserial: false)
+        defer { try? FileManager.default.removeItem(at: f.dir) }
+        let s = try await server(f)
+        defer { s.stop() }
+        do {
+            try await GuestDriverInstaller(release: f.release.fetched(from: s.url), store: f.store).install()
+            Issue.record("expected an error")
+        } catch let e as GuestDriverDownloadError {
+            guard case .badArchive(let why) = e else { Issue.record("got \(e)"); return }
+            #expect(why.contains("vioser.inf"))
+        }
+        #expect(f.store.installed(f.release) == nil)
+        #expect(!FileManager.default.fileExists(atPath: f.store.directory.appending(path: "netkvm").path(percentEncoded: false)))
+    }
+
+    @Test func virtioWinOfflineGivesAClearError() async throws {
+        let release = GuestDriverRelease.virtioWin.fetched(from: URL(string: "http://127.0.0.1:1/virtio-win.rpm")!)
+        let dir = FileManager.default.temporaryDirectory.appending(path: "seemless-rpm-off-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = GuestDriverStore(layout: StorageLayout(root: dir))
+        await #expect(throws: GuestDriverDownloadError.offline(host: "127.0.0.1", reason: "the server could not be reached")) {
+            try await GuestDriverInstaller(release: release, store: store).install()
+        }
     }
 }

@@ -3,13 +3,17 @@
 # WP8.2, WP8.5). Runbook and the owner's one-time setup: docs/release.md.
 #
 #   scripts/package-release.sh                  ad-hoc signed, local testing
-#   SEEMLESS_SIGN_IDENTITY="Seemless Self-Signed" \
-#     scripts/package-release.sh                self-signed (Preview 1), not notarized
-#   SEEMLESS_SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" \
-#   SEEMLESS_NOTARY_PROFILE=seemless-notary \
-#     scripts/package-release.sh                Developer ID + notarization (later)
+#   scripts/package-release.sh --sign-identity "Seemless Self-Signed"
+#                                               self-signed (Preview 1), not notarized
+#   scripts/package-release.sh --sign-identity "Developer ID Application: Name (TEAMID)" \
+#     --notary-profile seemless-notary          Developer ID + notarization (later)
 #
 # Options:
+#   --sign-identity <id>   certificate name or SHA-1 (or SEEMLESS_SIGN_IDENTITY)
+#   --keychain <path>      sign from another keychain, tests only
+#                          (or SEEMLESS_SIGN_KEYCHAIN)
+#   --notary-profile <p>   notarytool keychain profile (or SEEMLESS_NOTARY_PROFILE)
+#   Flags win over the variables; CI keeps using the variables.
 #   --skip-notarize        sign with the identity but do not submit
 #   --allow-newer-minos    let the audit pass when bundled libraries need a
 #                          newer macOS than LSMinimumSystemVersion (local
@@ -36,18 +40,26 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 rel="$repo/scripts/release"
 prefix="$repo/build/prefix"
 out="$repo/build/release"
-identity="${SEEMLESS_SIGN_IDENTITY:-}"
-profile="${SEEMLESS_NOTARY_PROFILE:-}"
 notarize=1
 audit_flags=()
-for arg in "$@"; do
-  case "$arg" in
+need() { [[ $2 -ge 2 ]] || { echo "$1 needs a value" >&2; exit 2; }; }
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --skip-notarize) notarize=0 ;;
     --allow-newer-minos) audit_flags+=(--allow-newer-minos) ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
-    *) echo "unknown option: $arg" >&2; exit 2 ;;
+    --sign-identity) need "$1" $#; export SEEMLESS_SIGN_IDENTITY="$2"; shift ;;
+    --sign-identity=*) export SEEMLESS_SIGN_IDENTITY="${1#*=}" ;;
+    --keychain) need "$1" $#; export SEEMLESS_SIGN_KEYCHAIN="$2"; shift ;;
+    --keychain=*) export SEEMLESS_SIGN_KEYCHAIN="${1#*=}" ;;
+    --notary-profile) need "$1" $#; export SEEMLESS_NOTARY_PROFILE="$2"; shift ;;
+    --notary-profile=*) export SEEMLESS_NOTARY_PROFILE="${1#*=}" ;;
+    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
+  shift
 done
+identity="${SEEMLESS_SIGN_IDENTITY:-}"
+profile="${SEEMLESS_NOTARY_PROFILE:-}"
 
 [[ -x "$prefix/bin/qemu-system-aarch64" ]] || { echo "package: $prefix missing: run scripts/build-deps.sh all" >&2; exit 1; }
 version="$(sed -n 's/.*static let version = "\(.*\)".*/\1/p' "$repo/kit/Sources/SeemlessKit/Seemless.swift")"
@@ -56,7 +68,9 @@ step() { printf '\n== %s\n' "$*"; }
 step "build app and seemlessctl (release)"
 "$repo/scripts/build-app.sh" --release >/dev/null
 swift build --package-path "$repo/kit" -c release --product seemlessctl >/dev/null
+swift build --package-path "$repo/kit" -c release --product seemless-finewine-runner >/dev/null
 ctl="$(swift build --package-path "$repo/kit" -c release --show-bin-path)/seemlessctl"
+runner="$(swift build --package-path "$repo/kit" -c release --show-bin-path)/seemless-finewine-runner"
 
 step "assemble build/release/Seemless.app"
 mkdir -p "$out"
@@ -65,7 +79,7 @@ app="$out/Seemless.app"
 rm -rf "$app" "$out"/Seemless-*.dmg "$out"/Seemless-*.zip "$out"/SHA256SUMS "$out"/audit.txt "$out"/notarize.txt "$out"/sign.txt
 ditto "$repo/build/app/Seemless.app" "$app"
 codesign --remove-signature "$app" 2>/dev/null || true
-python3 -I "$rel/bundle_stack.py" "$prefix" "$app" --seemlessctl "$ctl"
+python3 -I "$rel/bundle_stack.py" "$prefix" "$app" --seemlessctl "$ctl" --helper "$runner"
 mkdir -p "$app/Contents/Resources/image"
 rsync -a --exclude 'recipes/inventory' --exclude '.DS_Store' "$repo/image/" "$app/Contents/Resources/image/"
 # Q13: no guest drivers in the app, even if a developer build carried some.
@@ -95,7 +109,7 @@ if [[ $kind != adhoc ]]; then codesign "${dmg_flags[@]}" --sign "$identity" "$dm
 case "$kind" in
   developer-id)
     if [[ -z "$profile" || $notarize == 0 ]]; then
-      echo "package: Developer ID signed, not notarized (set SEEMLESS_NOTARY_PROFILE)"
+      echo "package: Developer ID signed, not notarized (pass --notary-profile)"
     elif [[ $releasable == 0 ]]; then
       echo "package: not notarizing: the audit marked this build NOT RELEASABLE" >&2
     else
@@ -111,7 +125,7 @@ case "$kind" in
   self-signed)
     # Apple notarizes only Developer ID code. Preview 1 ships like this
     # (owner, 2026-11-24); testers allow the app once (docs/release.md).
-    [[ -n "$profile" ]] && echo "package: SEEMLESS_NOTARY_PROFILE ignored: a self-signed app cannot be notarized"
+    [[ -n "$profile" ]] && echo "package: notary profile ignored: a self-signed app cannot be notarized"
     echo "package: self-signed, not notarized: Gatekeeper asks testers to allow it once (docs/release.md)" ;;
   *)
     echo "package: ad-hoc signed: runs on this Mac only; not for publishing" ;;

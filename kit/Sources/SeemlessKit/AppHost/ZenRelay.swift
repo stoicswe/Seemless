@@ -46,7 +46,18 @@ public enum ZenHostPolicy {
         }
     }
 
+    /// A host's `ActivateNotification` / `DismissNotification`: only for a
+    /// toast the main app gave that host (`owners`: notification id →
+    /// app key it was delivered to).
+    public static func checkNotification(_ id: UInt64, appKey: String, owners: [UInt64: String]) -> Verdict {
+        guard let owner = owners[id] else { return .refuse(.invalid, "unknown notification \(id)") }
+        guard owner == appKey else { return .refuse(.denied, "notification \(id) belongs to another app") }
+        return .forward
+    }
+
     /// Guest events a host receives: the window feed and its companions.
+    /// Notifications are not broadcast: the main app delivers each to its
+    /// program's host (`ZenAgentRelay.deliver`).
     public static func isForwardedEvent(_ body: Seemless_V1_Envelope.OneOf_Body?) -> Bool {
         switch body {
         case .windowSnapshot, .windowAdded, .windowUpdated, .windowRemoved, .foregroundChanged,
@@ -220,6 +231,9 @@ public actor ZenAgentRelay {
     private var capabilities: [String] = []
     private var build = "seemless-relay \(Seemless.version)"
     private var ended = false
+    /// Notification id → the app key of the host it was delivered to.
+    private var notificationOwners: [UInt64: String] = [:]
+    static let maxNotificationOwners = 256
     private let queue = DispatchQueue(label: "seemless.ZenAgentRelay.accept")
     private var pumps: [Task<Void, Never>] = []
     public let requestTimeout: Duration
@@ -230,12 +244,48 @@ public actor ZenAgentRelay {
     /// The upstream client's states. Finishes when the upstream connection ends.
     public nonisolated let states: AsyncStream<AgentClient.State>
     private let stateSink: AsyncStream<AgentClient.State>.Continuation
+    /// A host forwarded `ActivateNotification` (true) or `DismissNotification`
+    /// (false) for a toast it was given: the main app forgets it.
+    public nonisolated let notificationActions: AsyncStream<(id: UInt64, activated: Bool)>
+    private let notificationActionSink: AsyncStream<(id: UInt64, activated: Bool)>.Continuation
 
     public init(upstream: AgentClient, requestTimeout: Duration = .seconds(2)) {
         self.upstream = upstream
         self.requestTimeout = requestTimeout
         (events, eventSink) = AsyncStream.makeStream(of: Seemless_V1_Envelope.self, bufferingPolicy: .bufferingNewest(4096))
         (states, stateSink) = AsyncStream.makeStream(of: AgentClient.State.self, bufferingPolicy: .bufferingNewest(64))
+        (notificationActions, notificationActionSink) = AsyncStream.makeStream(of: (id: UInt64, activated: Bool).self,
+                                                                              bufferingPolicy: .bufferingNewest(64))
+    }
+
+    /// Gives a (validated) toast to the host of `appKey` to post as its own.
+    /// False when no host of that app is connected.
+    public func deliver(_ notification: Seemless_V1_Notification, toAppKey appKey: String) -> Bool {
+        var delivered = false
+        for (pid, port) in ports where port.appKey.caseInsensitiveCompare(appKey) == .orderedSame {
+            for (cid, d) in port.connections {
+                send(Seemless_V1_Envelope(seq: d.nextSeq(), body: .notification(notification)), to: d, port: pid, connection: cid)
+                delivered = true
+            }
+            if delivered {
+                if notificationOwners.count >= Self.maxNotificationOwners { notificationOwners.removeAll() }
+                notificationOwners[notification.id] = port.appKey
+                break
+            }
+        }
+        return delivered
+    }
+
+    /// The toast left Windows: its host takes its Mac notification away.
+    public func withdraw(_ id: UInt64) {
+        guard let appKey = notificationOwners.removeValue(forKey: id) else { return }
+        var removed = Seemless_V1_NotificationRemoved()
+        removed.id = id
+        for (pid, port) in ports where port.appKey == appKey {
+            for (cid, d) in port.connections {
+                send(Seemless_V1_Envelope(seq: d.nextSeq(), body: .notificationRemoved(removed)), to: d, port: pid, connection: cid)
+            }
+        }
     }
 
     /// Starts reading the upstream client. Call once.
@@ -292,6 +342,7 @@ public actor ZenAgentRelay {
         ended = true
         eventSink.finish()
         stateSink.finish()
+        notificationActionSink.finish()
     }
 
     // MARK: Upstream
@@ -395,7 +446,18 @@ public actor ZenAgentRelay {
             break
         }
         guard e.replyTo == 0, let appKey = ports[pid]?.appKey else { return }   // hosts answer nothing
-        switch ZenHostPolicy.check(e.body, appKey: appKey, windows: model.windows) {
+        let verdict: ZenHostPolicy.Verdict
+        switch e.body {
+        case .activateNotification(let m):
+            verdict = ZenHostPolicy.checkNotification(m.id, appKey: appKey, owners: notificationOwners)
+            if verdict == .forward { notificationOwners[m.id] = nil; notificationActionSink.yield((m.id, true)) }
+        case .dismissNotification(let m):
+            verdict = ZenHostPolicy.checkNotification(m.id, appKey: appKey, owners: notificationOwners)
+            if verdict == .forward { notificationOwners[m.id] = nil; notificationActionSink.yield((m.id, false)) }
+        default:
+            verdict = ZenHostPolicy.check(e.body, appKey: appKey, windows: model.windows)
+        }
+        switch verdict {
         case .refuse(let code, let why):
             reply(e.seq, .error(.with { $0.code = code; $0.message = why }), port: pid, connection: cid)
         case .forward:

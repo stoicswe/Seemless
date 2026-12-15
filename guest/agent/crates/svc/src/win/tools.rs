@@ -30,11 +30,17 @@ const MAX_VERSION_FILE: u64 = 256;
 
 pub struct WinSystem {
     pub agent_version: String,
+    /// Kept current by the runtimes thread (Q7).
+    pub runtimes: super::runtimes::Shared,
 }
 
 impl System for WinSystem {
     fn guest_info(&self) -> GuestInfo {
-        super::info::guest_info(&self.agent_version)
+        let mut info = super::info::guest_info(&self.agent_version);
+        if let Ok(r) = self.runtimes.lock() {
+            info.runtimes = r.clone();
+        }
+        info
     }
 
     fn set_time(&mut self, unix_nanos: i64) -> Result<(), String> {
@@ -43,6 +49,10 @@ impl System for WinSystem {
 
     fn shutdown(&mut self, mode: proto::v1::shutdown::Mode) -> Result<(), String> {
         super::system::shutdown(mode)
+    }
+
+    fn set_system_sounds(&mut self, on: bool, mute_toasts: bool) -> Vec<String> {
+        super::sounds::host_setting(if on { crate::sounds::Want::WindowsDefault } else { crate::sounds::Want::Silent }, mute_toasts)
     }
 
     fn update_tools(&mut self, label: &str, version: &str) -> Result<(), String> {

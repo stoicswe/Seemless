@@ -65,7 +65,7 @@ public enum FirstRun {
     }
 
     public struct Requirement: Sendable, Equatable, Identifiable {
-        public enum ID: String, Sendable { case appleSilicon, macOS, diskSpace, components, graphicsDriver, windowsISO }
+        public enum ID: String, Sendable { case appleSilicon, macOS, diskSpace, components, graphicsDriver, virtioDrivers, windowsISO }
         public var id: ID
         public var title: String
         public var detail: String
@@ -103,9 +103,14 @@ public enum FirstRun {
             met: f.missingStackFiles.isEmpty && f.hasImageAssets, blocking: true))
         r.append(Requirement(
             id: .graphicsDriver, title: "3D graphics driver for Windows",
-            detail: f.drivers.map { "Installed into Windows during setup (\($0.driverNames.joined(separator: ", ")))." }
-                ?? "Seemless downloads UTM’s signed driver (\(formatBytes(GuestDriverRelease.pinned.size))) from GitHub before installing. Without it Windows has basic graphics only (no 3D, fixed resolution).",
-            met: f.drivers != nil, blocking: false))
+            detail: f.drivers?.hasGraphicsDriver == true ? "Installed into Windows during setup (viogpu3d)."
+                : "Seemless downloads UTM’s signed driver (\(formatBytes(GuestDriverRelease.pinned.size))) from GitHub before installing. Without it Windows has basic graphics only (no 3D, fixed resolution).",
+            met: f.drivers?.hasGraphicsDriver == true, blocking: false))
+        r.append(Requirement(
+            id: .virtioDrivers, title: "Network and Seemless agent drivers for Windows",
+            detail: f.drivers?.hasNetworkAndAgentDrivers == true ? "Installed into Windows during setup (netkvm, vioserial)."
+                : "Seemless downloads Fedora’s signed virtio-win drivers (\(formatBytes(GuestDriverRelease.virtioWin.size)), once) before installing. Without them Windows has no network and Seemless cannot talk to Windows.",
+            met: f.drivers?.hasNetworkAndAgentDrivers == true, blocking: false))
         r.append(Requirement(
             id: .windowsISO, title: "Your own Windows 11 ARM64 ISO",
             detail: "Download it from Microsoft, then choose it on the next step. Windows needs your own licence.",

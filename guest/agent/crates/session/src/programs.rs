@@ -118,7 +118,13 @@ pub struct Programs {
     ids: HashMap<String, String>,
     /// icon_id → shell name.
     icons: HashMap<u64, String>,
+    /// Icons of toast senders (notifications.v1): icon_id → shell name,
+    /// kept apart from the list so a new ListApps does not drop them.
+    senders: HashMap<u64, String>,
 }
+
+/// Most toast senders whose icons `GetIcon` resolves.
+pub const MAX_SENDER_ICONS: usize = 128;
 
 impl Programs {
     /// Builds the list and remembers it (replacing the previous one).
@@ -136,7 +142,18 @@ impl Programs {
 
     /// The shell name for a listed program's `icon_id`.
     pub fn icon_key(&self, icon_id: u64) -> Option<&str> {
-        self.icons.get(&icon_id).map(String::as_str)
+        self.icons.get(&icon_id).or_else(|| self.senders.get(&icon_id)).map(String::as_str)
+    }
+
+    /// Lets `GetIcon` resolve a toast sender's icon id (an AUMID, as in
+    /// the list). Bounded: the oldest set is dropped when full.
+    pub fn note_sender(&mut self, aumid: &str) -> u64 {
+        let id = icon_id(aumid);
+        if !self.senders.contains_key(&id) && self.senders.len() >= MAX_SENDER_ICONS {
+            self.senders.clear();
+        }
+        self.senders.insert(id, shell_name(aumid));
+        id
     }
 }
 

@@ -88,6 +88,22 @@ message Envelope {
     DragLeave drag_leave = 104;
     Drop drop = 105;
     DragStart drag_start = 106;
+
+    // Notifications (notifications.v1): 120-139. The toast itself is
+    // `Notification` (77) above.
+    WatchNotifications watch_notifications = 120;
+    NotificationList notification_list = 121;
+    NotificationRemoved notification_removed = 122;
+    ActivateNotification activate_notification = 123;
+    DismissNotification dismiss_notification = 124;
+
+    // Guest processes (process.v1): 140-159. The FineWine runner (WP6.9,
+    // docs/06 "Session agent: processes").
+    LaunchProcess launch_process = 140;
+    ProcessStarted process_started = 141;
+    ProcessOutput process_output = 142;
+    ProcessExited process_exited = 143;
+    TerminateProcess terminate_process = 144;
   }
 }
 
@@ -190,6 +206,20 @@ message SetHostInfo {
   // IANA zone, e.g. "Europe/Berlin".
   string timezone = 6;
   Appearance appearance = 7;
+  // Windows' own sounds: the sound scheme, beeps, the startup sound and
+  // notification sounds (owner, 2026-12-14: off by default). The programs'
+  // audio and every volume are never touched. Unspecified: left as is.
+  enum SystemSounds {
+    SYSTEM_SOUNDS_UNSPECIFIED = 0;
+    SYSTEM_SOUNDS_OFF = 1;
+    SYSTEM_SOUNDS_ON = 2;
+  }
+  SystemSounds system_sounds = 8;
+  // With system_sounds: keep the toast (notification) sound off even when
+  // system sounds are on, because the Mac posts the toasts with its own
+  // sound (owner, 2026-12-14). The host sets it while the VM's Mac
+  // notifications are on. Ignored when system_sounds is unspecified.
+  bool mute_toast_sounds = 9;
 }
 
 message TimeSync {
@@ -221,6 +251,30 @@ message GuestInfo {
   repeated DriverVersion driver_versions = 2;
   string agent_version = 3;
   string gpu_adapter = 4;
+  // Microsoft runtimes the service downloads in the guest (docs/10 Q7,
+  // agent 0.0.14). Empty from older agents.
+  repeated RuntimeStatus runtimes = 5;
+}
+
+// One Microsoft runtime (docs/06 "Runtimes"). The host keeps only known
+// names (webview2, vcredist-arm64, vcredist-x64, directx) and caps the text.
+message RuntimeStatus {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    INSTALLED = 1;
+    // Not installed yet; the service will try (again) later.
+    PENDING = 2;
+    // Installing now.
+    INSTALLING = 3;
+    // Gave up for this service run (e.g. not signed by Microsoft).
+    FAILED = 4;
+  }
+  string name = 1;
+  State state = 2;
+  // Installed version, when known.
+  string version = 3;
+  // Last problem or the next step, e.g. "no network; retry in 10 min".
+  string detail = 4;
 }
 
 message UpdateTools {
@@ -512,12 +566,83 @@ message OpenOnHost {
   string value = 2;
 }
 
+// A Windows toast (notifications.v1, docs/06 "Session agent:
+// notifications"). Event from the session agent once the host asked for
+// them (WatchNotifications), and an entry of NotificationList. Agent limits
+// (the host checks them again): title <= 512 bytes, body <= 2048 bytes,
+// app_name <= 256, app_key and program_key <= 1024, image_png <= 64 KiB.
 message Notification {
+  // The sender's AppUserModelID (`Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`,
+  // or a desktop program's shortcut AUMID).
   string app_key = 1;
+  // The toast's first text line.
   string title = 2;
+  // The remaining text lines, joined with "\n".
   string body = 3;
+  // GetIcon id of the sender (FNV-1a of `shell:AppsFolder\<app_key>`, as for
+  // AppList); 0 when there is no AUMID. Valid while the toast is listed.
   uint64 icon_id = 4;
+  // Unused: Windows' listener does not expose toast tags.
   string tag = 5;
+  // Windows' notification id (UserNotification.Id): stable while the toast
+  // is in the notification centre. Never 0.
+  uint64 id = 6;
+  // The sender's display name (AppInfo.DisplayInfo.DisplayName), e.g. "Notepad".
+  string app_name = 7;
+  // When Windows created the toast, Unix milliseconds.
+  int64 created_unix_ms = 8;
+  // The sender's logo as a PNG, when the agent could read one. Optional.
+  bytes image_png = 9;
+  // `Window.app_key` of the sender's program (lowercase exe path) when the
+  // agent could match the AUMID to it; empty otherwise. Hosts use it to
+  // find the program's Mac app.
+  string program_key = 10;
+}
+
+// Request (notifications.v1). enabled: start (or keep) watching toasts; the
+// reply is NotificationList with every toast listed now, then Notification
+// and NotificationRemoved events follow. disabled: stop; the reply is Ack.
+// A new host Hello stops watching.
+message WatchNotifications {
+  bool enabled = 1;
+}
+
+enum NotificationAccess {
+  NOTIFICATION_ACCESS_UNSPECIFIED = 0;
+  // Windows lets the agent read notifications.
+  NOTIFICATION_ACCESS_ALLOWED = 1;
+  // The user (or policy) denied notification access ("Let apps access your
+  // notifications" in Windows' privacy settings).
+  NOTIFICATION_ACCESS_DENIED = 2;
+  // The listener is not available (old Windows, or it failed): see detail.
+  NOTIFICATION_ACCESS_UNAVAILABLE = 3;
+}
+
+// Reply to WatchNotifications { enabled: true }: at most 64 toasts, oldest first.
+message NotificationList {
+  NotificationAccess access = 1;
+  repeated Notification notifications = 2;
+  // Why access is not ALLOWED, for logs (<= 256 bytes).
+  string detail = 3;
+}
+
+// Event: a toast left the notification centre (dismissed, clicked or expired).
+message NotificationRemoved {
+  uint64 id = 1;
+}
+
+// Request: the user clicked the toast on the Mac. The agent opens the sender
+// (its window comes forward, or it starts through the shell) and removes the
+// toast from the notification centre. Reply Ack; INVALID for an id it never
+// listed.
+message ActivateNotification {
+  uint64 id = 1;
+}
+
+// Request: the user dismissed the toast on the Mac. The agent removes it from
+// the notification centre. Reply Ack; INVALID for an id it never listed.
+message DismissNotification {
+  uint64 id = 1;
 }
 
 message TrayItem {
@@ -554,6 +679,87 @@ message RunCommandResult {
   // Truncated by the agent to the control channel's limits.
   string stdout = 2;
   string stderr = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Guest processes (process.v1, docs/06 "Session agent: processes")
+//
+// The host starts a program and follows it to its exit. The session agent
+// starts it unelevated (Explorer's token, Explorer as the parent process),
+// in a job object of its own, and reports its exit code. Agent limits (the
+// host checks them again): path <= 1024 UTF-16 units, <= 64 args of
+// <= 4 KiB each, command line <= 32 KiB, output chunks <= 4 KiB, <= 4 MiB of
+// output per launch, <= 32 launches at once.
+
+// Request; the reply is ProcessStarted, or Error (INVALID: bad or missing
+// target; DENIED: not allowed; UNSUPPORTED: a kind of target the agent
+// cannot start with a process handle; BUSY: too many launches). Then
+// ProcessOutput events (capture_output only) and one ProcessExited.
+message LaunchProcess {
+  // Host-chosen, non-zero, unique per host connection.
+  uint64 launch_id = 1;
+  oneof target {
+    // An id from the agent's latest AppList.
+    string app_key = 2;
+    // An absolute guest path to an .exe on a local drive (`C:\Games\X.exe`).
+    string path = 3;
+  }
+  // argv after the program; the agent quotes them (CommandLineToArgvW rules).
+  repeated string args = 4;
+  // Absolute guest folder; empty = the exe's folder.
+  string working_dir = 5;
+  enum Wait {
+    // Until the job (the program and every child it started) is empty.
+    WAIT_TREE = 0;
+    // Until the first process exits.
+    WAIT_PROCESS = 1;
+  }
+  Wait wait = 6;
+  // Pipe stdout/stderr back (console programs only; ignored for GUI ones).
+  bool capture_output = 7;
+}
+
+// Reply to LaunchProcess.
+message ProcessStarted {
+  uint64 launch_id = 1;
+  // The first process's id (0 when Windows did not say, e.g. a Store app
+  // that was already running).
+  uint32 pid = 2;
+  // The exe that was started, as the agent resolved it (lowercase path),
+  // for logs; also the program's `Window.app_key`.
+  string exe = 3;
+  // Whether output is captured (console subsystem and capture_output).
+  bool capturing = 4;
+}
+
+// Event: console output of a launch, in order per stream.
+message ProcessOutput {
+  uint64 launch_id = 1;
+  bool stderr = 2;
+  bytes data = 3;
+}
+
+// Event: the launch ended (per its Wait). Sent once; the id is then free.
+message ProcessExited {
+  uint64 launch_id = 1;
+  // The first process's exit code (Windows' 32-bit code, e.g. 0xC0000005).
+  uint32 exit_code = 2;
+  // The job was ended by TerminateProcess (or the host going away).
+  bool terminated = 3;
+  // Output dropped over the cap, in bytes (0 = none).
+  uint64 output_dropped = 4;
+  // terminated, and the job had to be ended (force, or the grace ran out)
+  // rather than the program closing when asked.
+  bool forced = 5;
+}
+
+// Request; reply Ack (or Error INVALID for an unknown launch). graceful:
+// WM_CLOSE to the launch's top-level windows, then the job is ended after
+// grace_ms (default 10000, at most 60000). force: end the job now.
+message TerminateProcess {
+  uint64 launch_id = 1;
+  bool force = 2;
+  uint32 grace_ms = 3;
 }
 
 // ---------------------------------------------------------------------------

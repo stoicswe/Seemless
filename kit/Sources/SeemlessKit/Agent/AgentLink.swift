@@ -41,6 +41,12 @@ public actor AgentLink {
         public var helloTimeout: Duration = .seconds(4)
         /// Injected for tests; the Mac's appearance by default.
         public var appearance: @Sendable () -> HostAppearance = { HostAppearance.current }
+        /// The VM's "Windows system sounds" setting, read at every tick (so
+        /// `vm set` from another process is seen); nil sends nothing.
+        public var systemSounds: @Sendable () -> Bool? = { nil }
+        /// Keep the guest's toast sound off (owner, 2026-12-14): true while
+        /// the VM's Mac notifications are on, which have their own sound.
+        public var muteToastSounds: @Sendable () -> Bool = { true }
         public var now: @Sendable () -> Date = { Date() }
         /// Debugging: leave out TimeSync / SetHostInfo.
         public var sendTime = true
@@ -60,12 +66,16 @@ public actor AgentLink {
         public var session: Seemless_V1_SessionState?
         public var timeSynced: Bool
         public var appearanceSent: HostAppearance?
+        public var systemSoundsSent: Bool? = nil
+        public var toastSoundsMutedSent: Bool? = nil
     }
 
     private var config: Configuration
     private let onSignedInDesktop: @Sendable () async -> Void
     private let log: @Sendable (String) -> Void
     private var lastAppearance: HostAppearance?
+    private var lastSystemSounds: Bool?
+    private var lastMuteToasts: Bool?
     private var lastSync: ContinuousClock.Instant?
     private var lastSession: Seemless_V1_SessionState?
     private var wake: AsyncStream<Void>.Continuation?
@@ -112,7 +122,9 @@ public actor AgentLink {
         let appearance = config.appearance()
         let every = config.finishSetupWhenSignedIn ? config.setupInterval : config.interval
         let due = lastSync.map { ContinuousClock.now - $0 >= every } ?? true
-        guard force || due || appearance != lastAppearance else { return }
+        let sounds = config.systemSounds()
+        let soundsChanged = sounds != nil && (sounds != lastSystemSounds || config.muteToastSounds() != lastMuteToasts)
+        guard force || due || appearance != lastAppearance || soundsChanged else { return }
         _ = await sync(appearance: appearance)
     }
 
@@ -147,10 +159,19 @@ public actor AgentLink {
 
         var info = Seemless_V1_SetHostInfo()
         info.appearance = appearance.proto
+        let sounds = config.systemSounds()
+        info.systemSounds = sounds.map { $0 ? .on : .off } ?? .unspecified
+        let muteToasts = config.muteToastSounds()
+        info.muteToastSounds = sounds != nil && muteToasts
         if config.sendHostInfo, (try? await client.request(.setHostInfo(info))) != nil {
             result.appearanceSent = appearance
+            result.systemSoundsSent = sounds
+            result.toastSoundsMutedSent = sounds == nil ? nil : muteToasts
             if appearance != lastAppearance { log("agent link: Windows appearance → \(appearance)") }
+            if let sounds, sounds != lastSystemSounds { log("agent link: Windows system sounds → \(sounds ? "on" : "off")") }
             lastAppearance = appearance
+            lastSystemSounds = sounds
+            lastMuteToasts = muteToasts
         }
 
         if let s = result.session, s != lastSession {

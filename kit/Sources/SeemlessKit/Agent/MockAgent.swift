@@ -47,8 +47,45 @@ public struct MockAgentScript: Sendable, Decodable {
     /// windows are reported to the host, and the host's `SetWindowRect` and
     /// `WindowCommand` for them are passed on to it.
     public var guestHelperPort: UInt16?
+    /// process.v1: what `LaunchProcess` does, by lowercased path or app key
+    /// (`{"processes": {"c:\\windows\\system32\\cmd.exe": {"exitCode": 7}}}`).
+    /// A program not listed is refused (INVALID, not found).
+    public var processes: [String: MockProcess] = [:]
 
     public init(steps: [Step] = []) { self.steps = steps }
+
+    /// A simulated guest program (process.v1).
+    public struct MockProcess: Sendable, Decodable, Equatable {
+        public var exitCode: UInt32 = 0
+        public var stdout: String = ""
+        public var stderr: String = ""
+        /// How long it runs before exiting by itself.
+        public var runMs: Int = 50
+        /// Runs until TerminateProcess.
+        public var untilTerminated = false
+        /// A graceful terminate does nothing: it ends only when forced or
+        /// when the grace runs out.
+        public var ignoreClose = false
+        /// Refuse with this error code (invalid, denied, unsupported, busy).
+        public var refuse: String?
+        /// The agent disconnects this long after the start (VM lost).
+        public var disconnectAfterMs: Int?
+
+        public init(exitCode: UInt32 = 0) { self.exitCode = exitCode }
+
+        private enum K: String, CodingKey { case exitCode, stdout, stderr, runMs, untilTerminated, ignoreClose, refuse, disconnectAfterMs }
+        public init(from decoder: Swift.Decoder) throws {
+            let c = try decoder.container(keyedBy: K.self)
+            exitCode = try c.decodeIfPresent(UInt32.self, forKey: .exitCode) ?? 0
+            stdout = try c.decodeIfPresent(String.self, forKey: .stdout) ?? ""
+            stderr = try c.decodeIfPresent(String.self, forKey: .stderr) ?? ""
+            runMs = try c.decodeIfPresent(Int.self, forKey: .runMs) ?? 50
+            untilTerminated = try c.decodeIfPresent(Bool.self, forKey: .untilTerminated) ?? false
+            ignoreClose = try c.decodeIfPresent(Bool.self, forKey: .ignoreClose) ?? false
+            refuse = try c.decodeIfPresent(String.self, forKey: .refuse)
+            disconnectAfterMs = try c.decodeIfPresent(Int.self, forKey: .disconnectAfterMs)
+        }
+    }
 
     public enum Step: Sendable, Decodable {
         case send(JSONValue)
@@ -86,7 +123,7 @@ public struct MockAgentScript: Sendable, Decodable {
         }
     }
 
-    private enum CodingKeys: String, CodingKey { case build, capabilities, protocolMajor, guestInfo, replies, ignore, steps, windowManager, guestHelper }
+    private enum CodingKeys: String, CodingKey { case build, capabilities, protocolMajor, guestInfo, replies, ignore, steps, windowManager, guestHelper, processes }
     private struct WMSize: Decodable { var width: Int; var height: Int }
     private struct Helper: Decodable { var port: UInt16 }
 
@@ -103,6 +140,8 @@ public struct MockAgentScript: Sendable, Decodable {
             windowManager = GuestRect(x: 0, y: 0, width: wm.width, height: wm.height)
         }
         guestHelperPort = try c.decodeIfPresent(Helper.self, forKey: .guestHelper)?.port
+        processes = Dictionary(uniqueKeysWithValues: (try c.decodeIfPresent([String: MockProcess].self, forKey: .processes) ?? [:])
+            .map { ($0.key.lowercased(), $0.value) })
     }
 
     public static func load(_ url: URL) throws -> MockAgentScript {
@@ -132,7 +171,7 @@ public enum MockAgentError: Error, CustomStringConvertible {
 public actor MockAgent {
     /// Requests whose reply carries data; without a scripted reply they get
     /// `Error` UNSUPPORTED rather than `Ack`.
-    static let queries: Set<String> = ["getGuestInfo", "listApps", "getIcon", "hitTest", "clipboardRequest", "runCommand"]
+    static let queries: Set<String> = ["getGuestInfo", "listApps", "getIcon", "hitTest", "clipboardRequest", "runCommand", "watchNotifications"]
 
     public let script: MockAgentScript
     private let log: @Sendable (String) -> Void
@@ -152,6 +191,8 @@ public actor MockAgent {
     private var helper = GuestHelperWindows()
     private var helperFD: Int32 = -1
     private var helperTask: Task<Void, Never>?
+    /// process.v1: running simulated launches.
+    private var mockLaunches: [UInt64: MockAgentScript.MockProcess] = [:]
 
     public init(script: MockAgentScript, log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.script = script
@@ -214,6 +255,7 @@ public actor MockAgent {
         answerPings = true
         wm = script.windowManager.map { SimulatedWindowManager(workArea: $0) }
         hostHello = nil
+        mockLaunches = [:]
         received = []
         expectCursor = 0
         finished = false
@@ -381,6 +423,13 @@ public actor MockAgent {
                 info = scripted
             }
             body = .guestInfo(info)
+        } else if case .launchProcess(let l) = request.body {
+            launchProcess(l, request: request)
+            return
+        } else if case .terminateProcess(let t) = request.body {
+            try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: .ack(Seemless_V1_Ack())))
+            terminateProcess(t)
+            return
         } else if case .activate(let activate) = request.body {
             body = .activated(.with { $0.id = activate.id })
         } else if Self.queries.contains(name) || name.isEmpty {
@@ -392,6 +441,73 @@ public actor MockAgent {
             body = .ack(Seemless_V1_Ack())
         }
         try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: body))
+    }
+
+    // MARK: process.v1
+
+    private func launchProcess(_ l: Seemless_V1_LaunchProcess, request: Seemless_V1_Envelope) {
+        let key: String
+        switch l.target {
+        case .appKey(let k): key = k.lowercased()
+        case .path(let p): key = p.lowercased()
+        case nil: key = ""
+        }
+        func refuse(_ code: Seemless_V1_Error.Code, _ message: String) {
+            try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: .error(.with { $0.code = code; $0.message = message })))
+        }
+        guard l.launchID != 0, mockLaunches[l.launchID] == nil else { return refuse(.invalid, "bad launch_id") }
+        guard let p = script.processes[key] else { return refuse(.invalid, "not found: \(key)") }
+        if let r = p.refuse {
+            let code: Seemless_V1_Error.Code = ["denied": .denied, "unsupported": .unsupported, "busy": .busy][r] ?? .invalid
+            return refuse(code, "refused (\(r))")
+        }
+        let id = l.launchID
+        mockLaunches[id] = p
+        try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: .processStarted(.with {
+            $0.launchID = id; $0.pid = UInt32(truncatingIfNeeded: 1000 + id); $0.exe = key; $0.capturing = l.captureOutput
+        })))
+        log("→ processStarted \(id) (\(key))")
+        if l.captureOutput {
+            for (text, err) in [(p.stdout, false), (p.stderr, true)] where !text.isEmpty {
+                try? write(Seemless_V1_Envelope(seq: nextSeq(), body: .processOutput(.with { $0.launchID = id; $0.stderr = err; $0.data = Data(text.utf8) })))
+            }
+        }
+        if let ms = p.disconnectAfterMs {
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(ms))
+                await self?.ended("script: disconnect during launch \(id)")
+            }
+        } else if !p.untilTerminated {
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(p.runMs))
+                await self?.processExit(id, code: p.exitCode, terminated: false, forced: false)
+            }
+        }
+    }
+
+    private func terminateProcess(_ t: Seemless_V1_TerminateProcess) {
+        guard let p = mockLaunches[t.launchID] else { return }
+        let id = t.launchID
+        log("← terminate \(id) force=\(t.force) grace=\(t.graceMs)")
+        if t.force {
+            processExit(id, code: 1, terminated: true, forced: true)
+        } else if p.ignoreClose {
+            let grace = Int(t.graceMs == 0 ? 10_000 : t.graceMs)
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(grace))
+                await self?.processExit(id, code: 1, terminated: true, forced: true)
+            }
+        } else {
+            processExit(id, code: 0, terminated: true, forced: false)
+        }
+    }
+
+    private func processExit(_ id: UInt64, code: UInt32, terminated: Bool, forced: Bool) {
+        guard mockLaunches.removeValue(forKey: id) != nil else { return }
+        try? write(Seemless_V1_Envelope(seq: nextSeq(), body: .processExited(.with {
+            $0.launchID = id; $0.exitCode = code; $0.terminated = terminated; $0.forced = forced
+        })))
+        log("→ processExited \(id) code \(code)\(terminated ? (forced ? " (forced)" : " (terminated)") : "")")
     }
 
     // MARK: Guest helper (Zen stand-in, GuestHelperMessage)

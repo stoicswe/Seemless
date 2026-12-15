@@ -7,6 +7,8 @@
 
 pub mod launch;
 pub mod power;
+pub mod runtimes;
+pub mod sounds;
 pub mod router;
 pub mod serve;
 

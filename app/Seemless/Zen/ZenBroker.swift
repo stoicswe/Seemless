@@ -54,6 +54,16 @@ final class ZenBroker {
     var onEnd: ((ZenBroker, String?) -> Void)?
     /// Called once, instead of `onEnd`, when the guest closed its last app window.
     var onLastWindowClosed: ((ZenBroker) -> Void)?
+    /// process.v1 events of the VM's agent connection, for the FineWine
+    /// runner (WP6.9).
+    let processFeed: GuestProcessFeed
+    /// While true, closing the last window does not hand over to the desktop
+    /// window (a FineWine launch still runs, or the runner started the VM).
+    var keepWhenEmpty: (() -> Bool)?
+    /// Toast events for the app's notification bridge (notifications.v1).
+    var onNotificationEvent: ((Seemless_V1_Envelope.OneOf_Body) -> Void)?
+    /// A host clicked (true) or dismissed (false) a toast it posted.
+    var onHostNotificationAction: ((UInt64, Bool) -> Void)?
     /// Finishes once `stop()` has closed the QMP input connection.
     private(set) var closed: Task<Void, Never>?
 
@@ -106,6 +116,7 @@ final class ZenBroker {
         self.pointsPerPixel = pointsPerPixel
         self.display = display
         self.agent = agent
+        self.processFeed = GuestProcessFeed(client: agent)
         self.qmp = qmp
         self.socketDir = socketDir
         agentRelay = ZenAgentRelay(upstream: agent)
@@ -124,10 +135,14 @@ final class ZenBroker {
             self?.end("The connection to the Windows agent closed.")
         })
         tasks.append(Task { [weak self] in
+            for await action in relay.notificationActions { self?.onHostNotificationAction?(action.id, action.activated) }
+        })
+        tasks.append(Task { [weak self] in
             for await state in relay.states {
                 switch state {
                 case .unresponsive: self?.end("The Windows agent stopped responding.")
                 case .peerRestarted:
+                    self?.processFeed.agentRestarted()
                     self?.atlas.reset()
                     self?.lastWindowWatch.reset()
                     self?.lastWindowCheck?.cancel()
@@ -174,6 +189,13 @@ final class ZenBroker {
 
     private func handle(_ body: Seemless_V1_Envelope.OneOf_Body) {
         guard !stopped else { return }
+        if processFeed.feed(body) { return }
+        switch body {
+        case .notification, .notificationRemoved:
+            onNotificationEvent?(body)
+            return
+        default: break
+        }
         _ = model.apply(body)
         switch body {
         case .windowSnapshot, .windowAdded, .windowUpdated, .windowRemoved: break
@@ -195,13 +217,25 @@ final class ZenBroker {
         scheduleLastWindowCheck(lastWindowWatch.update(hasOpenWindows: model.hasOpenAppWindows, now: now))
     }
 
+    /// Checks again whether the last window has gone (after `keepWhenEmpty`
+    /// stopped holding Zen open).
+    func recheckLastWindow() {
+        guard !stopped else { return }
+        if !model.hasOpenAppWindows, lastWindowWatch.emptySince != nil {
+            scheduleLastWindowCheck(.checkAfter(0.1))       // empty long enough already
+        } else {
+            scheduleLastWindowCheck(lastWindowWatch.update(hasOpenWindows: model.hasOpenAppWindows, now: now))
+        }
+    }
+
     private func scheduleLastWindowCheck(_ action: ZenLastWindowWatch.Action) {
         guard case .checkAfter(let delay) = action else { return }
         lastWindowCheck?.cancel()
         lastWindowCheck = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self, !self.stopped,
-                  self.lastWindowWatch.shouldSwitch(hasOpenWindows: self.model.hasOpenAppWindows, now: self.now)
+                  self.lastWindowWatch.shouldSwitch(hasOpenWindows: self.model.hasOpenAppWindows, now: self.now),
+                  self.keepWhenEmpty?() != true
             else { return }
             self.stop()
             self.onLastWindowClosed?(self)
@@ -258,7 +292,8 @@ final class ZenBroker {
                                          agentSocket: agentSocket.path(percentEncoded: false),
                                          qmpSocket: qmpSocket.path(percentEncoded: false),
                                          pointsPerPixel: Double(pointsPerPixel), activate: activate, parentPID: getpid(),
-                                         zenStats: developer.zenStats, minimizeTest: developer.minimizeTestDelay)
+                                         zenStats: developer.zenStats, minimizeTest: developer.minimizeTestDelay,
+                                         zenBenchOut: ZenDiagnostics.benchOut?.path(percentEncoded: false))
                 let config = NSWorkspace.OpenConfiguration()
                 config.arguments = args.arguments
                 config.createsNewApplicationInstance = true
@@ -327,6 +362,28 @@ final class ZenBroker {
         updatePlan()
     }
 
+    // MARK: Notifications
+
+    /// Gives a validated toast to its program's host, which posts it as its
+    /// own. False when that program has no running host.
+    func deliverNotification(_ n: Seemless_V1_Notification, programKey: String) async -> Bool {
+        guard !stopped, hosts.keys.contains(where: { $0.caseInsensitiveCompare(programKey) == .orderedSame }) else { return false }
+        return await agentRelay.deliver(n, toAppKey: programKey)
+    }
+
+    func withdrawNotification(_ id: UInt64) async {
+        await agentRelay.withdraw(id)
+    }
+
+    /// Brings a program's host app forward (a notification Seemless posted
+    /// was clicked). False when it has none.
+    @discardableResult
+    func activateHost(programKey: String) -> Bool {
+        guard let host = hosts.first(where: { $0.key.caseInsensitiveCompare(programKey) == .orderedSame })?.value,
+              let app = host.app else { return false }
+        return app.activate()
+    }
+
     // MARK: Display size (as single-process Zen does)
 
     private func checkDisplaySize() {
@@ -359,6 +416,7 @@ final class ZenBroker {
     func stop() {
         guard !stopped else { return }
         stopped = true
+        processFeed.end("Zen mode ended")
         for o in observers {
             NotificationCenter.default.removeObserver(o)
             NSWorkspace.shared.notificationCenter.removeObserver(o)

@@ -110,7 +110,7 @@ a browser with "Open in Seemless" (docs/07).
 | 3 | **Stage payload** | Host | Build `seemless-setup.img` (FAT/exFAT or ISO9660) containing `autounattend.xml`, `apply.cmd`, the recipe rendered to plain command lists, `drivers\`, `agent\`, `unattend-oobe.xml`, `firstboot.cmd` |
 | 4 | **Create disk** | Host | `qemu-img create -f qcow2 base.qcow2 <size>` (default 64 GiB, sparse) |
 | 5 | **WinPE apply** | Guest (WinPE) | See "apply.cmd" below. Headless; progress reported to host over a serial port |
-| 6 | **First boot** | Guest | Specialize + OOBE driven by `unattend.xml`; `firstboot.cmd` finishes online-only removals, installs runtimes, starts agent |
+| 6 | **First boot** | Guest | Specialize + OOBE driven by `unattend.xml`; `firstboot.cmd` finishes online-only removals and installs the agent service; the service downloads the Microsoft runtimes (WebView2, VC++ ARM64/x64, DirectX) from Microsoft once the VM has a network (Q7, docs/06 "Runtimes") |
 | 7 | **Seal** | Guest → host | Cleanup, optional `compact /compactos:always`, TRIM, clean shutdown; host converts/compacts (`qemu-img convert -c` optional), writes `manifest.json`, marks image read-only |
 
 The builder VM runs with the same runtime as 02 but with: both ISOs attached
@@ -219,6 +219,11 @@ Applied by registry/policy in the image, not by killing Explorer:
   setting up" nags, no first-logon animation.
 - Taskbar auto-hide, no desktop icons, solid black wallpaper, notifications
   banner suppression (the agent forwards them instead), no startup sound.
+- Windows' own sounds off (owner, 2026-12-14): `registry/sounds.reg` in the
+  recipes (scheme `.None`, events, beeps, notification sounds, startup
+  sound for the default profile, `.DEFAULT` and HKLM); the agent keeps them
+  off and the VM setting "Windows system sounds" turns them back on
+  (docs/06 "Windows system sounds"). Program audio and volumes untouched.
 - High-performance power plan; USB selective suspend off.
 - Time zone and locale taken from the host at build time; keyboard layout too.
 - Explorer stays the shell (file dialogs, tray and app lifecycles depend on

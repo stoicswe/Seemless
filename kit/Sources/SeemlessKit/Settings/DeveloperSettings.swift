@@ -112,4 +112,14 @@ public enum ZenDiagnostics {
         get { flag.load(ordering: .relaxed) }
         set { flag.store(newValue, ordering: .relaxed) }
     }
+
+    private static let benchLock = NSLock()
+    nonisolated(unsafe) private static var benchFolder: URL?
+
+    /// Where this process writes Zen bench samples (`--zen-bench-out`; a
+    /// per-app host gets it in its launch arguments), or nil.
+    public static var benchOut: URL? {
+        get { benchLock.withLock { benchFolder } }
+        set { benchLock.withLock { benchFolder = newValue } }
+    }
 }

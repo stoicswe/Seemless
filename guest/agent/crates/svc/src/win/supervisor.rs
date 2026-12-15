@@ -201,6 +201,8 @@ fn start(exe: &Path, pipe: &str, policy: &LaunchPolicy) -> Result<Started, Strin
     if let Err(e) = super::power::screen_saver_off(token) {
         crate::log(&format!("screen saver: {e}"));
     }
+    // Windows' own sounds for this user (HKCU), as the VM's setting says.
+    crate::log(&super::sounds::apply_for_user(token, super::sounds::setting()));
     let mut env: *mut core::ffi::c_void = null_mut();
     let have_env = unsafe { CreateEnvironmentBlock(&mut env, token, 0) } != 0;
     let mut cmd = wide(format!("\"{}\" --pipe {pipe}", exe.display()));

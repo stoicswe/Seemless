@@ -52,17 +52,22 @@ public struct DisplayPreferences: Codable, Sendable, Equatable {
     /// comparing the two or working around an atlas problem. On by
     /// default. Read when Zen starts.
     public var zenAtlas: Bool
+    /// Windows toasts show as Mac notifications, under the program's own
+    /// Mac app when it runs as one (notifications.v1, docs/05
+    /// "Notifications"). On by default; read while the VM runs.
+    public var notifications: Bool
 
     public init(scaling: DisplayScaling = .standard, keyboard: KeyboardStyle = .mac, resizeGuest: Bool = true,
-                zenAppHosts: Bool = true, zenAtlas: Bool = true) {
+                zenAppHosts: Bool = true, zenAtlas: Bool = true, notifications: Bool = true) {
         self.scaling = scaling
         self.keyboard = keyboard
         self.resizeGuest = resizeGuest
         self.zenAppHosts = zenAppHosts
         self.zenAtlas = zenAtlas
+        self.notifications = notifications
     }
 
-    private enum CodingKeys: String, CodingKey { case scaling, keyboard, resizeGuest, zenAppHosts, zenAtlas }
+    private enum CodingKeys: String, CodingKey { case scaling, keyboard, resizeGuest, zenAppHosts, zenAtlas, notifications }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -71,6 +76,7 @@ public struct DisplayPreferences: Codable, Sendable, Equatable {
         resizeGuest = (try? c.decodeIfPresent(Bool.self, forKey: .resizeGuest)) ?? true
         zenAppHosts = (try? c.decodeIfPresent(Bool.self, forKey: .zenAppHosts)) ?? true
         zenAtlas = (try? c.decodeIfPresent(Bool.self, forKey: .zenAtlas)) ?? true
+        notifications = (try? c.decodeIfPresent(Bool.self, forKey: .notifications)) ?? true
     }
 
     public static func file(for files: VMFiles) -> URL { files.directory.appending(path: "display.json") }

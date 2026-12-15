@@ -18,6 +18,8 @@ struct ProgramsState {
     /// The program being started (its key).
     var launching: String?
     var agentVersion = ""
+    /// Filter, sort and recent use (`vms/<name>/programs.json`), once read.
+    var preferences: ProgramPreferences?
 }
 
 enum ProgramsError: Error, CustomStringConvertible {
@@ -32,6 +34,24 @@ enum ProgramsError: Error, CustomStringConvertible {
 
 extension AppModel {
     func programsState(_ name: String) -> ProgramsState { programs[name] ?? ProgramsState() }
+
+    /// The VM's grid settings: filter, sort, recent use (D17: a per-VM file,
+    /// like display.json; never environment variables).
+    func programPreferences(_ name: String) -> ProgramPreferences {
+        if let p = programs[name]?.preferences { return p }
+        guard let manager else { return ProgramPreferences() }
+        return ProgramPreferences.load(manager.store.files(for: name))
+    }
+
+    func updateProgramPreferences(_ name: String, _ change: (inout ProgramPreferences) -> Void) {
+        var p = programPreferences(name)
+        change(&p)
+        programs[name, default: ProgramsState()].preferences = p
+        guard let manager else { return }
+        do { try p.save(manager.store.files(for: name)) } catch {
+            NSLog("Seemless %@: can't save programs.json: %@", name, String(describing: error))
+        }
+    }
 
     /// Runs `work` after the VM's earlier program work has finished.
     private func enqueueProgramWork(_ name: String, _ work: @escaping @MainActor () async -> Void) {
@@ -112,20 +132,37 @@ extension AppModel {
         }
     }
 
+    /// `--open-program <name>` (one-shot): starts that program once this
+    /// VM's grid has loaded, through the same path as a click.
+    func runOpenProgram(_ name: String) {
+        guard let wanted = launch.openProgram, !openProgramDone else { return }
+        guard let p = programsState(name).programs.first(where: { $0.name.caseInsensitiveCompare(wanted) == .orderedSame }) else {
+            NSLog("Seemless %@: --open-program: no program named %@", name, wanted)
+            openProgramDone = true
+            return
+        }
+        openProgramDone = true
+        NSLog("Seemless %@: --open-program: starting %@ (%@)", name, p.name, p.key)
+        launchProgram(name, p)
+    }
+
     /// Starts a program. In Zen it opens as its own Mac app; otherwise the
     /// program is started, its window awaited, and the VM enters Zen.
     func launchProgram(_ name: String, _ program: GuestProgram) {
         guard programsState(name).launching == nil else { return }
         programs[name, default: ProgramsState()].launching = program.key
+        updateProgramPreferences(name) { $0.usage.record(program.key) }
         enqueueProgramWork(name) { [self] in
             defer { programs[name]?.launching = nil }
             do {
                 let enter = try await withProgramAgent(name) { client, shared -> Bool in
                     if shared {
                         try await GuestPrograms.launch(client, key: program.key)
+                        NSLog("Seemless %@: started %@ through Zen's agent connection", name, program.name)
                         return false
                     }
-                    try await Self.launchAndAwaitWindow(client, key: program.key)
+                    let sawWindow = try await Self.launchAndAwaitWindow(client, key: program.key)
+                    NSLog("Seemless %@: started %@ (window seen: %@); entering Zen", name, program.name, sawWindow ? "yes" : "no")
                     return true
                 }
                 if enter, item(name)?.config.hasWacOS != true { enterZen(name) }
@@ -138,7 +175,7 @@ extension AppModel {
     /// On our own connection: waits for the window snapshot, launches, then
     /// waits (at most 10 s) for a new program window, so Zen starts with it
     /// on screen rather than handing over to the desktop first.
-    private static func launchAndAwaitWindow(_ client: AgentClient, key: String) async throws {
+    private static func launchAndAwaitWindow(_ client: AgentClient, key: String) async throws -> Bool {
         // true: the snapshot (or 3 s without one); false: a new program window.
         let (signals, feed) = AsyncStream.makeStream(of: Bool.self)
         let reader = Task {
@@ -162,9 +199,10 @@ extension AppModel {
                 launched = true
                 try await GuestPrograms.launch(client, key: key)
             } else if !isSnapshot {
-                return
+                return true
             }
         }
         if !launched { try await GuestPrograms.launch(client, key: key) }
+        return false
     }
 }

@@ -1,8 +1,437 @@
 # Status
 
-Updated: 2026-12-14 (D17 for the app shell and kit: no `SEEMLESS_*` environment reads left; settings, typed launch arguments and `seemlessctl` options instead; D17 for Zen: Zen and per-app host switches are settings (`display.json`, `developer.json`), not environment variables; WP7.10d: D3D12 on a Metal 4 core by default (Metal 3 as a per-VM setting; no environment switches), ladder passes host + guest, slower than Metal 3 on draw-heavy lists; WP7.10b part 1: DXMT runs D3D12 in the guest, DXIL on, no overrides, frames = host; Agent robustness: guest never sleeps, session agent elevated, agent 0.0.12; Q13: the app downloads UTM's signed guest graphics driver, verified by SHA-256; WP7.10c: `seemlessctl bench d3d12`, vkd3d-proton baseline in `docs/bench/`; WP7.10a: DXMT's D3D12 built natively in one umbrella, host ladder rungs 1–3 pass; WP7.6: D3D12 route decided (D3c), DXIL passes in the guest with host overrides; WP5.3: Zen focus and input on the real agent, test script passes on wp42; WP5.2: Zen on the real agent's window feed, verified on wp42; WP6.8: per-app host processes, checked on a real Windows VM, the default; WP6.8b: program icons and Store-app names, agent 0.0.11; S5: atlas feasibility, design changed; WP5.4: tier 1 atlas, agent 0.0.10, one visual step left to the owner)
+Updated: 2026-12-14 (WP6.9 Track S: FineWine runner built; agent 0.0.17 `process.v1` starts programs unelevated with Explorer as parent, exit codes, job-tree waiting, terminate; `seemless-finewine-runner` in the bundle, app broker, Settings ▸ General ▸ FineWine; on 'Windows 11' `cmd.exe /c exit 7` gives 7, Notepad from a stopped VM appears as its own Mac app, closing it gives 0, SIGTERM 143; contract test passes; nothing checked by eye; FineWine runner: owner decided Q1–Q9 (FineWine side built in parallel, programs installed in the VM, shared VMs), runner contract v1 pinned, D18 Decided except the untried unelevated guest launch, WP6.9 in two parallel tracks; nothing built; Windows system sounds off by default (agent 0.0.16): only programs make sound; per-VM setting turns Windows' default scheme back on, also while running; checked on 'Windows 11' through the registry and the captured audio stream, not by ear; WP7.10e part: D3D12 pipeline cache (host PSO repeat −99%, variant −91–94%), Metal 4 gap profiled (DXIL at parity, DXBC/airconv +40% from fragment argument emission); Windows notifications on the Mac: guest toasts reach `seemlessctl agent notifications` on 'Windows 11' (agent 0.0.15, notifications.v1), the app posts them under the program's name; the macOS banner and click not checked by eye; Present as a physical PC: per-VM hardware identity (SMBIOS, ACPI OEM IDs, disk model via `patches/qemu/0004`), off by default, checked on wp42 with `vm probe-identity`; Zen bench: `seemlessctl bench zen`, and Zen now draws only the windows that changed: presents −60/−89 %, Seemless CPU −24 % with 4 windows / 1 live, no WindowServer regression across interleaved repeats; tools update hang: QEMU virtio-serial bug fixed (`patches/qemu/0003`), host waits for the old agent to stop; App stack: DXMT umbrella is the app's D3D12 (vkd3d-proton a per-VM fallback), Apple's converter bundled unmodified, D3D11 181/181, ladder + sm66 pass on host and guest; Q12: published agent built with LLVM-MinGW (`aarch64-pc-windows-gnullvm`), no Microsoft CRT/SDK; live checks on 'Windows 11' match the MSVC build; WP7.10b part 2: DXIL through Apple's Metal Shader Converter 4.0.4, SM 6.6 + 16-bit, ladder + new sm66 compute check pass on host and guest; bundling waits for DXMT D3D12 in the app's stack; Minimal VM page and program filters: the Programs grid is the page, details in Info, filters Apps/Desktop/Store/Recent/System Tools/All saved per VM; Programs view: installed programs grid on the VM page, ListApps/Launch in agent 0.0.13; D17 for the app shell and kit: no `SEEMLESS_*` environment reads left; settings, typed launch arguments and `seemlessctl` options instead; D17 for Zen: Zen and per-app host switches are settings (`display.json`, `developer.json`), not environment variables; WP7.10d: D3D12 on a Metal 4 core by default (Metal 3 as a per-VM setting; no environment switches), ladder passes host + guest, slower than Metal 3 on draw-heavy lists; WP7.10b part 1: DXMT runs D3D12 in the guest, DXIL on, no overrides, frames = host; Agent robustness: guest never sleeps, session agent elevated, agent 0.0.12; Q13: the app downloads UTM's signed guest graphics driver, verified by SHA-256; WP7.10c: `seemlessctl bench d3d12`, vkd3d-proton baseline in `docs/bench/`; WP7.10a: DXMT's D3D12 built natively in one umbrella, host ladder rungs 1–3 pass; WP7.6: D3D12 route decided (D3c), DXIL passes in the guest with host overrides; WP5.3: Zen focus and input on the real agent, test script passes on wp42; WP5.2: Zen on the real agent's window feed, verified on wp42; WP6.8: per-app host processes, checked on a real Windows VM, the default; WP6.8b: program icons and Store-app names, agent 0.0.11; S5: atlas feasibility, design changed; WP5.4: tier 1 atlas, agent 0.0.10, one visual step left to the owner)
 
 ## Done
+
+- **WP6.9 Track S: FineWine runner, Seemless side ✅** (2026-12-14; D18
+  now Decided in full; note `docs/spikes/finewine-runner.md` §6; docs/06
+  "Session agent: processes"). Uncommitted.
+  - **Agent 0.0.17, `process.v1`** (Envelope 140–144): `LaunchProcess` by
+    app key or guest path, unelevated with Explorer as parent, one job per
+    launch, exit code, captured console output, `TerminateProcess`
+    (graceful `WM_CLOSE`, forced after the grace). Found and fixed on the
+    VM: the process object kept the elevated creator's DACL and High label
+    (the user's `taskkill` got "Access is denied"); packaged apps activated
+    from the elevated agent ran elevated; Notepad's activated process hands
+    over and exits (packages are now followed by AppUserModelID).
+  - **kit:** `GuestProcesses` (validation, ordered `GuestProcessFeed`),
+    `SeemlessKit/FineWine/` (contract parser and outcomes, registration,
+    broker, runner main), `seemlessctl agent launch`, `seemlessctl finewine
+    install-runner|uninstall-runner|status|broker`; `seemless-finewine-runner`
+    built into `Contents/Helpers` by `build-app.sh` and the release
+    bundler.
+  - **App:** runner broker from launch, `--runner-broker`, quiet Zen entry
+    with retries, Zen kept open for runner launches, quit asks about
+    FineWine programs, `run-file` through a launch drive without autorun,
+    `tool settings` opens VM Settings, Settings ▸ General ▸ FineWine.
+  - **Tests:** `FineWineRunnerContractTests` (data table in
+    `Fixtures/finewine-runner-v1/`; SIGTERM 143, grace 137, SIGKILL →
+    graceful terminate, `stop --force`), `FineWineRunnerTests`, a GuestLaunch
+    test; Rust `process.rs` and router tests. `scripts/check.sh`: all checks
+    passed (399 Swift tests).
+  - **On 'Windows 11'** (real output):
+    ```
+    $ seemlessctl agent launch --root build/p2/root --name 'Windows 11' --path 'C:\Windows\System32\cmd.exe' --arg /c --arg 'exit 7'
+    started launch 1 pid 7616 c:\windows\system32\cmd.exe (output captured)
+    exit 7 (0x00000007) after 62 ms                        status=7
+    (PowerShell, same route) parent: explorer.exe 5384
+    integrity: Mandatory Label\Medium Mandatory Level Label S-1-16-8192
+    admin token: False
+    $ seemless-finewine-runner launch --prefix P --target 'Windows 11' --app-key 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App' --wait tree --result R --root …/build/p2/root   (VM stopped, Seemless not running)
+    seemless: starting Seemless
+    seemless: starting Windows 11
+    seemless: waiting for Windows and the Seemless agent in Windows 11
+    seemless: started microsoft.windowsnotepad_8wekyb3d8bbwe!app in 'Windows 11' (pid 5360)
+    lsappinfo: 145) "notepad.exe" ASN:0x0-0x2de2de: (in front)
+    kill -TERM <runner> → seemless: ending the program (signal 15) / seemless: terminated
+    runner status=143 after 1 s; tasklist: No tasks are running which match the specified criteria.
+    closing Notepad's window instead → seemless: exit 0 (0x00000000), status=0
+    cmd.exe /c 'exit 7' through the runner → seemless: exit 7 (0x00000007), status=7, result exitCode 7
+    ```
+  - **Not verified:** anything by eye (Notepad's Mac window, the Settings
+    toggle, the quit dialog); Notepad was closed from inside the guest
+    (`CloseMainWindow`), not by a click; `run-file` and `tool settings` in
+    a real VM; the joint check with FineWine's build. The runner host's
+    log lines did not show in the unified log. Attaching to a VM whose app
+    was killed did not enter Zen within 5 minutes (not investigated;
+    follow-up).
+
+- **Windows system sounds off by default ✅** (2026-12-14; owner request;
+  agent 0.0.16; docs/06 "Windows system sounds"). The scheme, every event's
+  `.Current`, beeps, toast sounds and the startup sound are off in the
+  user's hive, `.DEFAULT`, the default profile and HKLM, re-applied at every
+  start; program audio and volumes untouched. Per-VM setting "Windows
+  system sounds" (VM Settings ▸ Sound, `vm set --system-sounds on|off`,
+  works while running; `SetHostInfo.system_sounds` = 8) restores Windows'
+  default scheme; the toast sound stays off while the VM's Mac
+  notifications are on (`mute_toast_sounds` = 9; checked in the guest
+  registry). The session agent syncs the session's beep switch
+  (`SPI_SETBEEP`): without it `MessageBeep` stayed silent after "on".
+  New installs: `registry/sounds.reg` in both Seemless recipes.
+  Tests: 9 plan tests + router + session agent (Rust), AgentLink/config
+  and recipe tests (Swift). Checked on 'Windows 11' with QMP `wavcapture`
+  (**measured, not heard**): off → system events silent, an app's wav plays
+  (5.0 s, same level as before); on → events and `MessageBeep` audible;
+  cold boot → every hive "already set". 'Windows 11' left stopped with
+  0.0.16 and sounds off. Not checked: the offline `sounds.reg` in a fresh
+  `image build` (RecipeTests check its content only); UAC and a real error
+  dialog were not triggered (the same `MessageBeep`/alias paths were).
+
+- **Q7: Microsoft runtimes downloaded in the guest ✅** (2026-12-14; owner
+  decision Q7; agent 0.0.14):
+  - **What:** a service thread detects WebView2 Evergreen, VC++ 2015–2022
+    ARM64 and x64 and the DirectX End-User Runtime at every start. Missing
+    ones are downloaded 60 s later from Microsoft's URLs with Windows'
+    `curl.exe` (HTTPS only; the final URL must be a Microsoft host) into a
+    SYSTEM/Administrators-only folder. Each installer runs silently only if
+    its Authenticode signature is `Valid` and `O=Microsoft Corporation`.
+    Offline: retry after 2 min, doubling to 6 h; never blocks setup. The
+    state goes to the host in `GuestInfo.runtimes` (`RuntimeStatus`,
+    proto field 5). The host keeps only the four known names, caps the
+    text (`AgentClient.sanitized`, Swift test) and `agent info` prints
+    `runtime:` lines. Re-runnable: every service start, e.g. after
+    `tools update`. Sans-IO `svc/src/runtimes.rs` (11 tests). Nothing of
+    Microsoft's is shipped. Details: docs/06 "Runtimes".
+  - **Checked:** 'Windows 11' (0.0.15, which includes this code) reports
+    `webview2 installed 158.0.4370.61`, `vcredist-arm64/x64 installed
+    14.44.35211.00`, `directx installed June 2010`. On wp42 (0.0.14), with
+    the DirectX marker file renamed and the VC++ ARM64 key deleted:
+    - link down: both `pending (download failed (curl 6); no network?
+      retry in 2 min)`, and the agent kept answering;
+    - link up: `dxwebsetup.exe` downloaded, its signature passed and it
+      installed in 19 s → `directx installed June 2010` (DirectX's web
+      installer works on ARM64);
+    - VC++ ARM64: the installer ran (7 s) but the key did not come back,
+      because the runtime itself was still installed. So it stays
+      "installer finished but not detected" until its 3 retries run out.
+      That is a test artefact, but detection trusts only that key; the
+      service now logs each installer's exit code.
+    wp42 was restored to its snapshot afterwards.
+  - **Not checked:** a fresh install with a network at first boot (all
+    VMs here already had the runtimes), and WebView2 or VC++ x64 actually
+    downloading.
+
+- **Windows notifications as Mac notifications ✅ (guest + kit + CLI checked
+  live; app path built, not seen)** (2026-12-14; owner request; docs/05
+  "Notifications", docs/06 "Session agent: notifications"; agent 0.0.15):
+  - **Protocol:** capability `notifications.v1`; `WatchNotifications`,
+    `NotificationList`, `Notification` (extended: id, app name, created,
+    logo PNG, program key), `NotificationRemoved`, `ActivateNotification`,
+    `DismissNotification` (Envelope 120–124). The service router passes
+    them to and from the session agent.
+  - **Guest:** WinRT `UserNotificationListener` on its own thread, read
+    once a second while a host watches (`NotificationChanged` needs package
+    identity). Text cleaned and capped, logos only as PNG ≤ 64 KiB, sender
+    icon through `GetIcon`, program key from the process AUMID or a
+    known-folder AUMID. Activate = remove the toast and bring the sender's
+    window forward, else open its AUMID through Explorer; Windows has no
+    API to run another app's toast action. Ids the host acted on stay
+    hidden until Windows drops them. Sans-IO tests in
+    `session/src/notifications.rs` (8) and `lib.rs`; router test.
+  - **kit:** `GuestNotifications` validates everything (lengths, PNG:
+    magic, IEND, one frame, ≤ 256 px, ≤ 64 KiB) and
+    `GuestNotificationCenter` decides what is posted (one post per Windows
+    id, toasts older than 60 s at first list not posted, 5 s duplicate
+    window, rate limit burst 5 then 1 per 2 s, ≤ 64 live, withdraw on
+    removal). `ZenAgentRelay` delivers a toast only to its program's host.
+    `seemlessctl agent notifications [--follow s] [--activate id]
+    [--dismiss id] [--icons dir]`; per VM `seemlessctl zen --notifications
+    on|off` (`display.json`, default on). Tests: `GuestNotificationsTests`
+    (7), `agentRelayDeliversNotificationsToTheirProgramsHostOnly`.
+  - **App:** `UNUserNotificationCenter`, title = program name, subtitle =
+    toast title, icon = the program's icon (GetIcon) or the toast's logo.
+    With per-app hosts the program's host process posts it (own bundle id,
+    own permission prompt); otherwise Seemless does. Click → Zen if needed,
+    program forward, `ActivateNotification`; clearing it on the Mac
+    dismisses it in Windows. VM ▸ Show Windows Notifications.
+  - **Live on 'Windows 11' (`build/p2/root`, `build/prefix` QEMU):**
+    `tools update` 0.0.13 → 0.0.15, `agent hello` lists
+    `notifications.v1`. `agent notifications`: `access: allowed; 20
+    notifications in 194 ms` (Defender, Activation, 18 AutoPlay). Toasts
+    sent from PowerShell (`ToastNotificationManager`, PowerShell's AUMID)
+    arrived during `--follow` within about a second:
+    `post 76  1s ago  Windows PowerShell
+    [{1AC14E77-…}\WindowsPowerShell\v1.0\powershell.exe]
+    program=c:\windows\system32\windowspowershell\v1.0\powershell.exe` /
+    `Build finished — Seemless toast test 2`; after the rebuild `post 79 …
+    Backup done — Seemless toast test 3`. `--icons`: PowerShell and
+    Settings icons, 64 px, correct; system senders answer "no shell item".
+    `--activate 76`: `activated 76 in 131 ms`, toast gone, and a new
+    PowerShell window opened (the first one runs inside Windows Terminal,
+    so there was no `powershell.exe` window to raise). `--dismiss 79` then
+    an immediate list: gone (before the hide-taken-ids fix it was still
+    listed for one read). Agent still answering after about a dozen
+    connections.
+  - `scripts/check.sh` (2026-12-14, final tree, Xcode selected):
+    `Test run with 377 tests in 80 suites passed`, Rust session 40 / svc 45
+    passed, `All checks passed.`
+  - **Not done / not verified:** the Mac side by eye: no banner, icon,
+    permission prompt or click was seen (no screen access; the first post
+    asks for permission, which needs the owner). The app was built
+    (`scripts/build-app.sh`), not run against the VM. Toast actions run
+    as "open the program" (above). When a program's host is not running,
+    Seemless posts its toasts; a click on a banner whose host has since
+    quit is expected to do nothing (docs/05 "Limits"), not tried.
+  - **Found on the way:** `guest/tools/build-agent.sh` restages the agent but
+    not the ISO, and `tools update` prints the staged version as "tools
+    ISO" even when `seemless-tools.iso` is older (it then fails with "volume
+    SEEMLESS_TOOLS holds tools 0.0.13"). Run `guest/tools/build.sh` before
+    `tools update`. Earlier, the 0.0.13 agent on `build/prefix` QEMU went
+    silent until a cold boot (the virtio-serial bug, `patches/qemu/0003`).
+
+- **Present as a physical PC ✅** (2026-12-14; owner request; survey and
+  results: docs/spikes/vm-identity.md):
+  - **Setting:** per VM, off by default: VM Settings ▸ Hardware Identity,
+    `seemlessctl vm set --physical-pc on|off` (`--identity-profile
+    laptop|desktop`, `--identity-manufacturer`, `--identity-model`,
+    `--identity-mac-oui`, `--identity-new-serials`). `VMConfig.hardwareIdentity`
+    (`HardwareIdentity`): a fictional "Contoso" laptop/desktop; serials and
+    UUID from a random per-VM seed (set by `VMManager.update` on first
+    enable, kept when switched off). The description says it changes the
+    reported identity, is not undetectable, that some software's terms forbid
+    VMs, and that Windows may ask to reactivate.
+  - **QEMU:** `-smbios type=1,2,4,17`, our own type 0 and type 3 structures
+    via `-smbios file=` (QEMU hardcodes the BIOS "VM" bit and chassis
+    "Other"), `virt,x-oem-id/x-oem-table-id`, `nvme,serial=` and, with
+    **`patches/qemu/0004`** (nvme `model`/`firmware-rev` properties, hw/nvme
+    only), the disk model. Kit asks the binary (`HostStack.qemuFeatures`,
+    `-device nvme,help`), so a stack without 0004 still starts.
+  - **Check tool:** `seemlessctl vm probe-identity --out x.txt` (boots a
+    stopped VM, read-only PowerShell probe typed over QMP like `bench d3d12`,
+    powers off, lists lines that name a VM).
+  - **Guest check on wp42** (snapshot `pre-identity` first; restored
+    after): Win32_ComputerSystem `QEMU`/`QEMU Virtual Machine` →
+    `Contoso`/`Contoso Book 14`; BIOS `EFI Development Kit II / OVMF 0.0.0` →
+    `Contoso 1.4.2`, VM bit cleared; chassis `{1}` → `{10}`; CPU `virt-10.0`
+    → `Apple M3`; disk `QEMU NVMe Ctrl`/`seemless0` → `Contoso NVMe SSD`/seeded
+    serial; ACPI `BOCHS`/`BXPC` → `CONTOS`/`CB14A1`. Lines naming a VM: 62 →
+    31. **Still visible:** `HypervisorPresent = True`, virtio NIC and serial
+    (Red Hat drivers), ACPI creator `BXPC` and `QEMU0002`, `EDK II` firmware
+    vendor, USB descriptors, our agent service, computer name `SEEMLESS`.
+    The first boot after the change spends a while setting up the "new"
+    disk; Windows booted normally.
+  - Tests: `HardwareIdentityTests` (13). `build/prefix` already has 0004:
+    another session's `build-deps.sh --force qemu` at 15:32 applied it
+    with 0003.
+  - `scripts/check.sh` (2026-12-14, `DEVELOPER_DIR` = Xcode 27.3 RC): `All
+    checks passed.` (Swift 377 tests in 80 suites). The app builds
+    (`scripts/build-app.sh`); the settings section was not visually checked.
+
+- **Zen bench and drawing only changed windows ✅** (2026-12-14; owner
+  decision 5; WP6.8 ask 8):
+  - **Bench:** `seemlessctl bench zen` (kit `Bench/ZenBench.swift`, command
+    `ZenBenchCommand.swift`; guest program `guest/tools/zenbench/`, GDI,
+    built with LLVM-MinGW). Reports are `seemless.bench/1`, the same JSON
+    as `bench d3d12` (`kind: "zen"`, `BenchReport.zen`); `bench compare`
+    and `show` read them. The app records one sample per display frame
+    with the typed launch argument `--zen-bench-out <dir>`, also passed to
+    per-app hosts in `AppHostLaunch` (`ZenBenchRecorder`). Process CPU
+    comes from `ps`, which also reads WindowServer. 15 kit tests (samples,
+    scenarios, metrics, report round trip, `ps` parsing, process
+    selection, launch arguments). Method: docs/testing/zen-bench.md.
+  - **Fix:** `ZenSession.drawAll` sorts each window. A window whose crop
+    didn't move gets a GPU compare pass (`ZenRenderer.compare`) against a
+    private copy of what it last presented (`ZenCropView.shown`), and only
+    the windows that differ draw. This covers tier 1 and tier 2 alike,
+    with no QEMU or agent change.
+  - **Numbers** (both builds, interleaved, 3 runs each, 'Windows 11', per-app
+    hosts on): presents w1 60 → 24/s, w4l1 210 → 24/s. Seemless CPU w1
+    6.6 → 6.5 %, w4l1 9.1 → 6.9 %. WindowServer w1 42 → 38 %, w4l1
+    46 → 43 % (noisy: the idle floor is 22–32 %, and one run in each build
+    read 54–56 %). Frame main-thread time and latency drop to about
+    0.15 ms and about 1 ms: when every window presented on every frame,
+    `nextDrawable` blocked about one refresh interval. The first single
+    run pair showed WindowServer w1 +49 %; the repeats show it was noise.
+    `bench compare` of the full pair exits 1 on per-draw GPU (the check's
+    cost is spread over fewer draws) and on latency. Details:
+    docs/testing/zen-bench.md "Results"; JSON in `docs/bench/2026-12-14-zen-*`.
+  - **Found on the way:** with `build/prefix` QEMU before
+    `patches/qemu/0003`, about three windows.v1 clients that come and go
+    leave the agent silent until a cold boot (15 Hello-only clients fine,
+    the 4th `agent windows` hangs). It's the same virtio-serial bug as the
+    `tools update` hang. The bench uses one Zen session per run, so it
+    works without 0003. `seemlessctl agent close --id N` was added to
+    close guest windows.
+  - **Not done:** nothing checked visually (no Screen Recording
+    permission). Results only on battery.
+
+- **`tools update` hang fixed ✅** (2026-12-14; QEMU bug, `patches/qemu/0003`;
+  agent 0.0.14):
+  - **Cause:** a guest write that races a host disconnect makes
+    virtio-console throttle the port with the buffer half sent, and the
+    close then *detached* that buffer (`discard_throttle_data()`) instead of
+    returning it. vioserial's write IRP never completed: the service's
+    writer thread waited forever (host `Hello`s still arrived, no reply
+    left), and after a service restart the old file object stayed open, so
+    the exclusive port said `Access is denied` until a VM reset. QEMU trace
+    at the hang: `flush_buf port 1, in_len 22, out_len -1` →
+    `throttle_port port 1, throttle 1` → `chr_event 4` → no guest output.
+    Details: docs/06 "Tools update hang".
+  - **Fixes:** `patches/qemu/0003-virtio-serial-give-back-throttled-buffer-on-close.patch`
+    (push the buffer back as used, length 0; device reset keeps the
+    detach). Host: `tools update` keeps the connection that got the `Ack`
+    and waits until the old agent stops answering before it believes a
+    Hello (`ToolsUpdateWatch`, 2 Swift tests). With `--force` it used to
+    return on the old agent's Hello about 5 s in, while install.cmd was
+    still running, and the next command connected into the restart. It
+    also asks again after a fresh Hello (`peerRestarted`) during the
+    request. Guest (transport): logs `port I/O still pending 10 s after
+    cancel` instead of waiting silently.
+  - **Before (wp42, `build/prefix` QEMU, old host):** two runs of
+    `tools update --force` loops, both hung at cycle 3:
+    `cycle 1 rc=0 7 s`, `cycle 2 rc=0 7 s`, `cycle 3 rc=1: agent did not
+    answer Hello`. The guest log showed host `Hello`s every 20 s and no
+    reply; `sc stop/start` gave `cannot open the host port: Access is
+    denied. (os error 5)`; only `vm restart` helped.
+  - **After (wp42, patched QEMU from a private prefix, new host, `agent
+    info` every second in parallel):** 8 clean, then cycle 9 failed with
+    "the guest agent restarted" (fixed by the retry above), then
+    `all 30 clean` (5–7 s each) and, with the final 0.0.14 build,
+    `all 10 clean`. The parallel loop: `agent info: 714 ok, 2 failed` (the
+    2 inside restart windows). The trace logged `throttle 1` 24 times
+    during those runs: each of those would have wedged the old QEMU.
+  - `scripts/check.sh` (2026-12-14, after these changes): `All checks
+    passed.` (Swift 356 tests in 78 suites).
+  - **`build/prefix` rebuilt (15:32):** `scripts/build-deps.sh --force qemu`
+    applied 0003 (and the VM-identity session's 0004) in a fresh build dir
+    (the stale one is `build/src/qemu/build.stale-20261214`: its pyvenv
+    pointed at a missing `python3.15`); the three deleted `pc-bios/*.img`
+    were restored with `git checkout`. `scripts/smoke-qemu.sh`: exit 0,
+    firmware to PXE. wp42 on `build/prefix`: `all 10 clean` forced
+    updates, then the Zen bench repro (15 × `agent windows`, 2 s apart;
+    it used to fail at the 4th): `agent windows: 15/15`, agent still
+    answering. The app and release bundle pick it up from `build/prefix`.
+
+- **Q12: agent built with LLVM-MinGW ✅** (2026-12-14; owner decision Q12,
+  docs/10: no Microsoft CRT/SDK in published agents):
+  - **Toolchain:** LLVM-MinGW 20261202 (tag commit `10242c0a`, asset
+    `llvm-mingw-20261202-ucrt-macos-universal.tar.xz`, SHA-256 in
+    `scripts/versions.lock` as an `#@asset` line). `scripts/bootstrap.sh
+    --fetch-llvm-mingw` downloads it, checks the hash and unpacks it into
+    `build/toolchains/` (owner approved the download and `rustup target add
+    aarch64-pc-windows-gnullvm`). `scripts/lib/llvm-mingw.sh` finds it
+    (`LLVM_MINGW_HOME` overrides). THIRD_PARTY.md: build-tool rows and an
+    "In use" row for the runtime linked into the agent.
+  - **Build:** `guest/tools/build-agent.sh` builds
+    `aarch64-pc-windows-gnullvm` by default; `--msvc` keeps cargo-xwin as a
+    local developer path (version rev ends `+msvc`). `.cargo/config.toml`
+    sets `+crt-static` for gnullvm: without it the exe imports
+    `libunwind.dll` (checked). The script now fails if an exe imports a DLL
+    that is not Windows' own. Audit: no C dependencies, no `#[link]`; the
+    `windows`/`windows-sys` crates link through raw-dylib, so every feature
+    builds unchanged. Imports of the gnullvm exes: the MSVC build's system
+    DLLs plus the UCRT API sets (`api-ms-win-crt-*`, part of Windows 10/11).
+    Exes are ~30 % larger (svc 1.0 MB vs 0.83, session 1.48 MB vs 1.21).
+  - **CI:** `check.sh` runs `cargo check --target aarch64-pc-windows-gnullvm`
+    (falls back to msvc if only that target is installed); ci.yml adds the
+    gnullvm target. `cargo check` does not link, so CI needs no LLVM-MinGW.
+  - **Live checks** on 'Windows 11' (build/p2/root), agent 0.0.13
+    `5361c7049c9d+dirty` built with gnullvm: `tools update --force` (7.6 s),
+    `agent hello` (apps.v1, atlas.v1, core.v1, system.v1, windows.v1:
+    the elevated session agent runs), `agent info`, `agent windows`,
+    `agent programs` (47 of 47, `--icons` 47 saved, 0 failed), `agent atlas
+    --seconds 30 --check-pixels` with `s5resize.exe`, A/B with the MSVC
+    build of the same source after a fresh restart:
+    gnullvm 1608 frames, A red 1601 / black 5, B blue 820 / mixed 779 /
+    black 5; MSVC 1485 frames, A red 1479 / mixed 2, B blue 716 / mixed 764
+    / black 3. No slot ever read as the other window's colour. B's "mixed"
+    (one of five points black at the slot's right edge) shows in both
+    builds, so it is the test layout, not the toolchain. The VM was left
+    on the gnullvm build.
+  - **Found:** `tools update` can hang with no Hello (gnullvm → MSVC here,
+    MSVC → MSVC in the Programs view session); the install had worked and
+    `vm restart` brought the agent back at once. Not toolchain-specific:
+    a QEMU bug, fixed later ("`tools update` hang fixed").
+
+- **Minimal VM page and program filters ✅ code, not visually checked**
+  (2026-12-14; owner: "The main view of the VM needs to be cleaned up for
+  a better, minimalist view. Also applications need to be able to be
+  filtered." / "It looks crowded"; docs/05 "Programs view"):
+  - **kit:** `Programs/ProgramFilters.swift`: `GuestProgram.kind` (app or
+    system tool), `ProgramFilter` (Apps default, Desktop Apps, Store Apps,
+    Recently Used, System Tools, All), `ProgramSort` (name, recent),
+    `ProgramUsage` (host-side launches, ≤ 100), `ProgramPreferences` in
+    `vms/<name>/programs.json`, `GuestPrograms.view` and `counts`. 6 tests
+    on the real 47-program list of 'Windows 11': 26 system tools, 21 apps
+    (15 Store, 6 desktop).
+  - **App:** `VMDetailView` is a slim header (name, state dot, Start or
+    Show Display) over the grid. Toolbar: `.searchable` search, filter
+    menu with counts and sort, "…" menu (start options, Zen, display,
+    pause, screenshot, power), Info popover (state, since, started by,
+    quarantine, agent version, hardware/boot/media/snapshot/files),
+    Settings. `ProgramsView`: no card, no chips, no refresh button (reloads
+    when the VM runs and when Zen connects or leaves); 60 px icons without
+    a plate, two-line `.subheadline` names, hover highlight only.
+  - **Not verified:** no before/after screenshots: `screencapture -l`
+    fails ("could not create image from window") and this Mac grants no
+    Screen Recording or Accessibility to the session, so the layout, dark
+    mode and hover were not seen. The app builds; the filter logic is
+    tested in kit. The owner should look at the page once.
+  - **Checks:** `scripts/build-app.sh` builds `build/app/Seemless.app`;
+    `swift test --filter 'ProgramFilterTests|GuestProgramsTests'`:
+    "Test run with 11 tests in 2 suites passed"; `scripts/check.sh`:
+    "Test run with 352 tests in 76 suites passed … All checks passed."
+- **Programs view ✅ installed Windows programs on the VM page, a click
+  opens one as a Zen app** (2026-12-14; owner request: like FineWine's
+  program grid; agent/tools 0.0.13; docs/05 "Programs view", docs/06
+  "Session agent: programs"):
+  - **Agent:** `session/src/programs.rs` (sans-IO filter/ids/launch checks,
+    5 tests + 1 request test in `windows.rs`), `win_programs.rs` (the
+    shell's Apps folder on an STA thread; launch through Explorer's
+    `IShellDispatch2::ShellExecute`, unelevated although the session agent
+    is elevated (D16), fallback `explorer.exe shell:AppsFolder\<id>`). The
+    session agent claims `apps.v1`. `Launch` takes only ids from its latest
+    `AppList`; paths are refused. No new proto messages (`ListApps`,
+    `AppList`, `Launch` existed); comments updated, Swift regenerated.
+  - **kit:** `GuestPrograms` (validation: ≤ 1000, names ≤ 256 bytes without
+    control/bidi characters, keys ≤ 1024 bytes, one per key; search),
+    `GuestProgramIconCache` (`<vm>/program-icons/`, PNGs checked by
+    `AppHostIcon.decode` on write and read), `seemlessctl agent programs
+    [--search] [--icons dir] [--launch key|name]`, launch argument
+    `--open-program <name>`. 6 tests.
+  - **App:** `ProgramsSection` on the VM page (grid of 72 pt rounded icons
+    with names, search, chips for mode / counts / agent, placeholders for
+    stopped, agent off, old tools, loading, errors). It uses Zen's agent
+    connection when one holds the channel, else a short one; a click
+    outside Zen launches, waits for the window, then enters Zen.
+  - **Checks on 'Windows 11' (`build/p2/root`):**
+    ```
+    $ seemlessctl agent programs --root build/p2/root --name "Windows 11" --icons …/icons
+    S c66942804269a448  Calculator  [Microsoft.WindowsCalculator_8wekyb3d8bbwe!App]
+    - 7391101329fe0f11  Command Prompt  [{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe]
+    - 4a8a257689c1b56f  File Explorer  [Microsoft.Windows.Explorer]
+    S f2034575ceeb7285  Microsoft Store  [Microsoft.WindowsStore_8wekyb3d8bbwe!App]
+    S bc87d1ecc9776ce1  Notepad  [Microsoft.WindowsNotepad_8wekyb3d8bbwe!App]
+    S 2df21c44531460f8  Terminal  [Microsoft.WindowsTerminal_8wekyb3d8bbwe!App]
+    … (47 lines)
+    47 of 47 programs in 212 ms
+    icons: 47 saved, 0 failed in 1,852 ms
+    $ seemlessctl agent programs … --launch notepad
+    launched Notepad (Microsoft.WindowsNotepad_8wekyb3d8bbwe!App) in 228 ms
+    $ seemlessctl agent programs … --launch "File Explorer"
+    launched File Explorer (Microsoft.Windows.Explorer) in 447 ms
+    ```
+    Icons looked at (contact sheet of Notepad, Explorer, Calculator,
+    Terminal, cmd, Settings, Store): the real program icons. App:
+    `open -n build/app/Seemless.app --args --root build/p2/root --open
+    "select:Windows 11" --open-program Calculator` → Calculator started,
+    the app entered Zen, `lsappinfo list` shows `calculatorapp.exe`,
+    `notepad.exe` and `explorer.exe` as Seemless child apps.
+    `scripts/check.sh`: `All checks passed.` (Swift 347 tests in 75 suites;
+    Rust session 31.)
+  - **Not verified:** the grid itself was not seen: no Screen Recording /
+    Accessibility for this session (`screencapture -l` failed), so layout,
+    icons in the tiles and a real mouse click are unchecked; the app's
+    NSLog lines did not appear in `log show`. Which launch method the agent
+    used (Shell vs Explorer fallback) and the launched programs' integrity
+    level were not read from the guest log. A click while already in Zen
+    (launch over Zen's connection) was not driven.
+  - **`tools update` hang again:** 0.0.12 → 0.0.13 in place never got the
+    new agent's Hello (180 s, then 10 min more); a `vm restart` (hard reset)
+    brought up 0.0.13 at once. Same symptom as the 0.0.12 entry's
+    "after `tools update`" hang. Cause found later: a QEMU bug, fixed by
+    `patches/qemu/0003` ("`tools update` hang fixed").
 
 - **D17 for the app shell and kit ✅ no environment switches** (2026-12-14;
   owner decision D17 in docs/01). No environment read is left in `app/`
@@ -146,7 +575,15 @@ Updated: 2026-12-14 (D17 for the app shell and kit: no `SEEMLESS_*` environment 
       `session agent unelevated: elevation turned off (ElevateSession = 0)`.
     - Normal windows with the elevated agent: `agent activate` 5/3/2
       (87/25/17 ms), `agent deactivate`, window feed and hit test fine.
-    - IDLE_RESULT
+    - Idle: after a guest restart into 0.0.12, `seemlessctl agent info`
+      every 5 min with nothing else using the VM (Zen, hosts and the app
+      closed): 10:12–11:02 local, 11 of 11 answered (`agent:
+      seemless-agent-svc 0.0.12`). 50 min observed; the poll ran on to
+      11:15, when the VM was handed to the Programs-view session, but its
+      last two results were lost with this session's scratch folder. That
+      covers the old display-off (5 min), sleep (15 min) and disk (20 min)
+      timers, not the 6.5 h of the report; the night before (0.0.10, display
+      turning off) already showed both processes answering for 8.5 h.
     - `scripts/check.sh` (2026-12-14, after all changes): `All checks passed.`
       Swift 301 tests in 67 suites; Rust svc 33 (power 5, launch 5 new),
       windows-model 26 + 8; Windows target check passes.
@@ -191,10 +628,26 @@ Updated: 2026-12-14 (D17 for the app shell and kit: no `SEEMLESS_*` environment 
     the start; `seemlessctl drivers fetch` gave files identical to S2's.
     The screen was not visually checked (no screen permission in that
     session).
-  - **Open:** UTM's zip has only `viogpu3d`. NetKVM and vioserial (network,
-    agent channel) still come only from a developer's `build/guest-drivers`;
-    a release has neither until their source is decided (UTM's guest tools
-    ISO carries them).
+  - **NetKVM + vioserial (owner, 2026-12-14: "Download, like Q13"; the RPM
+    over the ISO):** `GuestDriverRelease.virtioWin` = Fedora's virtio-win
+    0.1.302-1 RPM (297,008,245 bytes, SHA-256 `2f58eea0…` taken from the
+    download, Fedora's MD5 matched; `virtio-win` in versions.lock). Its
+    files are hard links, so the whole `drivers/` tree is unpacked in
+    scratch (`/usr/bin/tar`, ~840 MB, 10 s) and only
+    `by-driver/{NetKVM,vioserial}/w11/ARM64` (no `.pdb`) plus the BSD-3
+    licence are kept (11 MB). Catalogs Microsoft-signed. One record per
+    release (`.release-virtio-win`). `GuestDriverRelease.all` downloads in
+    order; the welcome flow has a second line ("Network and Seemless agent
+    drivers") with its own progress/error; `drivers status` lists both;
+    `drivers fetch --release`; `--virtio-drivers-url` / Settings ▸ Developer
+    for local tests. A store holding only NetKVM/vioserial is still used.
+    7 more tests (RPM-shaped cpio fixture with hard links); a local run on
+    the real RPM and an app first run from a clean root in a bundle copy
+    outside the repo installed both; offline gives the clear error.
+    `check.sh`: "Test run with 352 tests in 76 suites passed", "All checks
+    passed." From Fedora (owner's OK): the app's first run from a clean root
+    in a bundle copy fetched both releases (virtio-win in 51 s), verified
+    and installed them; folders identical to the local-copy install.
 
 - **WP5.4 ◐ Tier 1: per-window pixels through the atlas: built and checked;
   one acceptance step needs the owner** (2026-12-13/14; guest tools 0.0.10;
@@ -375,7 +828,8 @@ Updated: 2026-12-14 (D17 for the app shell and kit: no `SEEMLESS_*` environment 
       port. The new instance logged `cannot open the host port: Access is
       denied. (os error 5) (retrying)` and never served the host. A service
       restart didn't help; a guest reboot did. The 0.0.7 → 0.0.8 update
-      afterwards was clean.
+      afterwards was clean. (Cause: a QEMU bug, fixed 2026-12-14 by
+      `patches/qemu/0003`; "`tools update` hang fixed".)
 - **S5 ✅ atlas feasibility, with a changed design** (2026-12-13;
   `docs/spikes/S5-atlas.md`, code `spikes/S5-atlas/`, D5 now Decided):
   - VM "Windows 11" (`build/p2/root`, viogpu3d v0.6). WGC works on the
@@ -477,7 +931,8 @@ Updated: 2026-12-14 (D17 for the app shell and kit: no `SEEMLESS_*` environment 
     is a full layout. The relay's `AtlasLayout` replays the newest one to a
     late host after the window snapshot. Hosts apply frames but never hold
     the atlas lease (`SetAtlas`, the main app's job). Still open: ask 3
-    (pixels when a window's spot moves) and ask 8 (draw only what changed).
+    (pixels when a window's spot moves) and ask 8 (draw only what changed);
+    both since done (WP5.4 agent 0.0.10; Zen bench entry above).
   - **Default since 2026-12-14** (owner: "This should be default
     behavior"); per VM it can be turned off in the VM menu ▸ "Show Programs as Separate Mac Apps"
     (`DisplayPreferences.zenAppHosts` in `display.json`, on when missing, read when Zen starts; kit tests in
@@ -1149,6 +1604,11 @@ Updated: 2026-12-14 (D17 for the app shell and kit: no `SEEMLESS_*` environment 
 
 ## Not done
 
+- **Resolved: `tools update` sometimes never sees the new agent's Hello**
+  (seen three times on 2026-12-14). A QEMU virtio-serial bug, fixed by
+  `patches/qemu/0003` (Done: "`tools update` hang fixed"); `build/prefix`
+  rebuilt with it.
+
 - **Resolved: Windows VMs with the 3D driver stopped booting** (`admfix`,
   `wp31`). Cause found in S6b (`docs/spikes/S6b-hibernate-resume-crash.md`):
   Fast Startup turns every shutdown into a hibernate. The resume with
@@ -1217,6 +1677,206 @@ Updated: 2026-12-14 (D17 for the app shell and kit: no `SEEMLESS_*` environment 
 
 ## Next
 
+- **WP6.9 FineWine runner: decided, contract pinned, ready to build in two
+  parallel tracks** (2026-12-14, own session; `docs/spikes/finewine-runner.md`;
+  D18 Decided except the guest launch mechanism, which stays Provisional).
+  - **Findings (FineWine `75e5513`, read only):** a prefix records its
+    runner as `finewine.json` `runtimeID`; runtimes are Wine builds with a
+    `runtime.json` (format 2) whose checks need a wineserver and `lib/wine`;
+    launch runs `wine <C:\path> args` and first requires the exe inside
+    `drive_c`; no plugin API or CLI, only `finewine://launch|show`; process
+    tracking by pid + `.finewine-alive`/`WINEPREFIX`; the Steam tool uses
+    only runtimes with the Steam bridge. FineWine is GPL-3.0.
+  - **Design:** FineWine gains `kind: runner` (format 3, FineWine-repo
+    work); it execs `seemless-finewine-runner` per launch; the runner talks
+    to the app's broker over a per-user socket; the broker starts the VM in
+    Zen and launches via new agent `process.v1` (unelevated via Explorer as
+    parent, job object, exit code, output, terminate). Programs are installed
+    in the guest; several prefixes may share a VM; nothing registered with
+    Steam; no environment variables (D17).
+  - **Owner decisions (2026-12-14, note §3):** Q1 "Yes, in parallel"
+    (FineWine's format 3 `kind: runner` built in its repo alongside);
+    Q2 programs installed in the VM; Q3 shared VMs allowed; Q4–Q9 as
+    recommended (graceful end, forced after 10 s; Zen with per-app hosts;
+    env vars dropped with a log note; auto-start, leave running; Settings
+    toggle off by default + `seemlessctl finewine install-runner`, never
+    Steam; no VM ids yet).
+  - **Contract v1 pinned** (note §2A): format 3 schema, `runnerTarget` and
+    `runnerKey`, argv rules, commands and JSON, exit statuses (program code,
+    0 with unknown code, 125/126/127, 137/143), result file, signals;
+    Seemless contract test `FineWineRunnerContractTests` with fixtures.
+  - **Joint check, headless part ✅ (2026-12-14, owner "Yes, run it").**
+    FineWine branch `claude/ecstatic-morse-5aded9` (uncommitted worktree)
+    built with `BUNDLE_RUNTIME=0 SKIP_TESTS=1 scripts/build-app.sh`; its GUI
+    build was **not launched** (it shares the installed app's bundle id,
+    preferences and `finewine://` handler). Instead FineWine's opt-in
+    `RunnerLiveTests` ran its real `PrefixService` and process runner in a
+    throwaway data folder (`FINEWINE_LIVE_DATA`), against the bundled runner
+    through a two-line wrapper adding only the Seemless test option `--root
+    build/p2/root` (without it the runner uses the default storage root,
+    which has no 'Windows 11'). 'Windows 11' stopped at the start:
+    ```
+    seemlessctl finewine install-runner --finewine-root <tmp>/Support → registered …/Runtimes/seemless/runtime.json
+    live runner: targets ["Windows 11 (stopped)"]
+    live runner: programs ["Calculator […]", …, "Notepad [Microsoft.WindowsNotepad_8wekyb3d8bbwe!App]", …] (21)
+    live runner [Exit Seven]: seemless: exit 7 (0x00000007)
+    live runner [Exit Seven]: status 7, FineWine: the program exited with 7 (0x00000007)
+      result.json {"exitCode":7,"exitCodeHex":"0x00000007","status":"exited",…}
+      FineWine launch log: "FineWine: started through the runner …" / "seemless: started c:\windows\system32\cmd.exe …" / "seemless: exit 7 (0x00000007)" / "FineWine: the program exited with 7 (0x00000007)"
+    live runner [Long Wait]: seemless: ending the program (signal 15) / seemless: terminated
+    live runner [Long Wait]: status 137, FineWine: the program was ended   (Force Shut Down; Force shut down.log {"stopped":1})
+    guest: tasklist /FI "IMAGENAME eq PING.EXE" → No tasks are running
+    Executed 1 test, with 0 failures in 34.769 s   (VM booted 21:18:48, first launch 21:19:07)
+    Notepad (same runner, FineWine argv): lsappinfo "notepad.exe" (in front); `running` lists it;
+      closed in the guest → seemless: exit 0, result exitCode 0, Mac host app gone
+    Steam compatibilitytools.d: identical listing and checksums before and after
+    uninstall-runner (--force: the test prefix still named it) → Not registered
+    ```
+    **Not done, needs the owner:** FineWine's GUI (picker, prefix
+    "running" state, status window; launching the build touches the
+    installed app's preferences and URL handler), screenshots (macOS
+    Screen Recording/Accessibility not granted to Claude here; nothing seen
+    by eye), Notepad through FineWine's own launch path (the live test has no
+    Notepad step; Notepad ran through the same runner with FineWine's argv),
+    closing Notepad by a click, two prefixes at once. Force Shut Down gave
+    137, not 143: a console program has no window to close.
+  - **Track S done** (2026-12-14, see Done; agent 0.0.17). **Left of** the
+    joint check (note §4) with FineWine's build: Settings ▸ General ▸
+    FineWine on, a prefix with target 'Windows 11', Notepad from a stopped
+    VM, exit 0 and 7, Force Shut Down, two prefixes at once, Steam's list
+    unchanged. Track F can switch its stub to Seemless's fixtures
+    (`kit/Tests/SeemlessKitTests/Fixtures/finewine-runner-v1/`).
+  - **Track F built** (reported 2026-12-14 by the FineWine-side session;
+    uncommitted in FineWine worktree `ecstatic-morse-5aded9`, not checked
+    from here): format 3 `kind: runner` against §2A with no contract
+    change; a bash stub runner (`FakeRunner.swift`) exits with every §2A.5
+    status; 573 FineWine tests pass. Left: switch the stub to Seemless's
+    §2A.8 fixtures once Track S adds them; FineWine has `check` and
+    `running` but doesn't call them yet. Joint check waits on Track S.
+
+- **WP7.10e ◐ (own session, 2026-12-14): pipeline cache; Metal 4 gap
+  profiled.** Note: `docs/spikes/WP7.6-d3d12-metal4.md` §12.
+  - **Pipeline cache** (`patches/dxmt-d3d12/0006`): in memory, for the
+    process. It holds compiled shader functions (airconv and Apple's
+    converter, keyed by bytecode + root signature + the state the compile
+    depends on), pixel-shader reflections, and whole render and compute
+    pipeline states. Fixed on the way: an exit-time crash from the cache's
+    static destructor (the cache is now never destroyed).
+  - **Checks:**
+    - host ladder, Metal 4 and Metal 3: rung 3 `af00704d`, `sm66 … 0
+      wrong`, `PASSED (0 failures)`;
+    - D3D11 181/181, identical to shipping;
+    - front-end test `PASSED`.
+  - **Bench** (before = the app's stack 0001–0005, frames identical):
+    - host `pso_create_repeat` 0.39/0.54 → 0.004/0.006 ms (−99%),
+      `pso_create_variant` −91/−94%, the rest unchanged;
+    - guest PSO numbers unchanged (Triton defers guest PSO creation); the
+      other guest changes are within shared-machine spreads.
+    - Reports: `docs/bench/2026-12-14-{host,guest}-dxmt-wp710e.json`.
+  - **Metal 4 gap, profiled:**
+    - Apple's converter (DXIL) pipelines are at Metal 3 parity;
+    - airconv (DXBC) pipelines are about +40% on the 10k-draw batch, from
+      AGX re-emitting fragment arguments per draw (configurable vs fixed
+      argument layout);
+    - ruled out: table size, plain vs argument-buffer root binding,
+      constant vs device address space, vertex rebinds.
+  - **Async PSOs:** D3D12 has no such API. Creation is thread-safe and
+    cached. `ID3D12PipelineLibrary` and a persistent on-disk cache are
+    follow-ups (the disk cache needs an app-passed per-VM cache folder, D17).
+  - **Tiled tier 2:** not built on the host. DXMT has no reserved
+    resources; Triton's guest shim reports tier 2 with committed backing.
+    It remains WP7.10e's remainder.
+  - The app's stack picks up 0006 at its next `build-deps.sh --force
+    dxmt`. Not rebuilt now: another session's VM is running from
+    `build/prefix`.
+  - `scripts/check.sh` (with `DEVELOPER_DIR` set to Xcode): "All checks
+    passed." (377 Swift tests, 142 Rust).
+- **App stack → DXMT's D3D12, Apple's converter bundled ✅ (own session,
+  2026-12-14; coordinator's option (a)).** Note: `docs/spikes/WP7.6-d3d12-metal4.md` §11.
+  - **Stack:** `build-deps.sh dxmt` builds the umbrella from the pin + the
+    whole `patches/dxmt-d3d12/` series + generated D3D12 headers, against
+    Apple's converter header. `build/prefix` was rebuilt
+    (`--force dxmt virgl`) in an arranged window with every VM stopped.
+  - **Setting:** per-VM "Direct3D 12" (`VMConfig.d3d12Implementation`):
+    DXMT by default, vkd3d-proton as the fallback. It is in VM Settings,
+    `vm set --d3d12` and `vm show`. QEMU gets the umbrella for D3D11 and
+    DXGI either way. 1 new kit test.
+  - **Release:**
+    - `bundle_stack.py` copies Apple's dylib verbatim (pinned SHA-256);
+    - `audit-bundle.sh` exempts only that hash and only while it is
+      Apple-signed;
+    - `sign-app.sh` keeps Apple's signature;
+    - THIRD_PARTY has a shipped row with Apple's `LICENSE.txt` and
+      `Acknowledgements.rtf`;
+    - docs/release.md notes the 60 MB cost, with Q15 (thinning) open for
+      the owner.
+  - **Checks on `build/prefix`:**
+    - D3D11 `[SUMMARY] passed=181 failed=0`, identical to shipping;
+    - host ladder: DXMT SM 6.6, rung 3 `af00704d`, `sm66 … 0 wrong`,
+      `PASSED`; the vkd3d-proton fallback `PASSED`;
+    - guest ladder with the app's defaults: `loaded D3D12 library:
+      …/build/prefix/lib/libdxmt-native.dylib`, `highest 0x66`, rung 3 DXIL
+      `0xaf00704d = host reference`, `sm66 … = expected`,
+      `PASSED (0 failures)`.
+  - **Package:** `package-release.sh` gives `bundled Apple's
+    libmetalirconverter.dylib unmodified (pinned SHA-256)` and
+    `audit: 29 Mach-O files, 0 problems, 0 warnings`; dmg 61 MB. In the
+    bundle the dylib keeps its hash and Apple's signature, and the bundled
+    DXMT loads it from `Contents/Frameworks` (sm66 passes).
+  - **Bench** (vkd3d-proton → DXMT on the app's stack, frames identical):
+    - host recording 3–4× cheaper, DXIL batch −19%, device creation −87%;
+    - host DXBC batch +11% and frame interval +10% (Metal 4's per-draw
+      cost, WP7.10e);
+    - host PSO creation slower (WP7.10e);
+    - guest device creation 9× faster, DXIL batch −13%.
+    - Reports: `docs/bench/2026-12-14-{host,guest}-app-stack-dxmt.json`.
+  - `scripts/check.sh` (with `DEVELOPER_DIR` set to Xcode): "All checks
+    passed." (353 Swift tests, 132 Rust).
+  - **Not done:** not seen on screen.
+- **WP7.10b part 2 ✅ except bundling (own session, 2026-12-14): DXIL through
+  Apple's Metal Shader Converter, SM 6.6.** Note: `docs/spikes/WP7.6-d3d12-metal4.md` §10.
+  - **Patch:** `patches/dxmt-d3d12/0005`.
+    - **Wrapper:** `d3d12_msc` (dlsym'd C API, header at build time only).
+    - **PSOs:** VS+PS and compute through the converter.
+    - **Binding:** root arguments at buffer 2 (the same slot layout),
+      shadow descriptor heaps in the converter's 24-byte format, Metal
+      vertex fetch with dynamic strides (new winemetal pipeline field +
+      command, in both encoders), draw parameters at buffers 4/5.
+    - **Caps:** SM 6.6 and native 16-bit when the converter is loaded;
+      airconv at SM 6.1 otherwise.
+  - **Host** (`d3d12hosttest`, Metal 4 and Metal 3, validation on):
+    `DXIL front end: Metal Shader Converter (/usr/local/lib/libmetalirconverter.dylib)`,
+    `highest shader model 6.6`, rung 3 DXIL `af00704d`, `sm66: cs_6_6
+    pack_u8 over uint16_t4 via a descriptor table: 04030201 40302010 fcfdfeff
+    00ff00ff, 0 wrong`, `PASSED (0 failures)`.
+    - D3D11 181/181, identical to shipping.
+    - `test-shader-frontend.sh` `PASSED`.
+  - **Guest** (wp75): `SHADER_MODELS: 8 models (highest 0x66, dxil=1)`,
+    rung 3 DXIL `0xaf00704d = host reference`, `sm66: … = expected`,
+    `PASSED (0 failures)`.
+  - **Bench** (before = 0001–0004; frames identical; another session's VM
+    ran alongside):
+    - host DXIL batch −7%;
+    - DXIL PSO creation +24–46% (converter per PSO, no cache yet: WP7.10e);
+    - guest DXIL the same; guest DXBC batch +15% with a 19% spread (DXBC
+      paths unchanged: noise, recheck on a quiet Mac).
+    - Reports: `docs/bench/2026-12-14-{host,guest}-dxmt-wp710b-msc.json`.
+  - **Records:**
+    - `versions.lock` pins metal-shader-converter 4.0.4 + the dylib's
+      SHA-256;
+    - THIRD_PARTY "In use" row;
+    - docs/10 Q14 ("Bundle it");
+    - `build-dxmt-d3d12.sh` reports which converter header it built
+      against.
+  - `scripts/check.sh` (with `DEVELOPER_DIR` set to Xcode): "All checks
+    passed." (352 Swift tests, 132 Rust).
+  - **Not done:**
+    - bundling: the shipped row and `package-release.sh`, which wait for
+      the app's stack to ship DXMT's D3D12 (asked the coordinator);
+    - textures and samplers through converter-compiled shaders are untested;
+    - typed views past element 255, UAV counters, dual-source blending and
+      GS/tessellation stay unwired or on airconv;
+    - not seen on screen.
 - **WP7.10d ✅ (own session, 2026-12-14): Metal 4 submission for
   DXMT's D3D12.** Note: `docs/spikes/WP7.6-d3d12-metal4.md` §9.
   - **Patch:** `patches/dxmt-d3d12/0003` (`src/nativemetal/dxmt_mtl4.{h,m}`):
@@ -1611,11 +2271,15 @@ Open questions come last.
 
 ## Needs the owner's input
 
+- FineWine runner Q1–Q9 answered 2026-12-14 (`docs/spikes/finewine-runner.md`
+  §3): built in parallel, programs in the VM, shared VMs, the rest as
+  recommended.
 - Q8, Q11, Q12 and Q13 answered 2026-12-14 (`10-risks-licensing.md`):
   Pro; "Seemless"; published agent built with LLVM-MinGW (`gnullvm`);
   the app downloads UTM's signed Neptune drivers (built and checked
   against GitHub 2026-12-14). Where releases
-  get NetKVM and vioserial is not decided.
+  get NetKVM and vioserial: decided 2026-12-14 (downloaded from Fedora's
+  virtio-win, built and checked against Fedora 2026-12-14).
 - The self-signed release identity (`scripts/release/make-signing-cert.sh`,
   P1).
 
@@ -1684,4 +2348,19 @@ Open questions come last.
 | 2026-12-14 | WP7.10b (part 1) | DXMT umbrella runs D3D12 in guest wp75 through patched Neptune, DXIL claimed from the library's export (min SM 6.1 bisected, airconv honest at 6.1), no overrides; fixes: wave caps, no aborts on guest calls, PSOs without input layout; converter loader with airconv fallback + tests; guest bench frames = host, device 41 vs 106 ms (vkd3d), batch 16–39% faster; host unchanged; check.sh green. Part 2 waits for the owner's converter install |
 | 2026-12-14 | WP7.10b | Owner installed Apple's Metal Shader Converter 4.0.4 (`/usr/local/lib/libmetalirconverter.dylib`) and decided to **bundle** it in Seemless.app next to `libdxmt-native.dylib` (owner: "Bundle it"); packaging and THIRD_PARTY row are WP7.10b part 2 |
 | 2026-12-14 | WP7.10d | Metal 4 submission for DXMT's D3D12 (patch 0003): ladder passes host + guest, validation clean; slower than Metal 3 on 10k-draw lists (+6%/+39% DXIL/DXBC host); owner: Metal 4 is the default, Metal 3 is the per-VM setting "Direct3D 12 submission" (app, `vm set --d3d12-submission`; no environment switches); one kernel panic from a reverted residency-set experiment (note §9); check.sh green; owner D17, no environment switches: Metal 4/3 is the per-VM setting "Direct3D 12 submission" (app picker, `vm set`), QEMU/bench host drop inherited renderer variables, DXMT overrides removed (patch 0004), bench `--env` → typed options; check.sh green (309 Swift, 121 Rust) |
+| 2026-12-14 | WP7.10b (part 2) | DXIL through Apple's Metal Shader Converter 4.0.4 (patch 0005): SM 6.6 + 16-bit, shadow descriptor heaps, vertex fetch, compute; host + guest ladder and new sm66 compute check pass; host DXIL batch −7%, DXIL PSO creation +24–46% (no cache yet); pin + THIRD_PARTY in-use row + docs/10 Q14; bundling waits for DXMT D3D12 in the app's stack; check.sh green |
+| 2026-12-14 | App stack | DXMT umbrella built by `build-deps.sh dxmt` is the app's D3D12 (per-VM fallback vkd3d-proton); `build/prefix` rebuilt (dxmt + virgl) in an arranged window; Apple's converter bundled unmodified (pinned hash, audit exception, Apple signature kept); D3D11 181/181, ladder + sm66 pass on host and guest; package audit 0 problems; check.sh green |
+| 2026-12-14 | WP7.10e (part) | In-memory D3D12 pipeline cache (patch 0006): host PSO repeat −99%, variant −91–94%, rest unchanged; Metal 4 gap profiled (DXIL at parity, DXBC/airconv fragment argument emission); tiled tier 2 and persistent cache left; check.sh green |
 | 2026-12-14 | D17 (Zen) | Zen/app-host environment switches → settings: per-VM `zenAtlas` + Zen scale from display scaling (`display.json`, VM menu, `seemlessctl zen`), app-wide `developer.json` (Settings ▸ Developer, `seemlessctl developer`: stats, mock-agent socket, test script, host minimise test); hosts get them in `AppHostLaunch`; 8 kit tests; UI not visually checked |
+| 2026-12-14 | Owner decisions | (1) Releases download virtio-win's signed NetKVM + vioserial on first run (pinned, SHA-256, like Q13); (2) Q7: Microsoft runtimes (WebView2, VC++, DirectX) downloaded in the guest during setup; (3) Q9: no App Sandbox for now; (4) keep Metal 4 the default, profile its 10k-draw gap in WP7.10e; (5) build `seemlessctl bench zen`, then draw only changed windows with before/after; (6) signing flags on build-app.sh/package-release.sh, variables kept |
+| 2026-12-14 | Tooling | Signing flags (owner: add flags, keep variables): `build-app.sh --sign-identity/--keychain`, `package-release.sh --sign-identity/--keychain/--notary-profile`, `make-signing-cert.sh --keychain`; flags win over the variables; release.md and CLAUDE.md updated |
+| 2026-12-14 | Q13 (virtio-win) | Releases also download Fedora's virtio-win 0.1.302-1 RPM (283 MB, pinned SHA-256) and keep only w11/ARM64 NetKVM + vioserial; per-release records and welcome lines; `drivers status/fetch --release`; `--virtio-drivers-url`; 7 tests with an RPM-shaped fixture; clean-root app run against a local copy. Real download from Fedora checked with the owner's OK (51 s, verified, installed) |
+| 2026-12-14 | Q12 (agent toolchain) | Published agent built with LLVM-MinGW 20261202 (`aarch64-pc-windows-gnullvm`, pinned + SHA-256, `bootstrap.sh --fetch-llvm-mingw`); `build-agent.sh --msvc` keeps cargo-xwin locally; import check in the script; live checks on 'Windows 11' (info, windows, programs + icons, atlas pixel A/B) match the MSVC build; check.sh green |
+| 2026-12-14 | Tools update hang | Cause: QEMU virtio-serial detached a throttled port's half-sent buffer on close, so the guest's write IRP never completed (agent silent, then "Access is denied" on the port until a VM reset). `patches/qemu/0003` returns it; host `tools update` waits for the old agent to stop (`ToolsUpdateWatch`) and retries a fresh Hello; agent logs a stuck write. wp42: old stack hung at cycle 3 (twice); patched: 30/30 + 10/10 forced updates with `agent info` hammering. `build/prefix` rebuilt with 0003 (smoke OK; wp42 10/10 updates, 15/15 `agent windows`) |
+| 2026-12-14 | Zen bench | `seemlessctl bench zen` (one Zen session per run, `--zen-bench-out` samples, `ps` CPU incl. WindowServer, `zenbench.exe`), 15 kit tests; Zen draws only windows whose crop changed (GPU compare against the last presented crop): presents −60 % (w1) / −89 % (w4, 1 live), Seemless CPU −24 % (w4l1), WindowServer within noise (interleaved 3+3 runs); baselines `docs/bench/2026-12-14-zen-*`; agent goes silent after ~3 windows.v1 clients without QEMU 0003 |
+| 2026-12-14 | Q7 (runtimes) | Agent 0.0.14 service downloads WebView2, VC++ ARM64/x64 and DirectX from Microsoft's URLs in the guest (HTTPS, Microsoft hosts only, Authenticode `O=Microsoft Corporation`, offline retry from 2 min), reports `GuestInfo.runtimes` (host-validated); wp42: offline retry seen, DirectX downloaded and installed on ARM64; docs/06, docs/10 updated |
+| 2026-12-14 | System sounds | Windows' own sounds off by default (agent 0.0.16, per-VM setting, recipes); checked on 'Windows 11' via registry dumps and captured audio, not by ear; check.sh passes |
+| 2026-12-14 | FineWine runner (design) | FineWine source and install read (no changes): runner is per-prefix `runtimeID`, runtime format is Wine-only, launch needs the exe in `drive_c`, Steam uses only bridge runtimes, GPL-3.0. Design `docs/spikes/finewine-runner.md`: FineWine `kind: runner` contract, `seemless-finewine-runner` + app broker, agent `process.v1`, install-in-guest; D18 Provisional, WP6.9 proposed, owner Q1–Q9. No code, no probe |
+| 2026-12-14 | FineWine runner (decisions) | Owner answered Q1–Q9 (Q1 "Yes, in parallel", Q2 install in VM, Q3 shared VMs, Q4–Q9 as recommended); note §3 records them; runner contract v1 pinned (§2A: format 3 schema, prefix/program fields, argv, commands, exit statuses, result file, signals, contract test); D18 Decided except the unelevated guest launch (Provisional); WP6.9 split into Track S (Seemless) and Track F (FineWine) in parallel. No code |
+| 2026-12-14 | WP6.9 Track S | Agent 0.0.17 `process.v1` (unelevated via Explorer as parent, proven; DACL/label and packaged-app fixes found on the VM), kit `GuestProcesses` + `FineWine/`, `seemless-finewine-runner` in the bundle, `seemlessctl agent launch`, `finewine install-runner|uninstall-runner|status|broker`, app broker and Settings ▸ General ▸ FineWine; contract test with fixtures; on 'Windows 11' exit 7, Notepad as its own Mac app, close → 0, SIGTERM → 143; D18 Decided in full; check.sh passes; nothing checked by eye |
+| 2026-12-14 | WP6.9 joint check (headless) | FineWine branch built; its `RunnerLiveTests` (real PrefixService, throwaway data) against the bundled runner on 'Windows 11' from stopped: targets, 21 programs, exit 7 (result + FineWine log), Force Shut Down → 137 and nothing left in the guest; Notepad via the runner as its own Mac app, closed → 0; Steam tools unchanged; runner unregistered, VM stopped. FineWine GUI not launched (shares installed app's prefs/URL handler), no screenshots (no Screen Recording permission) |

@@ -1,0 +1,242 @@
+{
+ "comment": "FineWine runner contract v1 (docs/spikes/finewine-runner.md §2A). Each case runs the runner with argv (after the command, {prefix} and {result} are replaced), a poisoned environment, stdin /dev/null and the prefix as cwd. The VM agent is proto/mock/process.json. signal: send it to the runner once 'started' has been seen (a progress line or the result file's pid).",
+ "cases": [
+  {
+   "name": "exit code 7",
+   "argv": [
+    "launch",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--path",
+    "C:\\Windows\\System32\\cmd.exe",
+    "--arg",
+    "/c",
+    "--arg",
+    "exit 7",
+    "--result",
+    "{result}"
+   ],
+   "status": 7,
+   "final": "seemless: exit 7 (0x00000007)",
+   "result": {
+    "status": "exited",
+    "exitCode": 7,
+    "exitCodeHex": "0x00000007"
+   },
+   "stdout": "seven"
+  },
+  {
+   "name": "exit code above 255",
+   "argv": [
+    "launch",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--path",
+    "C:\\Tests\\crash.exe",
+    "--result",
+    "{result}"
+   ],
+   "status": 5,
+   "final": "seemless: exit 3221225477 (0xC0000005)",
+   "result": {
+    "status": "exited",
+    "exitCode": 3221225477,
+    "exitCodeHex": "0xC0000005"
+   }
+  },
+  {
+   "name": "stderr without a newline still ends with the final line",
+   "argv": [
+    "launch",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--path",
+    "C:\\Tests\\partial.exe",
+    "--result",
+    "{result}"
+   ],
+   "status": 1,
+   "final": "seemless: exit 1 (0x00000001)",
+   "result": {
+    "status": "exited",
+    "exitCode": 1
+   }
+  },
+  {
+   "name": "guest refused",
+   "argv": [
+    "launch",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--path",
+    "C:\\Tests\\denied.exe",
+    "--result",
+    "{result}"
+   ],
+   "status": 126,
+   "finalPrefix": "seemless: failed refused:",
+   "result": {
+    "status": "failed",
+    "failure": "refused"
+   }
+  },
+  {
+   "name": "agent lost",
+   "argv": [
+    "launch",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--path",
+    "C:\\Tests\\lost.exe",
+    "--result",
+    "{result}"
+   ],
+   "status": 125,
+   "finalPrefix": "seemless: failed vm:",
+   "result": {
+    "status": "failed",
+    "failure": "vm"
+   }
+  },
+  {
+   "name": "unknown target",
+   "argv": [
+    "launch",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "No Such VM",
+    "--path",
+    "C:\\Tests\\ok.exe",
+    "--result",
+    "{result}"
+   ],
+   "status": 125,
+   "finalPrefix": "seemless: failed vm:",
+   "result": {
+    "status": "failed",
+    "failure": "vm"
+   }
+  },
+  {
+   "name": "SIGTERM ends it gracefully",
+   "argv": [
+    "launch",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--path",
+    "C:\\Tests\\forever.exe",
+    "--result",
+    "{result}"
+   ],
+   "signal": "TERM",
+   "status": 143,
+   "final": "seemless: terminated",
+   "result": {
+    "status": "terminated"
+   }
+  },
+  {
+   "name": "graceful end forced after the grace",
+   "argv": [
+    "launch",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--path",
+    "C:\\Tests\\stubborn.exe",
+    "--result",
+    "{result}"
+   ],
+   "signal": "TERM",
+   "status": 137,
+   "final": "seemless: terminated",
+   "result": {
+    "status": "terminated"
+   }
+  },
+  {
+   "name": "relative path is a usage error",
+   "argv": [
+    "launch",
+    "--prefix",
+    "{prefix}",
+    "--target",
+    "Windows 11",
+    "--path",
+    "ok.exe",
+    "--result",
+    "{result}"
+   ],
+   "status": 127,
+   "finalPrefix": "seemless: failed usage:",
+   "result": {
+    "status": "failed",
+    "failure": "usage"
+   }
+  },
+  {
+   "name": "= is not an option form",
+   "argv": [
+    "launch",
+    "--prefix={prefix}"
+   ],
+   "status": 127,
+   "finalPrefix": "seemless: failed usage:"
+  },
+  {
+   "name": "unknown command",
+   "argv": [
+    "frobnicate"
+   ],
+   "status": 127,
+   "finalPrefix": "seemless: failed usage:"
+  },
+  {
+   "name": "hello",
+   "argv": [
+    "hello"
+   ],
+   "status": 0,
+   "json": {
+    "protocol": 1,
+    "runner": "seemless"
+   }
+  },
+  {
+   "name": "targets",
+   "argv": [
+    "targets"
+   ],
+   "status": 0,
+   "jsonKeys": [
+    "targets"
+   ]
+  },
+  {
+   "name": "running with none",
+   "argv": [
+    "running",
+    "--prefix",
+    "{prefix}"
+   ],
+   "status": 0,
+   "jsonKeys": [
+    "running"
+   ]
+  }
+ ]
+}

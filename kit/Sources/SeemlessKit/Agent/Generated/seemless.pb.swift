@@ -288,6 +288,55 @@ public nonisolated enum Seemless_V1_WindowField: SwiftProtobuf.Enum, Swift.CaseI
 
 }
 
+public nonisolated enum Seemless_V1_NotificationAccess: SwiftProtobuf.Enum, Swift.CaseIterable {
+  public typealias RawValue = Int
+  case unspecified // = 0
+
+  /// Windows lets the agent read notifications.
+  case allowed // = 1
+
+  /// The user (or policy) denied notification access ("Let apps access your
+  /// notifications" in Windows' privacy settings).
+  case denied // = 2
+
+  /// The listener is not available (old Windows, or it failed): see detail.
+  case unavailable // = 3
+  case UNRECOGNIZED(Int)
+
+  public init() {
+    self = .unspecified
+  }
+
+  public init?(rawValue: Int) {
+    switch rawValue {
+    case 0: self = .unspecified
+    case 1: self = .allowed
+    case 2: self = .denied
+    case 3: self = .unavailable
+    default: self = .UNRECOGNIZED(rawValue)
+    }
+  }
+
+  public var rawValue: Int {
+    switch self {
+    case .unspecified: return 0
+    case .allowed: return 1
+    case .denied: return 2
+    case .unavailable: return 3
+    case .UNRECOGNIZED(let i): return i
+    }
+  }
+
+  // The compiler won't synthesize support with the UNRECOGNIZED case.
+  public static let allCases: [Seemless_V1_NotificationAccess] = [
+    .unspecified,
+    .allowed,
+    .denied,
+    .unavailable,
+  ]
+
+}
+
 public nonisolated enum Seemless_V1_DataFormat: SwiftProtobuf.Enum, Swift.CaseIterable {
   public typealias RawValue = Int
   case unspecified // = 0
@@ -765,6 +814,90 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     set {_uniqueStorage()._body = .dragStart(newValue)}
   }
 
+  /// Notifications (notifications.v1): 120-139. The toast itself is
+  /// `Notification` (77) above.
+  public var watchNotifications: Seemless_V1_WatchNotifications {
+    get {
+      if case .watchNotifications(let v)? = _storage._body {return v}
+      return Seemless_V1_WatchNotifications()
+    }
+    set {_uniqueStorage()._body = .watchNotifications(newValue)}
+  }
+
+  public var notificationList: Seemless_V1_NotificationList {
+    get {
+      if case .notificationList(let v)? = _storage._body {return v}
+      return Seemless_V1_NotificationList()
+    }
+    set {_uniqueStorage()._body = .notificationList(newValue)}
+  }
+
+  public var notificationRemoved: Seemless_V1_NotificationRemoved {
+    get {
+      if case .notificationRemoved(let v)? = _storage._body {return v}
+      return Seemless_V1_NotificationRemoved()
+    }
+    set {_uniqueStorage()._body = .notificationRemoved(newValue)}
+  }
+
+  public var activateNotification: Seemless_V1_ActivateNotification {
+    get {
+      if case .activateNotification(let v)? = _storage._body {return v}
+      return Seemless_V1_ActivateNotification()
+    }
+    set {_uniqueStorage()._body = .activateNotification(newValue)}
+  }
+
+  public var dismissNotification: Seemless_V1_DismissNotification {
+    get {
+      if case .dismissNotification(let v)? = _storage._body {return v}
+      return Seemless_V1_DismissNotification()
+    }
+    set {_uniqueStorage()._body = .dismissNotification(newValue)}
+  }
+
+  /// Guest processes (process.v1): 140-159. The FineWine runner (WP6.9,
+  /// docs/06 "Session agent: processes").
+  public var launchProcess: Seemless_V1_LaunchProcess {
+    get {
+      if case .launchProcess(let v)? = _storage._body {return v}
+      return Seemless_V1_LaunchProcess()
+    }
+    set {_uniqueStorage()._body = .launchProcess(newValue)}
+  }
+
+  public var processStarted: Seemless_V1_ProcessStarted {
+    get {
+      if case .processStarted(let v)? = _storage._body {return v}
+      return Seemless_V1_ProcessStarted()
+    }
+    set {_uniqueStorage()._body = .processStarted(newValue)}
+  }
+
+  public var processOutput: Seemless_V1_ProcessOutput {
+    get {
+      if case .processOutput(let v)? = _storage._body {return v}
+      return Seemless_V1_ProcessOutput()
+    }
+    set {_uniqueStorage()._body = .processOutput(newValue)}
+  }
+
+  public var processExited: Seemless_V1_ProcessExited {
+    get {
+      if case .processExited(let v)? = _storage._body {return v}
+      return Seemless_V1_ProcessExited()
+    }
+    set {_uniqueStorage()._body = .processExited(newValue)}
+  }
+
+  public var terminateProcess: Seemless_V1_TerminateProcess {
+    get {
+      if case .terminateProcess(let v)? = _storage._body {return v}
+      return Seemless_V1_TerminateProcess()
+    }
+    set {_uniqueStorage()._body = .terminateProcess(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Body: Equatable, Sendable {
@@ -822,6 +955,20 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     case dragLeave(Seemless_V1_DragLeave)
     case drop(Seemless_V1_Drop)
     case dragStart(Seemless_V1_DragStart)
+    /// Notifications (notifications.v1): 120-139. The toast itself is
+    /// `Notification` (77) above.
+    case watchNotifications(Seemless_V1_WatchNotifications)
+    case notificationList(Seemless_V1_NotificationList)
+    case notificationRemoved(Seemless_V1_NotificationRemoved)
+    case activateNotification(Seemless_V1_ActivateNotification)
+    case dismissNotification(Seemless_V1_DismissNotification)
+    /// Guest processes (process.v1): 140-159. The FineWine runner (WP6.9,
+    /// docs/06 "Session agent: processes").
+    case launchProcess(Seemless_V1_LaunchProcess)
+    case processStarted(Seemless_V1_ProcessStarted)
+    case processOutput(Seemless_V1_ProcessOutput)
+    case processExited(Seemless_V1_ProcessExited)
+    case terminateProcess(Seemless_V1_TerminateProcess)
 
   }
 
@@ -1075,7 +1222,56 @@ public nonisolated struct Seemless_V1_SetHostInfo: Sendable {
 
   public var appearance: Seemless_V1_Appearance = .unspecified
 
+  public var systemSounds: Seemless_V1_SetHostInfo.SystemSounds = .unspecified
+
+  /// With system_sounds: keep the toast (notification) sound off even when
+  /// system sounds are on, because the Mac posts the toasts with its own
+  /// sound (owner, 2026-12-14). The host sets it while the VM's Mac
+  /// notifications are on. Ignored when system_sounds is unspecified.
+  public var muteToastSounds: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  /// Windows' own sounds: the sound scheme, beeps, the startup sound and
+  /// notification sounds (owner, 2026-12-14: off by default). The programs'
+  /// audio and every volume are never touched. Unspecified: left as is.
+  public nonisolated enum SystemSounds: SwiftProtobuf.Enum, Swift.CaseIterable {
+    public typealias RawValue = Int
+    case unspecified // = 0
+    case off // = 1
+    case on // = 2
+    case UNRECOGNIZED(Int)
+
+    public init() {
+      self = .unspecified
+    }
+
+    public init?(rawValue: Int) {
+      switch rawValue {
+      case 0: self = .unspecified
+      case 1: self = .off
+      case 2: self = .on
+      default: self = .UNRECOGNIZED(rawValue)
+      }
+    }
+
+    public var rawValue: Int {
+      switch self {
+      case .unspecified: return 0
+      case .off: return 1
+      case .on: return 2
+      case .UNRECOGNIZED(let i): return i
+      }
+    }
+
+    // The compiler won't synthesize support with the UNRECOGNIZED case.
+    public static let allCases: [Seemless_V1_SetHostInfo.SystemSounds] = [
+      .unspecified,
+      .off,
+      .on,
+    ]
+
+  }
 
   public init() {}
 
@@ -1191,7 +1387,85 @@ public nonisolated struct Seemless_V1_GuestInfo: Sendable {
 
   public var gpuAdapter: String = String()
 
+  /// Microsoft runtimes the service downloads in the guest (docs/10 Q7,
+  /// agent 0.0.14). Empty from older agents.
+  public var runtimes: [Seemless_V1_RuntimeStatus] = []
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// One Microsoft runtime (docs/06 "Runtimes"). The host keeps only known
+/// names (webview2, vcredist-arm64, vcredist-x64, directx) and caps the text.
+public nonisolated struct Seemless_V1_RuntimeStatus: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var name: String = String()
+
+  public var state: Seemless_V1_RuntimeStatus.State = .unspecified
+
+  /// Installed version, when known.
+  public var version: String = String()
+
+  /// Last problem or the next step, e.g. "no network; retry in 10 min".
+  public var detail: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public nonisolated enum State: SwiftProtobuf.Enum, Swift.CaseIterable {
+    public typealias RawValue = Int
+    case unspecified // = 0
+    case installed // = 1
+
+    /// Not installed yet; the service will try (again) later.
+    case pending // = 2
+
+    /// Installing now.
+    case installing // = 3
+
+    /// Gave up for this service run (e.g. not signed by Microsoft).
+    case failed // = 4
+    case UNRECOGNIZED(Int)
+
+    public init() {
+      self = .unspecified
+    }
+
+    public init?(rawValue: Int) {
+      switch rawValue {
+      case 0: self = .unspecified
+      case 1: self = .installed
+      case 2: self = .pending
+      case 3: self = .installing
+      case 4: self = .failed
+      default: self = .UNRECOGNIZED(rawValue)
+      }
+    }
+
+    public var rawValue: Int {
+      switch self {
+      case .unspecified: return 0
+      case .installed: return 1
+      case .pending: return 2
+      case .installing: return 3
+      case .failed: return 4
+      case .UNRECOGNIZED(let i): return i
+      }
+    }
+
+    // The compiler won't synthesize support with the UNRECOGNIZED case.
+    public static let allCases: [Seemless_V1_RuntimeStatus.State] = [
+      .unspecified,
+      .installed,
+      .pending,
+      .installing,
+      .failed,
+    ]
+
+  }
 
   public init() {}
 }
@@ -2023,20 +2297,127 @@ public nonisolated struct Seemless_V1_OpenOnHost: Sendable {
   public init() {}
 }
 
+/// A Windows toast (notifications.v1, docs/06 "Session agent:
+/// notifications"). Event from the session agent once the host asked for
+/// them (WatchNotifications), and an entry of NotificationList. Agent limits
+/// (the host checks them again): title <= 512 bytes, body <= 2048 bytes,
+/// app_name <= 256, app_key and program_key <= 1024, image_png <= 64 KiB.
 public nonisolated struct Seemless_V1_Notification: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
+  /// The sender's AppUserModelID (`Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`,
+  /// or a desktop program's shortcut AUMID).
   public var appKey: String = String()
 
+  /// The toast's first text line.
   public var title: String = String()
 
+  /// The remaining text lines, joined with "\n".
   public var body: String = String()
 
+  /// GetIcon id of the sender (FNV-1a of `shell:AppsFolder\<app_key>`, as for
+  /// AppList); 0 when there is no AUMID. Valid while the toast is listed.
   public var iconID: UInt64 = 0
 
+  /// Unused: Windows' listener does not expose toast tags.
   public var tag: String = String()
+
+  /// Windows' notification id (UserNotification.Id): stable while the toast
+  /// is in the notification centre. Never 0.
+  public var id: UInt64 = 0
+
+  /// The sender's display name (AppInfo.DisplayInfo.DisplayName), e.g. "Notepad".
+  public var appName: String = String()
+
+  /// When Windows created the toast, Unix milliseconds.
+  public var createdUnixMs: Int64 = 0
+
+  /// The sender's logo as a PNG, when the agent could read one. Optional.
+  public var imagePng: Data = Data()
+
+  /// `Window.app_key` of the sender's program (lowercase exe path) when the
+  /// agent could match the AUMID to it; empty otherwise. Hosts use it to
+  /// find the program's Mac app.
+  public var programKey: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Request (notifications.v1). enabled: start (or keep) watching toasts; the
+/// reply is NotificationList with every toast listed now, then Notification
+/// and NotificationRemoved events follow. disabled: stop; the reply is Ack.
+/// A new host Hello stops watching.
+public nonisolated struct Seemless_V1_WatchNotifications: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var enabled: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Reply to WatchNotifications { enabled: true }: at most 64 toasts, oldest first.
+public nonisolated struct Seemless_V1_NotificationList: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var access: Seemless_V1_NotificationAccess = .unspecified
+
+  public var notifications: [Seemless_V1_Notification] = []
+
+  /// Why access is not ALLOWED, for logs (<= 256 bytes).
+  public var detail: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Event: a toast left the notification centre (dismissed, clicked or expired).
+public nonisolated struct Seemless_V1_NotificationRemoved: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var id: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Request: the user clicked the toast on the Mac. The agent opens the sender
+/// (its window comes forward, or it starts through the shell) and removes the
+/// toast from the notification centre. Reply Ack; INVALID for an id it never
+/// listed.
+public nonisolated struct Seemless_V1_ActivateNotification: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var id: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Request: the user dismissed the toast on the Mac. The agent removes it from
+/// the notification centre. Reply Ack; INVALID for an id it never listed.
+public nonisolated struct Seemless_V1_DismissNotification: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var id: UInt64 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -2157,6 +2538,186 @@ public nonisolated struct Seemless_V1_RunCommandResult: Sendable {
   public var stdout: String = String()
 
   public var stderr: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Request; the reply is ProcessStarted, or Error (INVALID: bad or missing
+/// target; DENIED: not allowed; UNSUPPORTED: a kind of target the agent
+/// cannot start with a process handle; BUSY: too many launches). Then
+/// ProcessOutput events (capture_output only) and one ProcessExited.
+public nonisolated struct Seemless_V1_LaunchProcess: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Host-chosen, non-zero, unique per host connection.
+  public var launchID: UInt64 = 0
+
+  public var target: Seemless_V1_LaunchProcess.OneOf_Target? = nil
+
+  /// An id from the agent's latest AppList.
+  public var appKey: String {
+    get {
+      if case .appKey(let v)? = target {return v}
+      return String()
+    }
+    set {target = .appKey(newValue)}
+  }
+
+  /// An absolute guest path to an .exe on a local drive (`C:\Games\X.exe`).
+  public var path: String {
+    get {
+      if case .path(let v)? = target {return v}
+      return String()
+    }
+    set {target = .path(newValue)}
+  }
+
+  /// argv after the program; the agent quotes them (CommandLineToArgvW rules).
+  public var args: [String] = []
+
+  /// Absolute guest folder; empty = the exe's folder.
+  public var workingDir: String = String()
+
+  public var wait: Seemless_V1_LaunchProcess.Wait = .tree
+
+  /// Pipe stdout/stderr back (console programs only; ignored for GUI ones).
+  public var captureOutput: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public nonisolated enum OneOf_Target: Equatable, Sendable {
+    /// An id from the agent's latest AppList.
+    case appKey(String)
+    /// An absolute guest path to an .exe on a local drive (`C:\Games\X.exe`).
+    case path(String)
+
+  }
+
+  public nonisolated enum Wait: SwiftProtobuf.Enum, Swift.CaseIterable {
+    public typealias RawValue = Int
+
+    /// Until the job (the program and every child it started) is empty.
+    case tree // = 0
+
+    /// Until the first process exits.
+    case process // = 1
+    case UNRECOGNIZED(Int)
+
+    public init() {
+      self = .tree
+    }
+
+    public init?(rawValue: Int) {
+      switch rawValue {
+      case 0: self = .tree
+      case 1: self = .process
+      default: self = .UNRECOGNIZED(rawValue)
+      }
+    }
+
+    public var rawValue: Int {
+      switch self {
+      case .tree: return 0
+      case .process: return 1
+      case .UNRECOGNIZED(let i): return i
+      }
+    }
+
+    // The compiler won't synthesize support with the UNRECOGNIZED case.
+    public static let allCases: [Seemless_V1_LaunchProcess.Wait] = [
+      .tree,
+      .process,
+    ]
+
+  }
+
+  public init() {}
+}
+
+/// Reply to LaunchProcess.
+public nonisolated struct Seemless_V1_ProcessStarted: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var launchID: UInt64 = 0
+
+  /// The first process's id (0 when Windows did not say, e.g. a Store app
+  /// that was already running).
+  public var pid: UInt32 = 0
+
+  /// The exe that was started, as the agent resolved it (lowercase path),
+  /// for logs; also the program's `Window.app_key`.
+  public var exe: String = String()
+
+  /// Whether output is captured (console subsystem and capture_output).
+  public var capturing: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Event: console output of a launch, in order per stream.
+public nonisolated struct Seemless_V1_ProcessOutput: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var launchID: UInt64 = 0
+
+  public var stderr: Bool = false
+
+  public var data: Data = Data()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Event: the launch ended (per its Wait). Sent once; the id is then free.
+public nonisolated struct Seemless_V1_ProcessExited: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var launchID: UInt64 = 0
+
+  /// The first process's exit code (Windows' 32-bit code, e.g. 0xC0000005).
+  public var exitCode: UInt32 = 0
+
+  /// The job was ended by TerminateProcess (or the host going away).
+  public var terminated: Bool = false
+
+  /// Output dropped over the cap, in bytes (0 = none).
+  public var outputDropped: UInt64 = 0
+
+  /// terminated, and the job had to be ended (force, or the grace ran out)
+  /// rather than the program closing when asked.
+  public var forced: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Request; reply Ack (or Error INVALID for an unknown launch). graceful:
+/// WM_CLOSE to the launch's top-level windows, then the job is ended after
+/// grace_ms (default 10000, at most 60000). force: end the job now.
+public nonisolated struct Seemless_V1_TerminateProcess: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var launchID: UInt64 = 0
+
+  public var force: Bool = false
+
+  public var graceMs: UInt32 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -2316,13 +2877,17 @@ nonisolated extension Seemless_V1_WindowField: SwiftProtobuf._ProtoNameProviding
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0WINDOW_FIELD_UNSPECIFIED\0\u{2}\u{2}WINDOW_FIELD_OWNER_ID\0\u{1}WINDOW_FIELD_KIND\0\u{1}WINDOW_FIELD_RECT\0\u{1}WINDOW_FIELD_TITLE\0\u{1}WINDOW_FIELD_APP_KEY\0\u{1}WINDOW_FIELD_PID\0\u{1}WINDOW_FIELD_STATE\0\u{1}WINDOW_FIELD_FLAGS\0\u{1}WINDOW_FIELD_ICON_ID\0")
 }
 
+nonisolated extension Seemless_V1_NotificationAccess: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0NOTIFICATION_ACCESS_UNSPECIFIED\0\u{1}NOTIFICATION_ACCESS_ALLOWED\0\u{1}NOTIFICATION_ACCESS_DENIED\0\u{1}NOTIFICATION_ACCESS_UNAVAILABLE\0")
+}
+
 nonisolated extension Seemless_V1_DataFormat: SwiftProtobuf._ProtoNameProviding {
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0DATA_FORMAT_UNSPECIFIED\0\u{1}DATA_FORMAT_TEXT\0\u{1}DATA_FORMAT_RTF\0\u{1}DATA_FORMAT_HTML\0\u{1}DATA_FORMAT_PNG\0\u{1}DATA_FORMAT_FILE_LIST\0")
 }
 
 nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Envelope"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}reply_to\0\u{2}\u{8}hello\0\u{1}ping\0\u{1}pong\0\u{1}error\0\u{1}ack\0\u{4}\u{6}session_state\0\u{3}set_host_info\0\u{3}time_sync\0\u{1}shutdown\0\u{3}get_guest_info\0\u{3}guest_info\0\u{3}update_tools\0\u{4}\u{e}window_snapshot\0\u{3}window_added\0\u{3}window_updated\0\u{3}window_removed\0\u{3}atlas_frame\0\u{3}foreground_changed\0\u{3}pointer_focus\0\u{1}activate\0\u{1}activated\0\u{1}deactivate\0\u{3}set_window_rect\0\u{3}window_command\0\u{3}hit_test\0\u{3}hit_test_result\0\u{3}cursor_state\0\u{3}fullscreen_state\0\u{3}cursor_shape\0\u{3}set_atlas\0\u{4}\u{d}list_apps\0\u{3}app_list\0\u{3}apps_changed\0\u{3}get_icon\0\u{3}bulk_offer\0\u{1}launch\0\u{3}open_on_host\0\u{1}notification\0\u{3}tray_items\0\u{3}tray_invoke\0\u{3}run_command\0\u{3}run_command_result\0\u{3}icon_image\0\u{4}\u{12}clipboard_offer\0\u{3}clipboard_request\0\u{3}drag_enter\0\u{3}drag_move\0\u{3}drag_leave\0\u{1}drop\0\u{3}drag_start\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}reply_to\0\u{2}\u{8}hello\0\u{1}ping\0\u{1}pong\0\u{1}error\0\u{1}ack\0\u{4}\u{6}session_state\0\u{3}set_host_info\0\u{3}time_sync\0\u{1}shutdown\0\u{3}get_guest_info\0\u{3}guest_info\0\u{3}update_tools\0\u{4}\u{e}window_snapshot\0\u{3}window_added\0\u{3}window_updated\0\u{3}window_removed\0\u{3}atlas_frame\0\u{3}foreground_changed\0\u{3}pointer_focus\0\u{1}activate\0\u{1}activated\0\u{1}deactivate\0\u{3}set_window_rect\0\u{3}window_command\0\u{3}hit_test\0\u{3}hit_test_result\0\u{3}cursor_state\0\u{3}fullscreen_state\0\u{3}cursor_shape\0\u{3}set_atlas\0\u{4}\u{d}list_apps\0\u{3}app_list\0\u{3}apps_changed\0\u{3}get_icon\0\u{3}bulk_offer\0\u{1}launch\0\u{3}open_on_host\0\u{1}notification\0\u{3}tray_items\0\u{3}tray_invoke\0\u{3}run_command\0\u{3}run_command_result\0\u{3}icon_image\0\u{4}\u{12}clipboard_offer\0\u{3}clipboard_request\0\u{3}drag_enter\0\u{3}drag_move\0\u{3}drag_leave\0\u{1}drop\0\u{3}drag_start\0\u{4}\u{e}watch_notifications\0\u{3}notification_list\0\u{3}notification_removed\0\u{3}activate_notification\0\u{3}dismiss_notification\0\u{4}\u{10}launch_process\0\u{3}process_started\0\u{3}process_output\0\u{3}process_exited\0\u{3}terminate_process\0")
 
   fileprivate class _StorageClass {
     var _seq: UInt64 = 0
@@ -3011,6 +3576,136 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
             _storage._body = .dragStart(v)
           }
         }()
+        case 120: try {
+          var v: Seemless_V1_WatchNotifications?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .watchNotifications(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .watchNotifications(v)
+          }
+        }()
+        case 121: try {
+          var v: Seemless_V1_NotificationList?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .notificationList(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .notificationList(v)
+          }
+        }()
+        case 122: try {
+          var v: Seemless_V1_NotificationRemoved?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .notificationRemoved(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .notificationRemoved(v)
+          }
+        }()
+        case 123: try {
+          var v: Seemless_V1_ActivateNotification?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .activateNotification(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .activateNotification(v)
+          }
+        }()
+        case 124: try {
+          var v: Seemless_V1_DismissNotification?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .dismissNotification(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .dismissNotification(v)
+          }
+        }()
+        case 140: try {
+          var v: Seemless_V1_LaunchProcess?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .launchProcess(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .launchProcess(v)
+          }
+        }()
+        case 141: try {
+          var v: Seemless_V1_ProcessStarted?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .processStarted(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .processStarted(v)
+          }
+        }()
+        case 142: try {
+          var v: Seemless_V1_ProcessOutput?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .processOutput(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .processOutput(v)
+          }
+        }()
+        case 143: try {
+          var v: Seemless_V1_ProcessExited?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .processExited(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .processExited(v)
+          }
+        }()
+        case 144: try {
+          var v: Seemless_V1_TerminateProcess?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .terminateProcess(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .terminateProcess(v)
+          }
+        }()
         default: break
         }
       }
@@ -3229,6 +3924,46 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
       case .dragStart?: try {
         guard case .dragStart(let v)? = _storage._body else { preconditionFailure() }
         try visitor.visitSingularMessageField(value: v, fieldNumber: 106)
+      }()
+      case .watchNotifications?: try {
+        guard case .watchNotifications(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 120)
+      }()
+      case .notificationList?: try {
+        guard case .notificationList(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 121)
+      }()
+      case .notificationRemoved?: try {
+        guard case .notificationRemoved(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 122)
+      }()
+      case .activateNotification?: try {
+        guard case .activateNotification(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 123)
+      }()
+      case .dismissNotification?: try {
+        guard case .dismissNotification(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 124)
+      }()
+      case .launchProcess?: try {
+        guard case .launchProcess(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 140)
+      }()
+      case .processStarted?: try {
+        guard case .processStarted(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 141)
+      }()
+      case .processOutput?: try {
+        guard case .processOutput(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 142)
+      }()
+      case .processExited?: try {
+        guard case .processExited(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 143)
+      }()
+      case .terminateProcess?: try {
+        guard case .terminateProcess(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 144)
       }()
       case nil: break
       }
@@ -3632,7 +4367,7 @@ nonisolated extension Seemless_V1_HostDisplay: SwiftProtobuf.Message, SwiftProto
 
 nonisolated extension Seemless_V1_SetHostInfo: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SetHostInfo"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}displays\0\u{1}scale\0\u{3}work_area\0\u{1}locale\0\u{3}keyboard_layout\0\u{1}timezone\0\u{1}appearance\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}displays\0\u{1}scale\0\u{3}work_area\0\u{1}locale\0\u{3}keyboard_layout\0\u{1}timezone\0\u{1}appearance\0\u{3}system_sounds\0\u{3}mute_toast_sounds\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3647,6 +4382,8 @@ nonisolated extension Seemless_V1_SetHostInfo: SwiftProtobuf.Message, SwiftProto
       case 5: try { try decoder.decodeSingularStringField(value: &self.keyboardLayout) }()
       case 6: try { try decoder.decodeSingularStringField(value: &self.timezone) }()
       case 7: try { try decoder.decodeSingularEnumField(value: &self.appearance) }()
+      case 8: try { try decoder.decodeSingularEnumField(value: &self.systemSounds) }()
+      case 9: try { try decoder.decodeSingularBoolField(value: &self.muteToastSounds) }()
       default: break
       }
     }
@@ -3678,6 +4415,12 @@ nonisolated extension Seemless_V1_SetHostInfo: SwiftProtobuf.Message, SwiftProto
     if self.appearance != .unspecified {
       try visitor.visitSingularEnumField(value: self.appearance, fieldNumber: 7)
     }
+    if self.systemSounds != .unspecified {
+      try visitor.visitSingularEnumField(value: self.systemSounds, fieldNumber: 8)
+    }
+    if self.muteToastSounds != false {
+      try visitor.visitSingularBoolField(value: self.muteToastSounds, fieldNumber: 9)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -3689,9 +4432,15 @@ nonisolated extension Seemless_V1_SetHostInfo: SwiftProtobuf.Message, SwiftProto
     if lhs.keyboardLayout != rhs.keyboardLayout {return false}
     if lhs.timezone != rhs.timezone {return false}
     if lhs.appearance != rhs.appearance {return false}
+    if lhs.systemSounds != rhs.systemSounds {return false}
+    if lhs.muteToastSounds != rhs.muteToastSounds {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
+}
+
+nonisolated extension Seemless_V1_SetHostInfo.SystemSounds: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SYSTEM_SOUNDS_UNSPECIFIED\0\u{1}SYSTEM_SOUNDS_OFF\0\u{1}SYSTEM_SOUNDS_ON\0")
 }
 
 nonisolated extension Seemless_V1_TimeSync: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
@@ -3814,7 +4563,7 @@ nonisolated extension Seemless_V1_DriverVersion: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension Seemless_V1_GuestInfo: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GuestInfo"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}os_build\0\u{3}driver_versions\0\u{3}agent_version\0\u{3}gpu_adapter\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}os_build\0\u{3}driver_versions\0\u{3}agent_version\0\u{3}gpu_adapter\0\u{1}runtimes\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3826,6 +4575,7 @@ nonisolated extension Seemless_V1_GuestInfo: SwiftProtobuf.Message, SwiftProtobu
       case 2: try { try decoder.decodeRepeatedMessageField(value: &self.driverVersions) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.agentVersion) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.gpuAdapter) }()
+      case 5: try { try decoder.decodeRepeatedMessageField(value: &self.runtimes) }()
       default: break
       }
     }
@@ -3844,6 +4594,9 @@ nonisolated extension Seemless_V1_GuestInfo: SwiftProtobuf.Message, SwiftProtobu
     if !self.gpuAdapter.isEmpty {
       try visitor.visitSingularStringField(value: self.gpuAdapter, fieldNumber: 4)
     }
+    if !self.runtimes.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.runtimes, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -3852,9 +4605,59 @@ nonisolated extension Seemless_V1_GuestInfo: SwiftProtobuf.Message, SwiftProtobu
     if lhs.driverVersions != rhs.driverVersions {return false}
     if lhs.agentVersion != rhs.agentVersion {return false}
     if lhs.gpuAdapter != rhs.gpuAdapter {return false}
+    if lhs.runtimes != rhs.runtimes {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
+}
+
+nonisolated extension Seemless_V1_RuntimeStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".RuntimeStatus"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}state\0\u{1}version\0\u{1}detail\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 2: try { try decoder.decodeSingularEnumField(value: &self.state) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.version) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.detail) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 1)
+    }
+    if self.state != .unspecified {
+      try visitor.visitSingularEnumField(value: self.state, fieldNumber: 2)
+    }
+    if !self.version.isEmpty {
+      try visitor.visitSingularStringField(value: self.version, fieldNumber: 3)
+    }
+    if !self.detail.isEmpty {
+      try visitor.visitSingularStringField(value: self.detail, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_RuntimeStatus, rhs: Seemless_V1_RuntimeStatus) -> Bool {
+    if lhs.name != rhs.name {return false}
+    if lhs.state != rhs.state {return false}
+    if lhs.version != rhs.version {return false}
+    if lhs.detail != rhs.detail {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_RuntimeStatus.State: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0STATE_UNSPECIFIED\0\u{1}INSTALLED\0\u{1}PENDING\0\u{1}INSTALLING\0\u{1}FAILED\0")
 }
 
 nonisolated extension Seemless_V1_UpdateTools: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
@@ -5031,7 +5834,7 @@ nonisolated extension Seemless_V1_OpenOnHost.Kind: SwiftProtobuf._ProtoNameProvi
 
 nonisolated extension Seemless_V1_Notification: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Notification"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}app_key\0\u{1}title\0\u{1}body\0\u{3}icon_id\0\u{1}tag\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}app_key\0\u{1}title\0\u{1}body\0\u{3}icon_id\0\u{1}tag\0\u{1}id\0\u{3}app_name\0\u{3}created_unix_ms\0\u{3}image_png\0\u{3}program_key\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5044,6 +5847,11 @@ nonisolated extension Seemless_V1_Notification: SwiftProtobuf.Message, SwiftProt
       case 3: try { try decoder.decodeSingularStringField(value: &self.body) }()
       case 4: try { try decoder.decodeSingularUInt64Field(value: &self.iconID) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self.tag) }()
+      case 6: try { try decoder.decodeSingularUInt64Field(value: &self.id) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.appName) }()
+      case 8: try { try decoder.decodeSingularInt64Field(value: &self.createdUnixMs) }()
+      case 9: try { try decoder.decodeSingularBytesField(value: &self.imagePng) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.programKey) }()
       default: break
       }
     }
@@ -5065,6 +5873,21 @@ nonisolated extension Seemless_V1_Notification: SwiftProtobuf.Message, SwiftProt
     if !self.tag.isEmpty {
       try visitor.visitSingularStringField(value: self.tag, fieldNumber: 5)
     }
+    if self.id != 0 {
+      try visitor.visitSingularUInt64Field(value: self.id, fieldNumber: 6)
+    }
+    if !self.appName.isEmpty {
+      try visitor.visitSingularStringField(value: self.appName, fieldNumber: 7)
+    }
+    if self.createdUnixMs != 0 {
+      try visitor.visitSingularInt64Field(value: self.createdUnixMs, fieldNumber: 8)
+    }
+    if !self.imagePng.isEmpty {
+      try visitor.visitSingularBytesField(value: self.imagePng, fieldNumber: 9)
+    }
+    if !self.programKey.isEmpty {
+      try visitor.visitSingularStringField(value: self.programKey, fieldNumber: 10)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -5074,6 +5897,171 @@ nonisolated extension Seemless_V1_Notification: SwiftProtobuf.Message, SwiftProt
     if lhs.body != rhs.body {return false}
     if lhs.iconID != rhs.iconID {return false}
     if lhs.tag != rhs.tag {return false}
+    if lhs.id != rhs.id {return false}
+    if lhs.appName != rhs.appName {return false}
+    if lhs.createdUnixMs != rhs.createdUnixMs {return false}
+    if lhs.imagePng != rhs.imagePng {return false}
+    if lhs.programKey != rhs.programKey {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_WatchNotifications: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".WatchNotifications"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}enabled\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.enabled) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.enabled != false {
+      try visitor.visitSingularBoolField(value: self.enabled, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_WatchNotifications, rhs: Seemless_V1_WatchNotifications) -> Bool {
+    if lhs.enabled != rhs.enabled {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_NotificationList: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".NotificationList"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}access\0\u{1}notifications\0\u{1}detail\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularEnumField(value: &self.access) }()
+      case 2: try { try decoder.decodeRepeatedMessageField(value: &self.notifications) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.detail) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.access != .unspecified {
+      try visitor.visitSingularEnumField(value: self.access, fieldNumber: 1)
+    }
+    if !self.notifications.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.notifications, fieldNumber: 2)
+    }
+    if !self.detail.isEmpty {
+      try visitor.visitSingularStringField(value: self.detail, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_NotificationList, rhs: Seemless_V1_NotificationList) -> Bool {
+    if lhs.access != rhs.access {return false}
+    if lhs.notifications != rhs.notifications {return false}
+    if lhs.detail != rhs.detail {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_NotificationRemoved: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".NotificationRemoved"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.id) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.id != 0 {
+      try visitor.visitSingularUInt64Field(value: self.id, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_NotificationRemoved, rhs: Seemless_V1_NotificationRemoved) -> Bool {
+    if lhs.id != rhs.id {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_ActivateNotification: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ActivateNotification"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.id) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.id != 0 {
+      try visitor.visitSingularUInt64Field(value: self.id, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_ActivateNotification, rhs: Seemless_V1_ActivateNotification) -> Bool {
+    if lhs.id != rhs.id {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_DismissNotification: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DismissNotification"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.id) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.id != 0 {
+      try visitor.visitSingularUInt64Field(value: self.id, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_DismissNotification, rhs: Seemless_V1_DismissNotification) -> Bool {
+    if lhs.id != rhs.id {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -5268,6 +6256,267 @@ nonisolated extension Seemless_V1_RunCommandResult: SwiftProtobuf.Message, Swift
     if lhs.exitCode != rhs.exitCode {return false}
     if lhs.stdout != rhs.stdout {return false}
     if lhs.stderr != rhs.stderr {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_LaunchProcess: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".LaunchProcess"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}launch_id\0\u{3}app_key\0\u{1}path\0\u{1}args\0\u{3}working_dir\0\u{1}wait\0\u{3}capture_output\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.launchID) }()
+      case 2: try {
+        var v: String?
+        try decoder.decodeSingularStringField(value: &v)
+        if let v = v {
+          if self.target != nil {try decoder.handleConflictingOneOf()}
+          self.target = .appKey(v)
+        }
+      }()
+      case 3: try {
+        var v: String?
+        try decoder.decodeSingularStringField(value: &v)
+        if let v = v {
+          if self.target != nil {try decoder.handleConflictingOneOf()}
+          self.target = .path(v)
+        }
+      }()
+      case 4: try { try decoder.decodeRepeatedStringField(value: &self.args) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.workingDir) }()
+      case 6: try { try decoder.decodeSingularEnumField(value: &self.wait) }()
+      case 7: try { try decoder.decodeSingularBoolField(value: &self.captureOutput) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if self.launchID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.launchID, fieldNumber: 1)
+    }
+    switch self.target {
+    case .appKey?: try {
+      guard case .appKey(let v)? = self.target else { preconditionFailure() }
+      try visitor.visitSingularStringField(value: v, fieldNumber: 2)
+    }()
+    case .path?: try {
+      guard case .path(let v)? = self.target else { preconditionFailure() }
+      try visitor.visitSingularStringField(value: v, fieldNumber: 3)
+    }()
+    case nil: break
+    }
+    if !self.args.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.args, fieldNumber: 4)
+    }
+    if !self.workingDir.isEmpty {
+      try visitor.visitSingularStringField(value: self.workingDir, fieldNumber: 5)
+    }
+    if self.wait != .tree {
+      try visitor.visitSingularEnumField(value: self.wait, fieldNumber: 6)
+    }
+    if self.captureOutput != false {
+      try visitor.visitSingularBoolField(value: self.captureOutput, fieldNumber: 7)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_LaunchProcess, rhs: Seemless_V1_LaunchProcess) -> Bool {
+    if lhs.launchID != rhs.launchID {return false}
+    if lhs.target != rhs.target {return false}
+    if lhs.args != rhs.args {return false}
+    if lhs.workingDir != rhs.workingDir {return false}
+    if lhs.wait != rhs.wait {return false}
+    if lhs.captureOutput != rhs.captureOutput {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_LaunchProcess.Wait: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0WAIT_TREE\0\u{1}WAIT_PROCESS\0")
+}
+
+nonisolated extension Seemless_V1_ProcessStarted: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProcessStarted"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}launch_id\0\u{1}pid\0\u{1}exe\0\u{1}capturing\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.launchID) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.pid) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.exe) }()
+      case 4: try { try decoder.decodeSingularBoolField(value: &self.capturing) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.launchID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.launchID, fieldNumber: 1)
+    }
+    if self.pid != 0 {
+      try visitor.visitSingularUInt32Field(value: self.pid, fieldNumber: 2)
+    }
+    if !self.exe.isEmpty {
+      try visitor.visitSingularStringField(value: self.exe, fieldNumber: 3)
+    }
+    if self.capturing != false {
+      try visitor.visitSingularBoolField(value: self.capturing, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_ProcessStarted, rhs: Seemless_V1_ProcessStarted) -> Bool {
+    if lhs.launchID != rhs.launchID {return false}
+    if lhs.pid != rhs.pid {return false}
+    if lhs.exe != rhs.exe {return false}
+    if lhs.capturing != rhs.capturing {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_ProcessOutput: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProcessOutput"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}launch_id\0\u{1}stderr\0\u{1}data\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.launchID) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.stderr) }()
+      case 3: try { try decoder.decodeSingularBytesField(value: &self.data) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.launchID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.launchID, fieldNumber: 1)
+    }
+    if self.stderr != false {
+      try visitor.visitSingularBoolField(value: self.stderr, fieldNumber: 2)
+    }
+    if !self.data.isEmpty {
+      try visitor.visitSingularBytesField(value: self.data, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_ProcessOutput, rhs: Seemless_V1_ProcessOutput) -> Bool {
+    if lhs.launchID != rhs.launchID {return false}
+    if lhs.stderr != rhs.stderr {return false}
+    if lhs.data != rhs.data {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_ProcessExited: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProcessExited"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}launch_id\0\u{3}exit_code\0\u{1}terminated\0\u{3}output_dropped\0\u{1}forced\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.launchID) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.exitCode) }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self.terminated) }()
+      case 4: try { try decoder.decodeSingularUInt64Field(value: &self.outputDropped) }()
+      case 5: try { try decoder.decodeSingularBoolField(value: &self.forced) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.launchID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.launchID, fieldNumber: 1)
+    }
+    if self.exitCode != 0 {
+      try visitor.visitSingularUInt32Field(value: self.exitCode, fieldNumber: 2)
+    }
+    if self.terminated != false {
+      try visitor.visitSingularBoolField(value: self.terminated, fieldNumber: 3)
+    }
+    if self.outputDropped != 0 {
+      try visitor.visitSingularUInt64Field(value: self.outputDropped, fieldNumber: 4)
+    }
+    if self.forced != false {
+      try visitor.visitSingularBoolField(value: self.forced, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_ProcessExited, rhs: Seemless_V1_ProcessExited) -> Bool {
+    if lhs.launchID != rhs.launchID {return false}
+    if lhs.exitCode != rhs.exitCode {return false}
+    if lhs.terminated != rhs.terminated {return false}
+    if lhs.outputDropped != rhs.outputDropped {return false}
+    if lhs.forced != rhs.forced {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_TerminateProcess: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".TerminateProcess"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}launch_id\0\u{1}force\0\u{3}grace_ms\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.launchID) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.force) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.graceMs) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.launchID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.launchID, fieldNumber: 1)
+    }
+    if self.force != false {
+      try visitor.visitSingularBoolField(value: self.force, fieldNumber: 2)
+    }
+    if self.graceMs != 0 {
+      try visitor.visitSingularUInt32Field(value: self.graceMs, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_TerminateProcess, rhs: Seemless_V1_TerminateProcess) -> Bool {
+    if lhs.launchID != rhs.launchID {return false}
+    if lhs.force != rhs.force {return false}
+    if lhs.graceMs != rhs.graceMs {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

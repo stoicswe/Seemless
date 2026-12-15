@@ -33,7 +33,9 @@ RELEASABLE).
 Seemless.app/Contents/
 ├── MacOS/Seemless
 ├── Helpers/        qemu-system-aarch64  qemu-img  swtpm  virgl_render_server  seemlessctl
-├── Frameworks/     every non-system dylib, all built from pinned source (build-deps.sh)
+│                   seemless-finewine-runner (FineWine runner, WP6.9; `--helper` in bundle_stack.py)
+├── Frameworks/     every non-system dylib, all built from pinned source (build-deps.sh),
+│                   plus Apple's libmetalirconverter.dylib as Apple ships it (below)
 └── Resources/
     ├── qemu/       edk2-aarch64-code.fd, efi-virtio.rom, keymaps/, firmware/
     ├── image/      answer files, WinPE and guest scripts, recipes (no inventory)
@@ -61,6 +63,23 @@ Seemless.app/Contents/
   `RENDER_SERVER_EXEC_PATH` (virglrenderer has the `build/prefix` path
   compiled in). `ImageAssets.locate()` prefers `Contents/Resources/image`
   the same way.
+- **Apple's Metal Shader Converter** (`libmetalirconverter.dylib` 4.0.4,
+  docs/10 Q14, owner "Bundle it"):
+  - **What it is:** DXMT's DXIL front end. DXMT finds it next to
+    `libdxmt-native.dylib`.
+  - **Not built from source:** the owner installs Apple's package from
+    https://developer.apple.com/metal/shader-converter/, which puts it in
+    `/usr/local/lib`.
+  - **Copied verbatim:** `bundle_stack.py` copies it unmodified (no
+    relinking, thinning or `lipo`, and no re-signing; `sign-app.sh` skips
+    it) after checking it against the SHA-256 pinned in `versions.lock`.
+  - **Audit exception:** the audit exempts this one file from the
+    arm64-only and rpath rules, but only when it matches that hash and
+    still carries Apple's signature. Apple's rpaths in it are inert: it
+    loads only system libraries.
+  - **Cost:** it is universal (x86_64 + arm64), **60 MB** of the bundle,
+    about half of it the unused x86_64 slice. Thinning it is an open owner
+    question (below).
 - `scripts/release/audit-bundle.sh` checks every Mach-O in the bundle and
   fails the build on: an architecture other than arm64; a load command that
   is not `/usr/lib`, `/System/Library` or `@rpath`/`@loader_path`/
@@ -73,29 +92,50 @@ Seemless.app/Contents/
 ### Guest drivers: downloaded on the user's Mac, not bundled (Q13)
 
 The app contains no Windows guest drivers (owner decision Q13,
-2026-12-14, docs/10). On first run the welcome flow downloads UTM's signed
-Neptune release, pinned in kit (`GuestDriverRelease.pinned`) and in
+2026-12-14, docs/10; NetKVM and vioserial the same way, owner 2026-12-14).
+On first run the welcome flow downloads, one after the other, every
+release in `GuestDriverRelease.all`:
+
+| Release | File | Kept |
+|---------|------|------|
+| `neptune-drivers` (UTM v0.6) | `viogpu3d-arm64x-signed.zip`, 2.8 MB, SHA-256 `723131a1…` | `viogpu3d` |
+| `virtio-win` (Fedora 0.1.302-1) | `virtio-win-0.1.302-1.noarch.rpm`, 283 MB, SHA-256 `2f58eea0…` | `netkvm`, `vioserial` (w11/ARM64, no `.pdb`), `virtio-win_license.txt` |
+
+The RPM's files are hard links whose data sits on the last link, so the
+installer unpacks its whole `drivers/` tree (about 840 MB, 10 s) into the
+scratch folder with `/usr/bin/tar` and then keeps only the two folders;
+11 MB stay. Fedora publishes only MD5s; the SHA-256 was taken from the
+download (MD5 matched) on 2026-12-14.
+
+The Neptune release is pinned in kit (`GuestDriverRelease.pinned`) and in
 `scripts/versions.lock` (`neptune-drivers`: v0.6,
 `viogpu3d-arm64x-signed.zip`, 2,784,710 bytes, SHA-256 `723131a1…`; a kit
 test checks the two agree). `GuestDriverInstaller` resumes a partial
 download (HTTP Range, `<root>/cache/guest-drivers/<sha>.zip.part`), checks
 size and SHA-256 before using the file, unpacks it with `ditto` and moves
 `drivers/viogpu3d` to `<root>/guest-drivers/viogpu3d` with a `.release`
-record. `GuestDrivers.locate()` looks there after an explicit folder
+record (virtio-win: `.release-virtio-win`; one record per release, so either
+can be bumped alone). `GuestDrivers.locate()` looks there after an explicit folder
 (`seemlessctl drivers status --guest-drivers`, the app's Developer setting or
 `--guest-drivers` launch argument)
 and the bundle's `Resources/guest-drivers` (kept empty in releases) and
-before a developer's `build/guest-drivers`. Offline, the welcome flow says
-so and offers Try Again; Windows can still install with basic graphics.
+before a developer's `build/guest-drivers`; a downloaded folder holding
+only NetKVM and vioserial (the graphics download failed) is still used when
+nothing else is found. Offline, the welcome flow says so under each
+driver's line and offers Try Again; Windows can still install without
+them (basic graphics, no network, no agent).
 
-- `seemlessctl drivers [status]` prints the pin, the install and the folder
-  installs would use; `seemlessctl drivers fetch [--root <dir>]` downloads
-  it (`--url` fetches the same file from elsewhere; the hash still decides).
-- The app's Settings ▸ Developer ▸ Driver download URL (or the
-  `--drivers-url <url>` launch argument) does the same for tests (a local
-  server serving the cached zip), so a first run can be checked without GitHub.
-- Bumping the driver: change both pins together, after S2-style checks of
-  the new release's signatures (docs/01 D12).
+- `seemlessctl drivers [status]` prints each pin, its install and the folder
+  installs would use; `seemlessctl drivers fetch [--root <dir>] [--release
+  <name>]` downloads them (`--url` with one `--release` fetches the same
+  file from elsewhere; the hash still decides).
+- The app's Settings ▸ Developer ▸ Driver download URL and virtio-win
+  download URL (or the `--drivers-url` / `--virtio-drivers-url` launch
+  arguments) do the same for tests (a local server serving the cached
+  files), so a first run can be checked without GitHub or Fedora.
+- Bumping a driver: change the Swift pin and its versions.lock line
+  together, after checking the new release's signatures (docs/01 D12; for
+  virtio-win, that the w11/ARM64 catalogs are Microsoft-signed).
 
 ## Signing and notarization (WP8.2)
 
@@ -105,13 +145,13 @@ signing and notarization stay in the scripts for later.
 
 `scripts/release/sign-app.sh` signs inside-out with the hardened runtime:
 each dylib in `Frameworks/`, each helper, then the bundle. It works out the
-kind of signature from the identity in `SEEMLESS_SIGN_IDENTITY`:
+kind of signature from the identity given with `--sign-identity` (or `SEEMLESS_SIGN_IDENTITY`, which CI uses; the flag wins):
 
 | Kind | Identity | Team ID | Library validation | Notarized | Who can open it |
 |------|----------|---------|--------------------|-----------|-----------------|
 | ad-hoc | none | none | off (`disable-library-validation`) | no | The Mac that built it |
 | **self-signed** (Preview 1) | from `make-signing-cert.sh` | none | off (`disable-library-validation`) | no (Apple notarizes only Developer ID code) | Anyone, after allowing it once (below) |
-| Developer ID | "Developer ID Application: …" | yes | on | yes, with `SEEMLESS_NOTARY_PROFILE` | Anyone, no warning |
+| Developer ID | "Developer ID Application: …" | yes | on | yes, with `--notary-profile` (or `SEEMLESS_NOTARY_PROFILE`) | Anyone, no warning |
 
 | Binary | Entitlements |
 |--------|--------------|
@@ -133,7 +173,7 @@ kind of signature from the identity in `SEEMLESS_SIGN_IDENTITY`:
   without `com.apple.security.cs.allow-jit`.
 - Self-signed and ad-hoc builds are not timestamped; Developer ID builds are.
 - `package-release.sh` notarizes only Developer ID builds with
-  `SEEMLESS_NOTARY_PROFILE` set. For a self-signed build it says why it
+  a notary profile (`--notary-profile`) set. For a self-signed build it says why it
   skipped notarization and carries on.
 - `com.apple.vm.networking` (vmnet) is not requested: the default network is
   user-mode (slirp). R11.
@@ -154,7 +194,7 @@ files. The scripts only take **names**.
    `codesign`: choose **Always Allow**.
 2. For each release:
    ```bash
-   SEEMLESS_SIGN_IDENTITY="Seemless Self-Signed" scripts/package-release.sh
+   scripts/package-release.sh --sign-identity "Seemless Self-Signed"
    ```
    then `scripts/release/source-archive.sh`, and upload the dmg/zip,
    `SHA256SUMS` and the `Seemless-<version>-sources/` folder to the GitHub
@@ -172,7 +212,7 @@ Later, with a Developer ID: create the certificate in Xcode ▸ Settings ▸
 Accounts, store notary credentials once with
 `xcrun notarytool store-credentials seemless-notary --apple-id <Apple ID> --team-id <TEAMID>`
 (it prompts for the secret itself), then package with
-`SEEMLESS_SIGN_IDENTITY="Developer ID Application: <Name> (<TEAMID>)" SEEMLESS_NOTARY_PROFILE=seemless-notary`.
+`--sign-identity "Developer ID Application: <Name> (<TEAMID>)" --notary-profile seemless-notary` (the variables `SEEMLESS_SIGN_IDENTITY` / `SEEMLESS_NOTARY_PROFILE` still work, e.g. in CI).
 
 ### First launch for testers (self-signed builds)
 
@@ -227,8 +267,12 @@ from pinned source for macOS 26 and QEMU drops gnutls, SDL, libusb and zstd
    is still QEMU/UTM's build.
 4. **Guest drivers** (Q13, decided 2026-12-14): never bundled; the app
    downloads UTM's signed release on the user's Mac (above). NetKVM and
-   vioserial are not in that zip: releases have only `viogpu3d` until their
-   source is decided. Guest tools (the agent) wait for Q12.
+   vioserial are downloaded from Fedora's virtio-win the same way (owner,
+   2026-12-14). Guest tools (the agent) wait for Q12.
 5. QEMU logs `rom: file vgabios-ramfb.bin … No such file` at start: the
    ramfb device looks for SeaBIOS's legacy VGA ROM, which UEFI on aarch64
    does not use. Not bundled on purpose (SeaBIOS is LGPL-3.0); harmless.
+6. **Thinning Apple's converter** (docs/10 Q15, open): dropping its x86_64
+   slice would save about 30 MB, but it changes Apple's binary and its
+   signature, a licence question the owner has not cleared. Until then it
+   ships unmodified.

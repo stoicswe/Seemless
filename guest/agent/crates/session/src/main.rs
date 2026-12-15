@@ -17,6 +17,10 @@ fn main() {
         let _ = log_to_file(&std::path::Path::new(&dir).join(r"Seemless\logs\agent.log"));
     }
     let args: Vec<String> = std::env::args().collect();
+    // The unelevated activation helper (process.v1): exit code = pid.
+    if args.iter().any(|a| a == "--activate") {
+        std::process::exit(session::win_process::activation_helper(&args) as i32);
+    }
     let Some(pipe) = args.iter().position(|a| a == "--pipe").and_then(|i| args.get(i + 1)) else {
         log("usage: seemless-agent --pipe <path> (the service starts this)");
         std::process::exit(2);
@@ -54,9 +58,25 @@ fn main() {
             None
         }
     };
+    {
+        let tx = tx.clone();
+        desk.spawner = Some(session::win_process::Win32Spawner::new(move |e| {
+            let _ = tx.send(Msg::Process(e));
+        }));
+    }
+    let toasts = match session::win_notify::spawn(tx.clone(), Msg::Toasts, log) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            log(&format!("no toast thread ({e}): no notifications for the host"));
+            None
+        }
+    };
     if let Err(e) = session::win::spawn_event_hook(tx, || Msg::WindowsDirty) {
         log(&format!("no WinEvent hook ({e}): windows are re-read every {} ms only", POLL.as_millis()));
     }
+    // Windows' own sounds: the service set this user's registry before
+    // starting us; Windows' copy of the beep switch follows it now.
+    log(&theme::sync_beep());
     let mut core = Core::new(build.clone(), rules);
     log(&format!("{build} connected to {pipe}"));
     let mut actions = core.connected();
@@ -72,9 +92,15 @@ fn main() {
                     Ok(()) => log(&format!("appearance: {}", a.as_str_name())),
                     Err(e) => log(&format!("appearance not set: {e}")),
                 },
+                Action::SetBeep(on) => log(&theme::set_beep(on)),
                 Action::Atlas(c) => {
                     if let Some(a) = &atlas {
                         a.send(c);
+                    }
+                }
+                Action::Toasts(c) => {
+                    if let Some(t) = &toasts {
+                        t.send(c);
                     }
                 }
                 Action::Disconnect(why) => {
@@ -105,6 +131,8 @@ fn main() {
             }
             Ok(Msg::Cursor(kind)) => actions.extend(core.cursor_changed(kind)),
             Ok(Msg::Atlas(e)) => actions.extend(core.atlas_event(e)),
+            Ok(Msg::Toasts(p)) => actions.extend(core.toasts_polled(p, &mut desk)),
+            Ok(Msg::Process(e)) => actions.extend(core.process_event(e, Instant::now())),
             Ok(Msg::WindowsDirty) => {
                 if next_refresh.is_none() {
                     next_refresh = Some(Instant::now() + FRAME);
@@ -131,6 +159,10 @@ enum Msg {
     Cursor(session::windows::CursorKind),
     /// From the atlas thread (WP5.4).
     Atlas(capture::Event),
+    /// From the toast thread (notifications.v1).
+    Toasts(session::notifications::Poll),
+    /// From the process watchers (process.v1).
+    Process(session::process::Event),
 }
 
 /// Coalescing delay after a WinEvent: one window-list read per frame.
@@ -166,8 +198,11 @@ fn load_rules() -> windows_model::Rules {
 mod theme {
     use std::ptr::null_mut;
     use transport::win::wide;
-    use windows_sys::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_SZ};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SystemParametersInfoW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+        SPI_GETBEEP, SPI_SETBEEP, WM_SETTINGCHANGE,
+    };
 
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 
@@ -190,6 +225,37 @@ mod theme {
             SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, topic.as_ptr() as isize, SMTO_ABORTIFHUNG, 2000, null_mut());
         }
         Ok(())
+    }
+
+    /// Windows' beep switch for this session (error dialogs, `MessageBeep`).
+    /// Also writes `Control Panel\Sound` `Beep` (SPIF_UPDATEINIFILE).
+    pub fn set_beep(on: bool) -> String {
+        let ok = unsafe {
+            SystemParametersInfoW(SPI_SETBEEP, u32::from(on), null_mut(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
+        } != 0;
+        if ok {
+            format!("system sounds: beep {}", if on { "on" } else { "off" })
+        } else {
+            format!("system sounds: SPI_SETBEEP failed ({})", std::io::Error::last_os_error())
+        }
+    }
+
+    /// Makes the session's beep switch match the registry (`Beep` "no" = off).
+    pub fn sync_beep() -> String {
+        let (k, v) = (wide(r"Control Panel\Sound"), wide("Beep"));
+        let mut buf = [0u16; 16];
+        let mut bytes = (buf.len() * 2) as u32;
+        let r = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut bytes)
+        };
+        if r != 0 {
+            return "system sounds: no Beep value; beep switch left as is".into();
+        }
+        let len = (bytes as usize / 2).saturating_sub(1).min(buf.len());
+        let on = !String::from_utf16_lossy(&buf[..len]).eq_ignore_ascii_case("no");
+        let mut cur: i32 = 0;
+        unsafe { SystemParametersInfoW(SPI_GETBEEP, 0, (&mut cur as *mut i32).cast(), 0) };
+        if (cur != 0) == on { format!("system sounds: beep already {}", if on { "on" } else { "off" }) } else { set_beep(on) }
     }
 }
 
