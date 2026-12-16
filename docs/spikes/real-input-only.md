@@ -67,7 +67,7 @@ structure, never by a product name list:
 1. Any node with `HIDVirtualDevice = Yes` → reject.
 2. A userland device (an `IOHIDResourceDeviceUserClient` in the ancestry,
    i.e. created with `IOHIDUserDevice`) → allowed **only** if its creator
-   (`IOUserClientCreator` "pid N, name") is `/usr/libexec/BTLEServer` or
+   (`IOUserClientCreator` "pid N, name") is `/usr/sbin/BTLEServer` (macOS 27; `/usr/libexec/BTLEServer` on older releases) or
    `/usr/sbin/bluetoothd`, the creator's code passes `anchor apple`
    (SecCode), and the device's `Transport` starts with "Bluetooth".
    Measured: **real Bluetooth LE keyboards and mice are `IOHIDUserDevice`s

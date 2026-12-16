@@ -172,6 +172,12 @@ enum RealInputFixtures {
                 builtIn += 1
                 #expect((try? HIDDeviceClassifier.classify(chain, creatorIsAppleDaemon: HIDDeviceClassifier.appleDaemonCheck).get()) != nil)
             }
+            // Connected Bluetooth keyboards and mice (made by Apple's daemons)
+            // must pass too: a wrong daemon path rejected them (2026-12-15).
+            if let creator = chain.lazy.compactMap({ $0.userClientCreator.flatMap(HIDDeviceCreator.init) }).first(where: { HIDDeviceClassifier.bluetoothDaemons[$0.name] != nil }),
+               chain.contains(where: { $0.transport?.hasPrefix("Bluetooth") == true }) {
+                #expect(HIDDeviceClassifier.appleDaemonCheck(creator), "\(creator.name) at pid \(creator.pid) failed the Apple daemon check")
+            }
         }
         // CI runners are VMs without a built-in keyboard; nothing to check there.
         _ = builtIn

@@ -81,8 +81,10 @@ public struct PhysicalHIDDevice: Sendable, Equatable {
 public enum HIDDeviceClassifier {
     /// Apple daemons that create userland HID devices for real Bluetooth
     /// peripherals, by executable path. Only these, Apple-signed.
+    /// BTLEServer runs from /usr/sbin on macOS 27 (owner's Bluetooth mouse
+    /// was rejected, 2026-12-15); /usr/libexec is kept for other releases.
     public static let bluetoothDaemons: [String: [String]] = [
-        "BTLEServer": ["/usr/libexec/BTLEServer"],
+        "BTLEServer": ["/usr/sbin/BTLEServer", "/usr/libexec/BTLEServer"],
         "bluetoothd": ["/usr/sbin/bluetoothd"],
     ]
 
