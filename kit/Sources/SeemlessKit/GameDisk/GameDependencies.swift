@@ -1,7 +1,7 @@
 import Foundation
 
 /// A game's dependencies as Steam declares them (runner contract §2A.11
-/// `--deps auto`): `installscript*.vdf` in the game folder and under
+/// `--deps auto`): `installscript*.vdf` (or `<appid>_install.vdf`) in the game folder and under
 /// `_CommonRedist`, "Run Process" entries (vcredist, DirectX, .NET, …).
 /// The files come from the Mac game folder and are read as untrusted text:
 /// only installers inside the folder (`%INSTALLDIR%\…`, no `..`, no links)
@@ -111,7 +111,7 @@ public enum GameDependencies {
                 var st = stat()
                 guard lstat(u.path(percentEncoded: false), &st) == 0 else { continue }
                 let lower = n.lowercased()
-                if st.st_mode & S_IFMT == S_IFREG, lower.hasPrefix("installscript"), lower.hasSuffix(".vdf") { scripts.append(u) }
+                if st.st_mode & S_IFMT == S_IFREG, isInstallScript(lower, top: top) { scripts.append(u) }
                 else if st.st_mode & S_IFMT == S_IFDIR, !top || lower == "_commonredist" { scan(u, depth: depth + 1, top: false) }
             }
         }
@@ -138,7 +138,10 @@ public enum GameDependencies {
                         if let bad { problems.append("\(name): \(bad)"); continue }
                         guard !steps.isEmpty else { continue }
                         if steps.contains(where: { $0.commandLine.utf8.count > 4096 || $0.commandLine.contains("\0") }) { problems.append("\(name): bad command line"); continue }
-                        let key = entry.string("HasRunKey").map { "run:" + $0.lowercased() }
+                        // Steam counts runs per HasRunKey; entries sharing one key with a
+                        // different MinimumHasRunValue are separate (R6 Siege: Ubisoft
+                        // Connect and Ubisoft Anti-Cheat share the app's key).
+                        let key = entry.string("HasRunKey").map { "run:" + $0.lowercased() + (entry.string("MinimumHasRunValue").map { "#" + $0 } ?? "") }
                             ?? "file:" + steps.map { $0.relative.joined(separator: "\\").lowercased() + " " + $0.commandLine }.joined(separator: ";")
                         guard keys.insert(key).inserted else { continue }
                         deps.append(GameDependency(name: String(name.prefix(100)), key: key, steps: steps))
@@ -147,6 +150,16 @@ public enum GameDependencies {
             }
         }
         return (deps, problems)
+    }
+
+    /// `installscript*.vdf` anywhere scanned, or Steam's `<appid>_install.vdf`
+    /// in the game folder itself (Rainbow Six Siege: `359550_install.vdf`).
+    static func isInstallScript(_ lower: String, top: Bool) -> Bool {
+        guard lower.hasSuffix(".vdf") else { return false }
+        if lower.hasPrefix("installscript") { return true }
+        guard top, lower.hasSuffix("_install.vdf") else { return false }
+        let id = lower.dropLast("_install.vdf".count)
+        return !id.isEmpty && id.count <= 10 && id.allSatisfy(\.isASCII) && id.allSatisfy(\.isNumber)
     }
 
     /// `%INSTALLDIR%\a\b.exe` → ["a", "b.exe"], an existing regular file

@@ -164,6 +164,11 @@ public struct LaunchOptions: Sendable, Equatable {
     /// (`QEMUCommand.environment`), e.g. another `NPT_D3D12_LIBRARY_PATH` or
     /// `VKD3D_SHADER_CACHE_PATH` for `seemlessctl bench d3d12` (WP7.10c).
     public var environmentOverrides: [String: String]
+    /// The virtual monitor's preferred mode at start (virtio-gpu `xres`/
+    /// `yres`, QEMU's default 1280×800 when nil): the VM's resolution
+    /// setting resolved against the Mac's displays
+    /// (`VMManager.initialDisplay`; docs/05 "Monitor resolution").
+    public var initialDisplay: GuestDisplayTarget?
 
     public init(
         display: Display = .cocoaWindow,
@@ -171,7 +176,8 @@ public struct LaunchOptions: Sendable, Equatable {
         startPaused: Bool = true,
         serialLog: URL? = nil,
         bootKeys: BootKeys? = nil,
-        environmentOverrides: [String: String] = [:]
+        environmentOverrides: [String: String] = [:],
+        initialDisplay: GuestDisplayTarget? = nil
     ) {
         self.display = display
         self.removableDrives = removableDrives
@@ -179,6 +185,7 @@ public struct LaunchOptions: Sendable, Equatable {
         self.serialLog = serialLog
         self.bootKeys = bootKeys
         self.environmentOverrides = environmentOverrides
+        self.initialDisplay = initialDisplay
     }
 }
 
@@ -399,15 +406,17 @@ public struct QEMUCommand: Sendable {
         #else
         let display = options.display == .cocoaWindow ? LaunchOptions.Display.exported : options.display
         #endif
+        // The preferred mode of scanout 0's EDID and display info at boot.
+        let mode = options.initialDisplay.map { ",xres=\($0.width),yres=\($0.height)" } ?? ""
         switch display {
         case .cocoaWindow:
-            a += ["-device", "virtio-ramfb-gl,hostmem=8G,blob=true,venus=true,neptune=true,max_outputs=2"]
+            a += ["-device", "virtio-ramfb-gl,hostmem=8G,blob=true,venus=true,neptune=true,max_outputs=2\(mode)"]
             a += ["-display", "cocoa,gl=es"]
         case .exported:
-            a += ["-device", "virtio-ramfb-gl,hostmem=8G,blob=true,venus=true,neptune=true,max_outputs=2"]
+            a += ["-device", "virtio-ramfb-gl,hostmem=8G,blob=true,venus=true,neptune=true,max_outputs=2\(mode)"]
             a += ["-display", "seemless,gl=es,service=\(DisplayExport.serviceName(for: run))"]
         case .headless:
-            a += ["-device", "virtio-ramfb,max_outputs=2"]
+            a += ["-device", "virtio-ramfb,max_outputs=2\(mode)"]
             a += ["-display", "none"]
         }
 

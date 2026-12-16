@@ -14,6 +14,7 @@ struct VMSettingsView: View {
     @State private var config: VMConfig
     @State private var saving = false
     @State private var systemSounds: Bool
+    @State private var resolution: DisplayResolution?
 
     init(original: VMConfig, locked: Bool, embedded: Bool = false) {
         self.original = original
@@ -21,6 +22,13 @@ struct VMSettingsView: View {
         self.embedded = embedded
         _config = State(initialValue: original)
         _systemSounds = State(initialValue: original.systemSounds)
+    }
+
+    /// The presets, plus a picked size that isn't one (from `seemlessctl`).
+    static func resolutionChoices(_ current: DisplayResolution) -> [DisplayResolution] {
+        var list = DisplayResolution.presets
+        if case .fixed = current, !list.contains(current) { list.append(current) }
+        return list
     }
 
     var body: some View {
@@ -93,6 +101,28 @@ struct VMSettingsView: View {
                     })) {
                         Text("Windows system sounds")
                         Text("Off: only programs make sound (no startup, sign-in, error or notification sounds). On: Windows’ default sounds. Applies right away.")
+                    }
+                }
+                Section("Display") {
+                    // Applied at once, also while the VM runs.
+                    let prefs = model.displayPreferences(original.name)
+                    let current = resolution ?? prefs.resolution
+                    let auto = GuestDisplayTarget.resolve(.auto, scaling: prefs.scaling, displays: HostDisplay.current())
+                    Picker(selection: Binding(get: { current }, set: { r in
+                        resolution = r
+                        var p = model.displayPreferences(original.name)
+                        p.resolution = r
+                        model.setDisplayPreferences(original.name, p)
+                    })) {
+                        Text(auto.map { "Match the Mac’s display (\($0.width) × \($0.height))" } ?? "Match the Mac’s display")
+                            .tag(DisplayResolution.auto)
+                        Divider()
+                        ForEach(Self.resolutionChoices(current), id: \.self) { r in
+                            if case .fixed(let w, let h) = r { Text("\(w) × \(h)").tag(r) }
+                        }
+                    } label: {
+                        Text("Windows resolution")
+                        Text("Match follows the Mac’s built-in display: its points with Standard scaling, its pixels with Retina (Display ▸ Scaling). Used when the VM starts and in Zen; the desktop window then sizes Windows to itself. A picked resolution stays put and the window scales it.")
                     }
                 }
                 HardwareIdentityFields(identity: $config.hardwareIdentity,

@@ -481,7 +481,8 @@ final class AppModel {
                     do {
                         broker = try await ZenBroker.start(vm: name, run: remote.record.run, agentSocket: agentSocket,
                                                            input: input, pointsPerPixel: scale, layout: manager.store.layout,
-                                                           atlas: prefs.zenAtlas, developer: developer)
+                                                           atlas: prefs.zenAtlas, developer: developer,
+                                                           resolution: prefs.resolution, scaling: prefs.scaling)
                     } catch { await input.close(); throw error }
                     broker.onEnd = { ended, reason in
                         NSLog("Seemless %@: Zen ended: %@", ended.vm, reason ?? "the VM stopped")
@@ -507,6 +508,8 @@ final class AppModel {
             do {
                 var options = ZenSession.Options()
                 options.atlas = prefs.zenAtlas
+                options.resolution = prefs.resolution
+                options.scaling = prefs.scaling
                 options.input = try await manager.guestInput(name)
                 let session: ZenSession
                 do {
@@ -778,6 +781,9 @@ final class AppModel {
     }
 
     func setDisplayPreferences(_ name: String, _ prefs: DisplayPreferences) {
+        // A new resolution applies to a running Zen at once (docs/05 "Monitor resolution").
+        zenBrokers[name]?.setResolution(prefs.resolution)
+        zenSessions[name]?.setResolution(prefs.resolution)
         if let s = desktopSessions[name] {
             s.update(prefs)
         } else if let manager {

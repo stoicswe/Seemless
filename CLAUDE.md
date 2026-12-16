@@ -188,7 +188,7 @@ and shows each Windows window as a native Mac window. The plan lives in
   applied after a clean unmount or kept pending (`seemlessctl game-disk
   pending|apply|discard [--root]`; `game-disk serve|commit` for
   experiments); `--deps auto` (default) installs the game's Steam
-  `installscript.vdf` redistributables via the service, recorded in
+  `installscript.vdf` (or `<appid>_install.vdf`) redistributables via the service, recorded in
   `vms/<name>/game-dependencies.json`. Tests: `--filter
   "ExFATVolume|GameDiskCommit|GamePlayRule|GameDependency"`.
 - Real peripherals only (owner, non-optional; `docs/spikes/real-input-only.md`):

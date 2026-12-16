@@ -43,6 +43,7 @@ struct ZenCommand: AsyncParsableCommand {
             print("app-hosts \(p.zenAppHosts ? "on" : "off")")
             print("atlas     \(p.zenAtlas ? "on" : "off")")
             print("scaling   \(p.scaling.rawValue)")
+            print("resolution \(p.resolution) (seemlessctl vm set --resolution)")
             print("notifications \(p.notifications ? "on" : "off")")
         }
     }

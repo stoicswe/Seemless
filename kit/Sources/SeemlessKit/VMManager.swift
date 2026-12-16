@@ -126,9 +126,20 @@ public actor VMManager {
         }
     }
 
-    /// Starts a VM owned by this process.
+    /// The virtual monitor's mode at start: the VM's resolution setting
+    /// (`DisplayPreferences.resolution`, auto by default) resolved against
+    /// the Mac's displays now. Nil (QEMU's default) with no display to follow.
+    public nonisolated func initialDisplay(_ name: String, displays: [HostDisplay] = HostDisplay.current()) -> GuestDisplayTarget? {
+        let prefs = DisplayPreferences.load(store.files(for: name))
+        return GuestDisplayTarget.resolve(prefs.resolution, scaling: prefs.scaling, displays: displays)
+    }
+
+    /// Starts a VM owned by this process. Without `options.initialDisplay`,
+    /// a VM with a display starts at its resolution setting (`initialDisplay`).
     public func start(_ name: String, options: LaunchOptions = LaunchOptions(), resume: Bool = true) async throws {
         guard !(await status(of: name)).isActive else { throw ManagerError.running(name) }
+        var options = options
+        if options.initialDisplay == nil, options.display != .headless { options.initialDisplay = initialDisplay(name) }
         let config = try store.load(name)
         let missing = config.media.filter { !$0.exists }.map(\.path)
         guard missing.isEmpty else { throw ManagerError.mediaMissing(missing) }

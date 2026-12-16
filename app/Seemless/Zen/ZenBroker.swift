@@ -14,6 +14,9 @@ final class ZenBroker {
     private let run: RunPaths
     private let layout: StorageLayout
     private let pointsPerPixel: CGFloat
+    /// The VM's monitor resolution and scaling (docs/05 "Monitor resolution").
+    private var resolution = DisplayResolution.auto
+    private var scaling = DisplayScaling.standard
     /// The main app holds the atlas lease (the VM's per-window capture setting).
     private var holdsAtlas = true
     private var developer = DeveloperSettings()
@@ -34,6 +37,9 @@ final class ZenBroker {
     private var stopped = false
     private var serial = 0
     private var lastDisplayRequest: (width: Int, height: Int)?
+    /// Asks again while Windows ignores the request (it does for a while
+    /// after it starts; docs/05 "Monitor resolution").
+    private var displaySettle: DisplayStartSize?
     /// The relay's events, validated, for growing the display (WP5.4).
     private var atlas = ZenAtlas()
     private var atlasGrowth = ZenAtlasGrowth()
@@ -77,7 +83,8 @@ final class ZenBroker {
     /// `atlas`: the VM's per-window capture setting (`DisplayPreferences.zenAtlas`).
     /// `developer`: the app's developer settings, passed on to each host.
     static func start(vm: String, run: RunPaths, agentSocket: URL, input qmp: QMPClient, pointsPerPixel: CGFloat,
-                      layout: StorageLayout, atlas: Bool, developer: DeveloperSettings) async throws -> ZenBroker {
+                      layout: StorageLayout, atlas: Bool, developer: DeveloperSettings,
+                      resolution: DisplayResolution = .auto, scaling: DisplayScaling = .standard) async throws -> ZenBroker {
         let display = try DisplayClient(run: run)
         var size: (width: Int, height: Int)?
         for _ in 0..<50 {
@@ -108,6 +115,8 @@ final class ZenBroker {
                                agent: agent, qmp: qmp, socketDir: dir, size: size)
         broker.holdsAtlas = atlas
         broker.developer = developer
+        broker.resolution = resolution
+        broker.scaling = scaling
         await broker.agentRelay.start()
         broker.begin()
         return broker
@@ -171,6 +180,7 @@ final class ZenBroker {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard let self else { return }
                 self.checkDisplaySize()
+                self.checkDisplaySettle()
             }
         })
         observers.append(NotificationCenter.default.addObserver(
@@ -217,9 +227,8 @@ final class ZenBroker {
             return
         case .atlasFrame(let f):
             // Hosts draw; the broker only grows the display when windows don't fit.
-            if (try? atlas.apply(f)) != nil, !gameMode.isActive, let screen = NSScreen.screens.first {
-                let base = ZenGeometry.guestDisplaySize(forUsableArea: screen.visibleFrame.size, pointsPerPixel: pointsPerPixel)
-                if atlasGrowth.update(atlas, base: base) { requestDisplaySize() }
+            if (try? atlas.apply(f)) != nil, !gameMode.isActive {
+                if atlasGrowth.update(atlas, base: baseDisplay().size) { requestDisplaySize() }
             }
             return
         default: return
@@ -407,6 +416,21 @@ final class ZenBroker {
 
     // MARK: Display size (as single-process Zen does)
 
+    /// Polled with the display size: asks again while Windows ignores the
+    /// last request (`DisplayStartSize`); never during game mode.
+    private func checkDisplaySettle() {
+        guard var settle = displaySettle else { return }
+        guard !gameMode.isActive else { displaySettle = nil; return }
+        guard let sc = display.scanout() else { return }
+        if settle.observe(frameSource: display.latestFrame()?.source, width: sc.width, height: sc.height,
+                          generation: sc.generation, now: now) {
+            let r = settle.request
+            NSLog("Zen %@: Windows is at %dx%d; asking for %dx%d again", vm, sc.width, sc.height, r.width, r.height)
+            try? display.requestSize(width: r.width, height: r.height, widthMM: r.widthMM, heightMM: r.heightMM)
+        }
+        displaySettle = settle.done ? nil : settle
+    }
+
     private func checkDisplaySize() {
         guard !stopped, let s = display.scanout(), s.width > 0, s.height > 0,
               s.width != model.bounds.width || s.height != model.bounds.height else { return }
@@ -435,9 +459,26 @@ final class ZenBroker {
         }
     }
 
+    /// The display wanted before atlas growth: the VM's resolution (auto:
+    /// the built-in display's size at the VM's scaling).
+    private func baseDisplay() -> GuestDisplayTarget {
+        let area = NSScreen.screens.first?.visibleFrame.size ?? CGSize(width: 1280, height: 800)
+        return ZenGeometry.baseDisplay(resolution: resolution, scaling: scaling, displays: HostDisplay.current(),
+                                       usableArea: area, pointsPerPixel: pointsPerPixel)
+    }
+
+    /// VM Settings ▸ Display changed the resolution while Zen runs.
+    func setResolution(_ r: DisplayResolution) {
+        guard r != resolution else { return }
+        resolution = r
+        requestDisplaySize()
+    }
+
     private func requestDisplaySize() {
         guard !stopped, let screen = NSScreen.screens.first else { return }
-        var size = atlasGrowth.size(base: ZenGeometry.guestDisplaySize(forUsableArea: screen.visibleFrame.size, pointsPerPixel: pointsPerPixel))
+        let base = baseDisplay()
+        var size = atlasGrowth.size(base: base.size)
+        var mm = size == base.size ? (width: base.widthMM, height: base.heightMM) : (width: 0, height: 0)
         if gameMode.isActive {
             // Never fight a game's own mode change (WP7.1).
             guard gameMode.resized else { return }
@@ -446,18 +487,23 @@ final class ZenBroker {
                 NSLog("Zen %@: the guest kept %dx%d after asking for %dx%d: no game resize", vm, model.bounds.width, model.bounds.height, last.width, last.height)
                 return
             }
-            size = ZenLetterbox.guestDisplaySize(forScreen: screen.frame.size, pointsPerPixel: pointsPerPixel)
+            size = GuestDisplayTarget.gameSize(resolution, screen: screen.frame.size, pointsPerPixel: pointsPerPixel)
+            mm = (0, 0)
             NSLog("Zen %@: asking for a %dx%d display for the game (now %dx%d)", vm, size.width, size.height, model.bounds.width, model.bounds.height)
         }
         if let last = lastDisplayRequest, last == size { return }
         lastDisplayRequest = size
-        var mm = (width: 0, height: 0)
-        if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
+        if mm == (0, 0), let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
             let content = CGSize(width: CGFloat(size.width) * pointsPerPixel, height: CGFloat(size.height) * pointsPerPixel)
             mm = DisplayResize.physicalSize(forContent: content, screenPoints: screen.frame.size, screenMillimetres: CGDisplayScreenSize(id))
         }
+        displaySettle = gameMode.isActive ? nil
+            : DisplayStartSize(target: GuestDisplayTarget(width: size.width, height: size.height, widthMM: mm.width, heightMM: mm.height),
+                               askedAt: display.scanout()?.generation ?? 0, now: now)
         do {
             try display.requestSize(width: size.width, height: size.height, widthMM: mm.width, heightMM: mm.height)
+            NSLog("Zen %@: asked the guest for a %dx%d display (resolution %@, now %dx%d)", vm, size.width, size.height,
+                  resolution.description, model.bounds.width, model.bounds.height)
         } catch {
             NSLog("Zen %@: display size request failed: %@", vm, String(describing: error))
         }

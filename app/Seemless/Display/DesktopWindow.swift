@@ -13,7 +13,9 @@ import SeemlessKit
 /// - Resizing the window, entering full screen or moving to a screen with
 ///   another scale asks the guest for a matching resolution
 ///   (`DisplayClient.requestSize`, with the physical size for its EDID).
-///   A resolution Windows picks itself reshapes the window instead.
+///   A resolution Windows picks itself reshapes the window instead. With
+///   a picked VM resolution (`DisplayPreferences.resolution`, not auto)
+///   the guest keeps that size and the window scales it.
 /// - `DisplayPreferences` (per VM) choose standard or Retina scaling and
 ///   the keyboard style.
 ///
@@ -44,6 +46,10 @@ final class DesktopSession: NSObject, NSWindowDelegate {
     /// The size last asked of the guest; a scanout of (about) this size is
     /// our answer, anything else is the guest's own choice.
     private var lastRequest: (width: Int, height: Int)?
+    /// A picked resolution is asked for again while Windows ignores it (as
+    /// it does for a while after it starts; `DisplayStartSize`).
+    private var fixedSettle: DisplayStartSize?
+    private let started = ContinuousClock.now
     private var resizeDebounce: Task<Void, Never>?
     private var notice: NSTitlebarAccessoryViewController?
     private var stopped = false
@@ -207,7 +213,7 @@ final class DesktopSession: NSObject, NSWindowDelegate {
     /// window keeps the guest's aspect ratio and scales it.
     private func applySizeRules() {
         let ppp = pixelsPerPoint
-        if preferences.resizeGuest {
+        if preferences.windowResizesGuest {
             window.resizeIncrements = CGSize(width: 1, height: 1)
             window.contentMinSize = CGSize(width: CGFloat(DisplayResize.minimum.width) / ppp,
                                            height: CGFloat(DisplayResize.minimum.height) / ppp)
@@ -222,7 +228,12 @@ final class DesktopSession: NSObject, NSWindowDelegate {
     /// Asks the guest for the resolution that fills the window at the
     /// current scaling. No-op when it already has it.
     func requestGuestSize() {
-        guard preferences.resizeGuest, !stopped else { return }
+        guard !stopped else { return }
+        if case .fixed(let w, let h) = preferences.resolution {
+            requestFixedSize(width: w, height: h)
+            return
+        }
+        guard preferences.windowResizesGuest else { return }
         let content = view.bounds.size
         guard content.width > 0, content.height > 0 else { return }
         let size = DisplayResize.guestSize(forContent: content, pixelsPerPoint: pixelsPerPoint)
@@ -240,6 +251,24 @@ final class DesktopSession: NSObject, NSWindowDelegate {
             if logSizeRequests {
                 NSLog("Seemless display %@: requested %dx%d (%dx%d mm)", vm, size.width, size.height, mm.width, mm.height)
             }
+        } catch {
+            NSLog("Seemless display %@: size request failed: %@", vm, String(describing: error))
+        }
+    }
+
+    /// A picked resolution (VM Settings ▸ Display): asked for once; the
+    /// window scales it like with "resize Windows" off.
+    private func requestFixedSize(width: Int, height: Int) {
+        if width == geometry.guestWidth, height == geometry.guestHeight { lastRequest = (width, height); return }
+        if let last = lastRequest, last == (width, height) { return }
+        let target = GuestDisplayTarget.resolve(preferences.resolution, scaling: preferences.scaling,
+                                                displays: HostDisplay.current())
+        do {
+            try display.requestSize(width: width, height: height, widthMM: target?.widthMM ?? 0, heightMM: target?.heightMM ?? 0)
+            lastRequest = (width, height)
+            fixedSettle = DisplayStartSize(target: target ?? GuestDisplayTarget(width: width, height: height),
+                                           askedAt: display.scanout()?.generation ?? 0, now: secondsSinceStart)
+            if logSizeRequests { NSLog("Seemless display %@: requested the VM's resolution %dx%d", vm, width, height) }
         } catch {
             NSLog("Seemless display %@: size request failed: %@", vm, String(describing: error))
         }
@@ -265,12 +294,28 @@ final class DesktopSession: NSObject, NSWindowDelegate {
         requestGuestSize()
     }
 
+    private var secondsSinceStart: TimeInterval { Double((ContinuousClock.now - started).components.seconds) }
+
+    /// Polled: re-asks for a picked resolution Windows hasn't taken yet.
+    private func checkFixedSettle() {
+        guard var settle = fixedSettle else { return }
+        guard case .fixed = preferences.resolution, let sc = display.scanout() else { fixedSettle = nil; return }
+        if settle.observe(frameSource: display.latestFrame()?.source, width: sc.width, height: sc.height,
+                          generation: sc.generation, now: secondsSinceStart) {
+            let r = settle.request
+            try? display.requestSize(width: r.width, height: r.height, widthMM: r.widthMM, heightMM: r.heightMM)
+            if logSizeRequests { NSLog("Seemless display %@: Windows is at %dx%d; asked for %dx%d again", vm, sc.width, sc.height, r.width, r.height) }
+        }
+        fixedSettle = settle.done ? nil : settle
+    }
+
     /// Polled: the guest's resolution changed.
     private func checkDisplaySize() {
+        checkFixedSettle()
         guard let s = display.scanout(), geometry.update(guestWidth: s.width, guestHeight: s.height) else { return }
         view.geometry = geometry
         window.subtitle = "\(s.width) × \(s.height)"
-        if !preferences.resizeGuest {
+        if !preferences.windowResizesGuest {
             window.contentAspectRatio = geometry.aspectRatio
             window.contentMinSize = CGSize(width: 320, height: 320 * geometry.aspectRatio.height / geometry.aspectRatio.width)
             guard !isFullScreen else { return }

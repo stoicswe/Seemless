@@ -83,8 +83,11 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// The last `SetWindowRect` per window, to learn app minimum sizes.
     private var lastSizeRequest: [UInt64: GuestRect] = [:]
     private var lastDisplayRequest: (width: Int, height: Int)?
+    /// Asks again while Windows ignores the request (it does for a while
+    /// after it starts; docs/05 "Monitor resolution").
+    private var displaySettle: DisplayStartSize?
     private var focusOnFirstWindow = true
-    let options: Options
+    private(set) var options: Options
     /// The guest z-order as far as the host knows it, for tier 2 only: a
     /// desktop crop is right only while nothing covers the window there.
     private var stack = ZenGuestStack()
@@ -178,6 +181,10 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         /// off turns tier 1 off (tier 2 crops only).
         var atlas = true
         var holdsAtlas: Bool { showOnly == nil && atlas }
+        /// The VM's monitor resolution and scaling (`DisplayPreferences`;
+        /// auto: the built-in display, docs/05 "Monitor resolution").
+        var resolution = DisplayResolution.auto
+        var scaling = DisplayScaling.standard
     }
     /// What the session asks the agent for.
     nonisolated static let capabilities = [AgentHandshake.Capability.core, AgentHandshake.Capability.windows,
@@ -351,6 +358,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
                 try? await Task.sleep(for: .milliseconds(250))
                 guard let self else { return }
                 self.checkDisplaySize()
+                self.checkDisplaySettle()
                 ticks += 1
                 if stats, ticks % 40 == 0 { self.logStats() }   // every 10 s
             }
@@ -635,6 +643,21 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         for id in Array(hoverThrottle.keys) { hoverThrottle[id] = nil }
     }
 
+    /// Polled with the display size: asks again while Windows ignores the
+    /// last request (`DisplayStartSize`); never during game mode.
+    private func checkDisplaySettle() {
+        guard var settle = displaySettle else { return }
+        guard !gameMode.isActive else { displaySettle = nil; return }
+        guard let sc = display.scanout() else { return }
+        if settle.observe(frameSource: display.latestFrame()?.source, width: sc.width, height: sc.height,
+                          generation: sc.generation, now: now) {
+            let r = settle.request
+            NSLog("Zen %@: Windows is at %dx%d; asking for %dx%d again", vm, sc.width, sc.height, r.width, r.height)
+            try? display.requestSize(width: r.width, height: r.height, widthMM: r.widthMM, heightMM: r.heightMM)
+        }
+        displaySettle = settle.done ? nil : settle
+    }
+
     private func checkDisplaySize() {
         guard !stopped, let s = display.scanout(), s.width > 0, s.height > 0,
               s.width != geometry.guestWidth || s.height != geometry.guestHeight else { return }
@@ -656,20 +679,33 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         relayout()
     }
 
-    /// Asks the guest for a display as large as the Mac screen's usable
-    /// area plus the taskbar, so Zen windows can grow to fill the screen
-    /// (docs/05 "Geometry model"). The guest driver decides: viogpu3d
-    /// follows within a second; Windows' basic display driver ignores it and
-    /// keeps its size (wp42, 800x600). `checkDisplaySize` picks up the change.
-    /// The display that fits the Mac screen's usable area (before atlas growth).
-    private func baseDisplaySize() -> (width: Int, height: Int) {
+    /// The display Zen wants before atlas growth: the VM's resolution
+    /// (auto: the built-in display's size at the VM's scaling).
+    private func baseDisplay() -> GuestDisplayTarget {
         let area = NSScreen.screens.first?.visibleFrame.size ?? CGSize(width: 1280, height: 800)
-        return ZenGeometry.guestDisplaySize(forUsableArea: area, pointsPerPixel: geometry.pointsPerPixel)
+        return ZenGeometry.baseDisplay(resolution: options.resolution, scaling: options.scaling, displays: HostDisplay.current(),
+                                       usableArea: area, pointsPerPixel: geometry.pointsPerPixel)
     }
 
+    private func baseDisplaySize() -> (width: Int, height: Int) { baseDisplay().size }
+
+    /// VM Settings ▸ Display changed the resolution while Zen runs.
+    func setResolution(_ r: DisplayResolution) {
+        guard r != options.resolution else { return }
+        options.resolution = r
+        requestDisplaySize()
+    }
+
+    /// Asks the guest for the VM's resolution (auto: the built-in display;
+    /// docs/05 "Monitor resolution"), grown when windows don't fit the atlas.
+    /// The guest driver decides: viogpu3d follows within a second; Windows'
+    /// basic display driver ignores it and keeps its size (wp42, 800x600).
+    /// `checkDisplaySize` picks up the change.
     private func requestDisplaySize() {
         guard options.drivesDisplaySize, let screen = NSScreen.screens.first else { return }
-        var size = atlasGrowth.size(base: baseDisplaySize())
+        let base = baseDisplay()
+        var size = atlasGrowth.size(base: base.size)
+        var mm = size == base.size ? (width: base.widthMM, height: base.heightMM) : (width: 0, height: 0)
         if gameMode.isActive {
             // Never fight a game's own mode change; ask for the whole screen
             // only when game mode decided so on entry.
@@ -681,15 +717,18 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
                 if Self.stats { NSLog("Zen %@: the guest kept %dx%d after asking for %dx%d: no game resize", vm, geometry.guestWidth, geometry.guestHeight, last.width, last.height) }
                 return
             }
-            size = ZenLetterbox.guestDisplaySize(forScreen: screen.frame.size, pointsPerPixel: geometry.pointsPerPixel)
+            size = GuestDisplayTarget.gameSize(options.resolution, screen: screen.frame.size, pointsPerPixel: geometry.pointsPerPixel)
+            mm = (0, 0)
         }
         if let last = lastDisplayRequest, last == size { return }
         lastDisplayRequest = size
-        var mm = (width: 0, height: 0)
-        if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
+        if mm == (0, 0), let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
             let content = CGSize(width: CGFloat(size.width) * geometry.pointsPerPixel, height: CGFloat(size.height) * geometry.pointsPerPixel)
             mm = DisplayResize.physicalSize(forContent: content, screenPoints: screen.frame.size, screenMillimetres: CGDisplayScreenSize(id))
         }
+        displaySettle = gameMode.isActive ? nil
+            : DisplayStartSize(target: GuestDisplayTarget(width: size.width, height: size.height, widthMM: mm.width, heightMM: mm.height),
+                               askedAt: display.scanout()?.generation ?? 0, now: now)
         do {
             try display.requestSize(width: size.width, height: size.height, widthMM: mm.width, heightMM: mm.height)
             if Self.stats { NSLog("Zen %@: asked the guest for a %dx%d display (now %dx%d)", vm, size.width, size.height, geometry.guestWidth, geometry.guestHeight) }

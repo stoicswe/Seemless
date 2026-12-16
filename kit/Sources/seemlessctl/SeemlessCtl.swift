@@ -869,6 +869,7 @@ struct VMCommand: AsyncParsableCommand {
         func run() async throws {
             let config = try vm.store().load(vm.name)
             printConfig(config)
+            printResolution(VMManager(layout: vm.layout, stack: try vm.stack()), vm.name)
             if let remote = VMRemote.attach(vm.files) {
                 print("running  QEMU pid \(remote.record.qemuPID), since \(remote.record.startedAt)")
             } else {
@@ -926,9 +927,14 @@ struct VMCommand: AsyncParsableCommand {
             for (i, path) in usb.enumerated() { drives.append(try drive("usb\(i)", path, cdrom: false)) }
             let keys: BootKeys? = firmwareSetup ? .firmwareSetup : cdPrompt ? .cdPrompt : nil
             let display: LaunchOptions.Display = headless ? .headless : exportDisplay ? .exported : .cocoaWindow
+            // The VM's resolution setting (auto: the Mac's built-in display).
+            let prefs = DisplayPreferences.load(store.files(for: vm.name))
+            let initial = headless ? nil : GuestDisplayTarget.resolve(prefs.resolution, scaling: prefs.scaling,
+                                                                      displays: HostDisplay.current())
             let options = LaunchOptions(display: display, removableDrives: drives,
                                         startPaused: true, serialLog: serialLog.map { URL(filePath: $0) },
-                                        bootKeys: keys)
+                                        bootKeys: keys, initialDisplay: initial)
+            if let initial { print("display: \(initial.width)x\(initial.height) (resolution \(prefs.resolution))") }
             let runDir = vm.layout.runDirectory(pid: getpid())
             let process = VMProcess(config: config, stack: stack, files: store.files(for: vm.name),
                                     options: options, runDirectory: runDir)
@@ -964,6 +970,16 @@ struct VMCommand: AsyncParsableCommand {
                 }
                 linkTask = Task { await link.run() }
             }
+            // Windows restores its saved mode at boot: ask for the VM's
+            // resolution once its display driver draws (docs/05 "Monitor resolution").
+            var sizeTask: Task<Void, Never>?
+            if exportDisplay, let initial {
+                sizeTask = Task {
+                    _ = await DisplayStartSize.apply(initial, run: run) {
+                        print("[\(Date().formatted(date: .omitted, time: .standard))] \($0)")
+                    }
+                }
+            }
             // An agent older than the guest tools is updated in place, at
             // once (docs/06 "Automatic tools updates"). `vm run` never
             // installs into a VM without an agent: it may be installing Windows.
@@ -982,6 +998,7 @@ struct VMCommand: AsyncParsableCommand {
             await process.waitForExitIndefinitely()
             await toolsManager?.stopToolsAutomation(vm.name)
             linkTask?.cancel()
+            sizeTask?.cancel()
             stopper.cancel()
             watcher.cancel()
             if case .crashed(let why) = await process.state {
@@ -1000,7 +1017,7 @@ struct VMCommand: AsyncParsableCommand {
 
     struct Set: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Change a stopped VM's settings (--system-sounds also while it runs).",
+            abstract: "Change a stopped VM's settings (--system-sounds and --resolution also while it runs).",
             discussion: "A bigger --disk grows the disk image; Windows still has to extend its partition. Disks cannot shrink.")
         @OptionGroup var vm: VMSelection
         @Option(help: "vCPUs.") var cpus: Int?
@@ -1033,9 +1050,24 @@ struct VMCommand: AsyncParsableCommand {
         @Flag(help: "New random serial numbers and UUID for the physical PC identity.") var identityNewSerials = false
         @Option(help: ArgumentHelp("Windows system sounds: on (Windows' default scheme) or off (default; only programs make sound). Works while the VM runs.", valueName: "on|off"))
         var systemSounds: String?
+        @Option(help: ArgumentHelp("Windows' monitor resolution: auto (default; the Mac's built-in display, its points with standard scaling, its pixels with retina) or WIDTHxHEIGHT. Used from the next VM start and Zen start.", valueName: "auto|WxH"))
+        var resolution: String?
+
+        func validate() throws {
+            if let resolution {
+                do { _ = try DisplayResolution(parsing: resolution) } catch { throw ValidationError("--resolution: \(error)") }
+            }
+        }
 
         func run() async throws {
             let manager = VMManager(layout: vm.layout, stack: try vm.stack())
+            if let resolution {
+                let files = manager.store.files(for: vm.name)
+                _ = try manager.store.load(vm.name)
+                var p = DisplayPreferences.load(files)
+                p.resolution = try DisplayResolution(parsing: resolution)
+                try p.save(files)
+            }
             if let systemSounds {
                 guard systemSounds == "on" || systemSounds == "off" else { throw ValidationError("--system-sounds must be on or off") }
                 try await manager.setSystemSounds(vm.name, systemSounds == "on")
@@ -1092,12 +1124,13 @@ struct VMCommand: AsyncParsableCommand {
             if identityNewSerials { c.hardwareIdentity.seed = HardwareIdentity.randomSeed() }
             let identityChanged = c.hardwareIdentity.enabled
                 && c.hardwareIdentity != (try? manager.store.load(vm.name))?.hardwareIdentity
-            // Only --system-sounds given: no stopped-VM update needed.
-            if c != loaded || systemSounds == nil { c = try await manager.update(c) }
+            // Only --system-sounds or --resolution given: no stopped-VM update needed.
+            if c != loaded || (systemSounds == nil && resolution == nil) { c = try await manager.update(c) }
             if identityChanged {
                 print("note: Windows sees different hardware from the next start; an activated Windows may ask to reactivate. Snapshot the disk first (seemlessctl disk snapshot).")
             }
             printConfig(c)
+            printResolution(manager, vm.name)
         }
 
         func parseForward(_ s: String) throws -> VMConfig.PortForward {
@@ -1703,6 +1736,22 @@ struct Paths: ParsableCommand {
 }
 
 // MARK: - helpers
+
+/// `resolution auto (1512x982 now, built-in display)`.
+func printResolution(_ manager: VMManager, _ name: String) {
+    let prefs = DisplayPreferences.load(manager.store.files(for: name))
+    let displays = HostDisplay.current()
+    var line = "display  resolution \(prefs.resolution), \(prefs.scaling.rawValue) scaling"
+    if prefs.resolution.isAuto {
+        if let t = GuestDisplayTarget.resolve(.auto, scaling: prefs.scaling, displays: displays),
+           let d = HostDisplay.autoTarget(displays) {
+            line += " (now \(t.width)x\(t.height), the \(d.isBuiltin ? "built-in" : "main") display)"
+        } else {
+            line += " (no Mac display found: QEMU's default 1280x800)"
+        }
+    }
+    print(line)
+}
 
 func printConfig(_ c: VMConfig) {
     print("name     \(c.name)")

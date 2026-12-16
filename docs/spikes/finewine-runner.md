@@ -890,7 +890,10 @@ measurements: [S7-shared-folders.md](S7-shared-folders.md) §4–§7.
   `{game}`.
 - **`--deps auto`** (default): after the mount and before the game
   starts, Seemless reads every `installscript*.vdf` in the game folder and
-  under `_CommonRedist` (Steam's "Run Process" entries), runs each one this
+  under `_CommonRedist`, plus Steam's `<appid>_install.vdf` in the game
+  folder (Rainbow Six Siege's Ubisoft Connect, 2026-12-15) ("Run Process"
+  entries; entries sharing a `HasRunKey` with different
+  `MinimumHasRunValue`s are separate), runs each one this
   VM has no record of from the game disk through the service (as SYSTEM,
   hidden, with Steam's own `command N` arguments; `.msi` via
   `msiexec /i … /qn`; the game's own installers, nothing bundled) and

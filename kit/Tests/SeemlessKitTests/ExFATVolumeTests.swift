@@ -378,6 +378,30 @@ func sh(_ args: [String]) -> (Int32, String) {
         #expect(problems.count == 3, "\(problems)")         // Evil, Abs, Missing
     }
 
+    @Test func readsSteamsAppIDInstallScript() throws {
+        // Shape of Rainbow Six Siege's 359550_install.vdf (2026-12-15).
+        let r6 = #"""
+        "InstallScript" { "Run Process" {
+            "Ubisoft Connect PC Client" { "HasRunKey" "HKEY_LOCAL_MACHINE\\Software\\Valve\\Steam\\Apps\\359550" "process 1" "%INSTALLDIR%\\UbisoftConnectInstaller.exe" "command 1" "/S" }
+            "Ubisoft Anti-Cheat" { "HasRunKey" "HKEY_LOCAL_MACHINE\\Software\\Valve\\Steam\\Apps\\359550" "MinimumHasRunValue" "9" "process 1" "%INSTALLDIR%\\Sentinel\\UbisoftAntiCheatInstaller.exe" "command 1" "/S" }
+            "EasyAntiCheat" { "process 1" "%INSTALLDIR%\\EasyAntiCheat\\install.bat" "command 1" "" }
+        } }
+        """#
+        let dir = try folder([
+            "359550_install.vdf": r6,
+            "UbisoftConnectInstaller.exe": "MZ",
+            "Sentinel/UbisoftAntiCheatInstaller.exe": "MZ",
+            "EasyAntiCheat/install.bat": "@echo off",
+            "Sub/123_install.vdf": #""InstallScript" { "Run Process" { "NotRead" { "process 1" "%INSTALLDIR%\\UbisoftConnectInstaller.exe" } } }"#,
+            "abc_install.vdf": #""InstallScript" { "Run Process" { "NotRead2" { "process 1" "%INSTALLDIR%\\UbisoftConnectInstaller.exe" } } }"#,
+        ])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (deps, problems) = GameDependencies.find(in: dir)
+        #expect(deps.map(\.name) == ["Ubisoft Connect PC Client", "Ubisoft Anti-Cheat"], "\(deps) \(problems)")
+        #expect(deps.first?.steps == [.init(relative: ["UbisoftConnectInstaller.exe"], commandLine: "/S")])
+        #expect(problems.count == 1, "\(problems)")     // install.bat isn't an .exe or .msi
+    }
+
     @Test func linksAndBadTextAreRefused() throws {
         let dir = try folder([
             "installscript.vdf": #""InstallScript" { "Run Process" { "L" { "process 1" "%INSTALLDIR%\\link\\x.exe" } } }"#,
