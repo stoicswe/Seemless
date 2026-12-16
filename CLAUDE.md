@@ -145,6 +145,12 @@ and shows each Windows window as a native Mac window. The plan lives in
   agent with the user's elevated token (`svc/src/launch.rs`). In the guest,
   `seemless-agent-svc power` prints the power values (`power apply` sets
   them); `HKLM\SOFTWARE\Seemless\Agent` `ElevateSession`=0 runs it unelevated.
+- Game capture (agent 0.0.24, docs/06 "Game capture"): without the Xbox Game
+  Bar package the service sets Game DVR off at every start (HKLM policy,
+  default profile, user before each session start; `svc/src/gamedvr.rs`),
+  so games don't trigger the `ms-gamingoverlay` Open With prompt; Lean's
+  recipe has `registry/game-dvr.reg`. In the guest `seemless-agent-svc
+  gamedvr [apply]`.
 - Agent protocol (M4): schema `proto/seemless.proto`; after editing it run
   `scripts/gen-proto.sh` (Swift; `--check` in CI). Rust regenerates on build.
   `seemlessctl mock-agent --socket /tmp/x.sock [--script proto/mock/notepad.json]`

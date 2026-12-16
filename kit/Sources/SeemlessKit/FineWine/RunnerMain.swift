@@ -18,9 +18,13 @@ public enum RunnerMain {
             self.stderr = stderr
         }
 
-        public static let standard = IO(
-            stdout: { d in FileHandle.standardOutput.write(d) },
-            stderr: { d in FileHandle.standardError.write(d) })
+        /// fd 1 and 2 through `RunnerOutput`: FineWine may close either
+        /// pipe at any time, and a write to it must never end the runner
+        /// (`FileHandle.write(_:)` raises an Objective-C exception on EPIPE).
+        public static let standard: IO = {
+            let out = RunnerOutput(fd: STDOUT_FILENO), err = RunnerOutput(fd: STDERR_FILENO)
+            return IO(stdout: { out.write($0) }, stderr: { err.write($0) })
+        }()
 
         /// `vm: …` lines (§2A.12) go through one tracker per invocation:
         /// each phase once, in order, `ready` once.
@@ -47,6 +51,49 @@ public enum RunnerMain {
         }
     }
 
+    /// One output stream of the runner (stdout or stderr), written with
+    /// `write(2)`. A closed reader (EPIPE), a bad descriptor or any other
+    /// write error closes the stream for the runner: that write and every
+    /// later one are dropped, and the runner carries on to its contract exit
+    /// status (§2A.5, §2A.6). Needs SIGPIPE ignored (`main`). Thread-safe: notes
+    /// come from signal handlers as well as the broker loop.
+    public final class RunnerOutput: @unchecked Sendable {
+        private let fd: Int32
+        private let lock = NSLock()
+        private var closed = false
+        public init(fd: Int32) { self.fd = fd }
+
+        /// False once the reader has gone (or the descriptor failed).
+        public var isOpen: Bool { lock.withLock { !closed } }
+
+        public func write(_ data: Data) {
+            guard !data.isEmpty else { return }
+            lock.lock(); defer { lock.unlock() }
+            guard !closed else { return }
+            let ok = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+                guard var p = raw.baseAddress else { return true }
+                var left = raw.count
+                while left > 0 {
+                    let n = Darwin.write(fd, p, left)
+                    if n > 0 { p += n; left -= n; continue }
+                    if n < 0 && errno == EINTR { continue }
+                    if n < 0 && errno == EAGAIN {
+                        // A non-blocking pipe that is full: wait until it
+                        // drains or its reader goes.
+                        var pf = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                        let r = poll(&pf, 1, -1)
+                        if r < 0 && errno == EINTR { continue }
+                        if r < 0 || pf.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 { return false }
+                        continue
+                    }
+                    return false   // EPIPE, EBADF, EIO, …
+                }
+                return true
+            }
+            if !ok { closed = true }
+        }
+    }
+
     /// The app's preferences domain (`AppPreferences`).
     public static let appDefaultsDomain = "app.seemless.Seemless"
     /// How long `launch` waits for the broker after starting the app.
@@ -54,9 +101,11 @@ public enum RunnerMain {
 
     /// The executable's entry point; never returns.
     public static func main() -> Never {
+        // First: a write to a pipe FineWine closed returns EPIPE instead of
+        // killing the runner (RunnerOutput drops output from then on).
+        signal(SIGPIPE, SIG_IGN)
         let argv = Array(CommandLine.arguments.dropFirst())
         let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-        signal(SIGPIPE, SIG_IGN)
         let box = StatusBox()
         Task {
             box.status = await run(argv, io: .standard, executable: exe)

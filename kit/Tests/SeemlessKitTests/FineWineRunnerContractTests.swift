@@ -180,6 +180,45 @@ private func runRunner(_ exe: URL, _ argv: [String], cwd: URL,
     return Run(status: p.terminationStatus, stdout: outBox.all.joined(), stderr: errText.all.joined())
 }
 
+/// A run whose reader goes away: FineWine closes the runner's stdout and
+/// stderr (after `closeAfter` shows on stderr, else at once), then
+/// optionally signals it. Only the status is left to see.
+private func runRunnerClosingPipes(_ exe: URL, _ argv: [String], cwd: URL,
+                                   closeAfter: String? = nil, thenSignal: Int32? = nil) async throws -> Int32 {
+    let p = Process()
+    p.executableURL = exe
+    p.arguments = argv
+    p.currentDirectoryURL = cwd
+    p.environment = ["HOME": cwd.path(percentEncoded: false), "PATH": "/nonexistent"]
+    p.standardInput = FileHandle.nullDevice
+    let out = Pipe(), err = Pipe()
+    p.standardOutput = out
+    p.standardError = err
+    try p.run()
+    // Our copies of the write ends must go too, or the pipe never breaks.
+    try out.fileHandleForWriting.close()
+    try err.fileHandleForWriting.close()
+    if let closeAfter {
+        var seen = ""
+        let fd = err.fileHandleForReading.fileDescriptor
+        for _ in 0..<500 where !seen.contains(closeAfter) {
+            seen += readSome(fd, timeout: 0.01)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(seen.contains(closeAfter), "never saw \(closeAfter): \(seen)")
+    }
+    try out.fileHandleForReading.close()
+    try err.fileHandleForReading.close()
+    if let thenSignal { kill(p.processIdentifier, thenSignal) }
+    for _ in 0..<1500 where p.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+    if p.isRunning { p.terminate(); Issue.record("runner hung with closed pipes") }
+    p.waitUntilExit()
+    // A crash (the old NSFileHandleOperationException → SIGABRT) is an
+    // uncaught signal, not an exit status.
+    #expect(p.terminationReason == .exit, "runner died of signal \(p.terminationStatus)")
+    return p.terminationStatus
+}
+
 /// What arrives on `fd` within `timeout` seconds ("" for nothing).
 private func readSome(_ fd: Int32, timeout: Double) -> String {
     var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -265,6 +304,61 @@ struct FineWineRunnerContractTests {
         // The VM comes up after the cancel: nothing is launched.
         try await Task.sleep(for: .seconds(3))
         #expect(rig.mockLog.all.filter { $0.lowercased().contains("launch") }.count == launchesBefore, "\(rig.mockLog.all)")
+    }
+
+    /// FineWine closed the runner's stdout and stderr (§2A.3 "Closed
+    /// pipes"): every later write — VM progress, `started`, the program's
+    /// output, the final line, a signal handler's note — is dropped, and the
+    /// runner still exits with its contract status and writes the result.
+    /// Before the fix it aborted on EPIPE (`NSFileHandleOperationException`).
+    @Test func closedStdoutAndStderrChangeNothingButTheOutput() async throws {
+        guard let exe = runnerExecutable() else { Issue.record("runner not built"); return }
+        let rig = try await Rig(agentDelay: .milliseconds(500))
+        defer { Task { await rig.close() } }
+        let p = rig.prefix.path(percentEncoded: false), r = rig.root.path(percentEncoded: false)
+        func result(_ path: String) -> JSONValue? {
+            (try? Data(contentsOf: URL(filePath: path))).flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
+        }
+
+        // Closed before anything is written: the VM steps come later.
+        let r1 = rig.dir.appending(path: "r-closed-1.json").path(percentEncoded: false)
+        let s1 = try await runRunnerClosingPipes(exe, ["launch", "--prefix", p, "--target", "Windows 11",
+            "--path", #"C:\Windows\System32\cmd.exe"#, "--arg", "/c", "--arg", "exit 7", "--result", r1, "--root", r], cwd: rig.prefix)
+        #expect(s1 == 7)
+        #expect(result(r1)?["status"]?.stringValue == "exited" && result(r1)?["exitCode"]?.intValue == 7, "\(String(describing: result(r1)))")
+
+        // Closed while the program runs, then FineWine's Stop: the signal
+        // handler's "ending the program" note is the write that crashed
+        // on 2026-12-15.
+        let r2 = rig.dir.appending(path: "r-closed-2.json").path(percentEncoded: false)
+        let s2 = try await runRunnerClosingPipes(exe, ["launch", "--prefix", p, "--target", "Windows 11",
+            "--path", #"C:\Tests\forever.exe"#, "--result", r2, "--root", r], cwd: rig.prefix,
+            closeAfter: "seemless: started ", thenSignal: SIGTERM)
+        #expect(s2 == 143)
+        #expect(result(r2)?["status"]?.stringValue == "terminated", "\(String(describing: result(r2)))")
+
+        // A query command's JSON has nowhere to go: still status 0.
+        #expect(try await runRunnerClosingPipes(exe, ["targets", "--root", r], cwd: rig.prefix) == 0)
+    }
+
+    /// `RunnerOutput` alone: a write after the reader closed drops quietly
+    /// and closes the stream; earlier bytes arrived.
+    @Test func runnerOutputDropsAfterTheReaderCloses() throws {
+        signal(SIGPIPE, SIG_IGN)
+        var fds: [Int32] = [0, 0]
+        #expect(pipe(&fds) == 0)
+        defer { close(fds[1]) }
+        let o = RunnerMain.RunnerOutput(fd: fds[1])
+        o.write(Data("hello\n".utf8))
+        #expect(readSome(fds[0], timeout: 1) == "hello\n")
+        close(fds[0])
+        o.write(Data("seemless: vm: ready\n".utf8))
+        #expect(!o.isOpen)
+        o.write(Data(repeating: 0x41, count: 1 << 20))   // dropped, no block, no crash
+        #expect(!o.isOpen)
+        let bad = RunnerMain.RunnerOutput(fd: -1)
+        bad.write(Data("x".utf8))
+        #expect(!bad.isOpen)
     }
 
     /// A SIGKILLed runner can't say anything: the broker ends the launch.

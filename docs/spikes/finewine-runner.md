@@ -557,6 +557,13 @@ The runner writes nothing into the prefix folder; FineWine owns it.
   line, §2A.5). For run commands the program's stderr bytes are passed
   through too. FineWine writes stdout and stderr into the launch log (as
   today, one file) and never parses stderr.
+- **Closed pipes (2026-12-15):** FineWine may close stdout or stderr at
+  any time. The runner ignores SIGPIPE and writes with `write(2)`; once a
+  stream's reader is gone (EPIPE or any other write error) everything for
+  that stream is dropped and the runner carries on: the launch goes on, the
+  result file is written and the exit status is the §2A.5 one. (Before
+  this, `FileHandle.write` raised `NSFileHandleOperationException` on
+  EPIPE and the runner aborted mid-launch, e.g. on a progress note.)
 - **Common options:** `--prefix <abs Mac path>` (an existing folder holding
   `finewine.json`), `--target <id>`. Text values: valid UTF-8, no NUL or
   other control characters, ≤ 1024 bytes unless stated.
@@ -658,7 +665,9 @@ inherited environment only, stdin `/dev/null`, cwd = a temp prefix with a
 `kit/Tests/SeemlessKitTests/Fixtures/finewine-runner-v1/`; every exit
 status in §2A.5 (mock scripts for exit 0, 7, `0xC0000005`, refused, VM
 lost, unknown exit); the result file; the final stderr line; SIGTERM → 143,
-grace expiry → 137, SIGKILL → the mock sees `TerminateProcess`; 127 for
+grace expiry → 137, SIGKILL → the mock sees `TerminateProcess`; stdout
+and stderr closed by the reader before the run and before a SIGTERM → the
+same status and result file (§2A.3 "Closed pipes"); 127 for
 each validation rule; and that the runner reads no environment variable
 (it is run with a poisoned environment and must behave the same). The same
 fixtures are what the FineWine side's tests can use (MIT data, usable in a

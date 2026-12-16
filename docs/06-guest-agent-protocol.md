@@ -698,6 +698,49 @@ config.json every tick and sends it in the next `SetHostInfo`).
   boot with off logs "already set" for HKLM, `.DEFAULT`, the default profile
   and the user.
 
+**Game capture** (agent 0.0.24, owner 2026-12-15). The Lean profile
+(`seemless-default`) removes the Xbox Game Bar, but Windows' game capture
+(Game DVR) still calls `ms-gamingoverlay:` when it recognises a game, and
+Windows then shows "Get an app to open this 'ms-gamingoverlay' link" (the
+owner's Rainbow Six Siege start drew only that prompt).
+- Plan (sans-IO, `svc/src/gamedvr.rs`), Windows side `svc/src/win/gamedvr.rs`
+  (shares the registry helpers and default-profile loading of
+  `win/sounds.rs`; `svc/src/registry.rs` is the shared `Write`).
+- Game Bar detection: a subkey starting `Microsoft.XboxGamingOverlay_` under
+  `HKLM\SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\
+  CurrentVersion\AppModel\PackageRepository\Packages` (installed for any
+  user). Read at every pass, so a Store install later is noticed.
+- No Game Bar: user hives `System\GameConfigStore` `GameDVR_Enabled` = 0 and
+  `Software\Microsoft\Windows\CurrentVersion\GameDVR` `AppCaptureEnabled`
+  = 0; HKLM policy `SOFTWARE\Policies\Microsoft\Windows\GameDVR`
+  `AllowGameDVR` = 0 plus the marker `HKLM\SOFTWARE\Seemless\Agent`
+  `GameDvrPolicy` = 1 (the agent wrote it).
+- Game Bar installed (Lean with Xbox, Fat, or installed later): nothing is
+  forced; the user values are the person's Game Bar switches. The policy is
+  removed only if the marker is there (an administrator's policy stays).
+- Where: HKLM and the default profile `C:\Users\Default\NTUSER.DAT` at
+  every service start; the user's hive (impersonated) before each
+  session-agent start. Only differences are written; one log line per hive
+  (`game dvr (no Game Bar, capture off): user: …` / `… already set`).
+- New Lean installs have it from the first boot: `registry/game-dvr.reg` in
+  `seemless-default` only (offline hives). `seemless-gaming` and `stock` have
+  no such file and keep the Game Bar; a manual install with no recipe gets the
+  values from the agent when the Game Bar is absent.
+- In the guest: `seemless-agent-svc gamedvr` prints detection, policy, marker
+  and the calling user's values; `gamedvr apply` applies first.
+- A direct `start ms-gamingoverlay:` still prompts (nothing handles the link);
+  only game capture's call is stopped.
+- Checked (wp42, Lean, 2026-12-15; seen in `vm screendump` images): agent
+  0.0.23 with Windows' defaults (`GameDVR_Enabled` = 1, the others absent):
+  `build/guest-tests/fullscreentest.exe` copied as `RainbowSix.exe` and run
+  borderless through `agent launch` brought up the prompt (`OpenWith.exe`
+  absent before, running after; twice). Updated to 0.0.24 by `vm run
+  --tools`: all four values set, log lines for HKLM, default profile and
+  user with no failures; the same run twice: no prompt, no `OpenWith.exe`.
+  After `vm restart` all three hives log "already set". A plainly named
+  program was not tried (Windows recognises games by its list; the renamed
+  copy stood in for the real game).
+
 **Host side: `AgentLink`** (`kit/Sources/SeemlessKit/Agent/AgentLink.swift`),
 run by whoever owns the VM process (`VMManager.start` for the app, `vm run`
 for the CLI) unless quarantine has the agent connection off. QEMU's agent

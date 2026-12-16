@@ -2,6 +2,7 @@
 //!
 //! `seemless-agent-svc.exe`            run as the `SeemlessAgent` service (SCM)
 //! `seemless-agent-svc.exe console`    the same loop in a console (debugging)
+//! `seemless-agent-svc.exe gamedvr`    print the game capture settings (`gamedvr apply` applies them first)
 //! `seemless-agent-svc.exe info`       print GuestInfo and exit
 //! `seemless-agent-svc.exe power`      print the power settings (`power apply` applies them first)
 //! `seemless-agent-svc.exe runtimes`   print the Microsoft runtimes (`runtimes install` installs missing ones)
@@ -12,6 +13,7 @@
 
 pub mod channels;
 pub mod gamedisk;
+pub mod gamedvr;
 pub mod info;
 pub mod power;
 pub mod runtimes;
@@ -74,6 +76,11 @@ fn serve_until_stopped(supervise: bool) {
     // Windows' own sounds (owner, 2026-12-14: off unless the VM's setting
     // turns them on): re-applied at every start, like the power plan.
     for line in sounds::apply_machine_wide(sounds::setting()) {
+        crate::log(&line);
+    }
+    // Game capture off without the Game Bar (owner, 2026-12-15: Windows
+    // asked for an app for `ms-gamingoverlay:` when a game started).
+    for line in gamedvr::apply_machine_wide() {
         crate::log(&line);
     }
 
@@ -228,7 +235,7 @@ pub fn main() {
             if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
                 let err = unsafe { GetLastError() };
                 eprintln!("seemless-agent-svc: not started by the service manager (error {err}).");
-                eprintln!("Usage: seemless-agent-svc [console [--supervise] | info | power [apply] | runtimes [install] | sounds [off|on]]  (install with install.cmd)");
+                eprintln!("Usage: seemless-agent-svc [console [--supervise] | gamedvr [apply] | info | power [apply] | runtimes [install] | sounds [off|on]]  (install with install.cmd)");
                 std::process::exit(2);
             }
         }
@@ -240,6 +247,7 @@ pub fn main() {
                 println!("driver:  {} {}", d.name, d.version);
             }
         }
+        Some("gamedvr") => gamedvr::cli(args.get(1).map(String::as_str) == Some("apply")),
         Some("runtimes") => runtimes::cli(args.get(1).map(String::as_str) == Some("install")),
         Some("sounds") => sounds::cli(match args.get(1).map(String::as_str) {
             Some("off") => Some(crate::sounds::Want::Silent),
@@ -253,7 +261,7 @@ pub fn main() {
             print!("{}", power::dump());
         }
         Some(other) => {
-            eprintln!("unknown command {other:?}. Usage: seemless-agent-svc [console [--supervise] | info | power [apply] | runtimes [install] | sounds [off|on]]");
+            eprintln!("unknown command {other:?}. Usage: seemless-agent-svc [console [--supervise] | gamedvr [apply] | info | power [apply] | runtimes [install] | sounds [off|on]]");
             std::process::exit(2);
         }
     }

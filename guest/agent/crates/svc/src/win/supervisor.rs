@@ -203,6 +203,8 @@ fn start(exe: &Path, pipe: &str, policy: &LaunchPolicy) -> Result<Started, Strin
     }
     // Windows' own sounds for this user (HKCU), as the VM's setting says.
     crate::log(&super::sounds::apply_for_user(token, super::sounds::setting()));
+    // Game capture for this user (HKCU), off without the Game Bar.
+    crate::log(&super::gamedvr::apply_for_user(token));
     let mut env: *mut core::ffi::c_void = null_mut();
     let have_env = unsafe { CreateEnvironmentBlock(&mut env, token, 0) } != 0;
     let mut cmd = wide(format!("\"{}\" --pipe {pipe}", exe.display()));

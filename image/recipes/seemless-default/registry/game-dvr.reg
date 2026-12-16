@@ -1,0 +1,16 @@
+Windows Registry Editor Version 5.00
+
+; Game capture off: seemless-default removes the Xbox Game Bar, but Windows'
+; game capture (Game DVR) still calls ms-gamingoverlay: when a game starts,
+; and Windows asks for an app to open that link. seemless-gaming keeps the
+; Game Bar and does not have this file. The agent keeps these values while
+; the Game Bar is absent (docs/06 "Game capture"; guest/agent svc gamedvr.rs).
+
+[HKEY_LOCAL_MACHINE\zSEEMLESS_SOFTWARE\Policies\Microsoft\Windows\GameDVR]
+"AllowGameDVR"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\zSEEMLESS_NTUSER\System\GameConfigStore]
+"GameDVR_Enabled"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\zSEEMLESS_NTUSER\Software\Microsoft\Windows\CurrentVersion\GameDVR]
+"AppCaptureEnabled"=dword:00000000

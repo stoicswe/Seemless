@@ -5,8 +5,10 @@
 //! [`router`] and [`serve`] are platform-independent and tested on the Mac;
 //! [`win`] is the Windows side (ports, pipe, SCM, supervision, GuestInfo).
 
+pub mod gamedvr;
 pub mod launch;
 pub mod power;
+pub mod registry;
 pub mod runtimes;
 pub mod sounds;
 pub mod router;

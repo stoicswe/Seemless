@@ -186,7 +186,7 @@ locations off, System Restore off.
 | Defender | Keep on by default, add exclusions for the shared-folder mount; offer "performance mode" off switch later |
 | Microsoft Store, App Installer (winget), VCLibs, UI.Xaml, .NET native runtimes | Many launchers and Game Pass depend on them |
 | **Edge WebView2 runtime** | Tiny11 removes it, but Steam-adjacent launchers, Epic, Battle.net, Office and many apps embed WebView2. Remove the Edge *browser*, keep WebView2 (or reinstall the Evergreen runtime at first boot) |
-| Xbox Gaming Services / Xbox Identity Provider / Game Bar components | `seemless-gaming` keeps them (Game Pass, Xbox sign-in in games). `seemless-default` removes them |
+| Xbox Gaming Services / Xbox Identity Provider / Game Bar components | `seemless-gaming` keeps them (Game Pass, Xbox sign-in in games). `seemless-default` removes them and turns game capture off (`registry/game-dvr.reg`: `AllowGameDVR`, `GameDVR_Enabled`, `AppCaptureEnabled` = 0), else Windows asks for an app for `ms-gamingoverlay:` when a game starts; agent 0.0.24 keeps them off while the Game Bar is absent (docs/06 "Game capture") |
 | DirectX legacy runtimes (d3dx9, xinput1_3, xaudio2_7), VC++ redistributables 2005–2022 x86/x64/arm64 | Not removed by Tiny11 but not present either: `firstboot.cmd` installs them from the guest tools ISO or winget |
 | Media Foundation codecs | In-game video |
 | WinRE | Dropped in v1 for size; "Reset Windows" is a host-side overlay reset instead |
@@ -224,6 +224,12 @@ Applied by registry/policy in the image, not by killing Explorer:
   sound for the default profile, `.DEFAULT` and HKLM); the agent keeps them
   off and the VM setting "Windows system sounds" turns them back on
   (docs/06 "Windows system sounds"). Program audio and volumes untouched.
+- Game capture off where the Game Bar is gone (owner, 2026-12-15): Lean's
+  `registry/game-dvr.reg` (`AllowGameDVR` policy, `GameDVR_Enabled`,
+  `AppCaptureEnabled` = 0 for the default profile), so starting a game no
+  longer asks for an app for `ms-gamingoverlay:`. Lean with Xbox and Fat keep
+  the Game Bar and its capture. The agent applies the same values while the
+  Game Bar is absent, for every install method (docs/06 "Game capture").
 - High-performance power plan; USB selective suspend off.
 - Time zone and locale taken from the host at build time; keyboard layout too.
 - Explorer stays the shell (file dialogs, tray and app lifecycles depend on

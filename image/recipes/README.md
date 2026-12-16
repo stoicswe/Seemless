@@ -36,8 +36,8 @@ Every file is optional; `#` starts a comment line.
 
 | Recipe | For |
 |--------|-----|
-| `seemless-default` | Edge browser, consumer apps, Phone Link, widgets, Teams, Outlook, Xbox apps, a few legacy capabilities and enterprise features out; ads, suggestions, Copilot, chat auto-install, reserved storage and automatic BitLocker off; OneDrive installer deleted |
-| `seemless-gaming` | Same, but keeps the Xbox apps and legacy Windows Media Player |
+| `seemless-default` | Edge browser, consumer apps, Phone Link, widgets, Teams, Outlook, Xbox apps, a few legacy capabilities and enterprise features out; ads, suggestions, Copilot, chat auto-install, reserved storage and automatic BitLocker off; OneDrive installer deleted; game capture off (`registry/game-dvr.reg`, the Game Bar is gone) |
+| `seemless-gaming` | Same, but keeps the Xbox apps (and so Game Bar capture: no `registry/game-dvr.reg`) and legacy Windows Media Player |
 | `stock` | Empty: Windows exactly as on the ISO (the app's "Fat" profile) |
 
 The app calls these profiles "Lean", "Lean, with Xbox" and "Fat"

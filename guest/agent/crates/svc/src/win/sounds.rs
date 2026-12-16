@@ -40,7 +40,7 @@ fn get_string(root: HKEY, key: &str, name: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len.min(buf.len())]))
 }
 
-fn get_dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
+pub(super) fn get_dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
     let (k, v) = (wide(key), wide(name));
     let mut out = 0u32;
     let mut bytes = 4u32;
@@ -48,7 +48,7 @@ fn get_dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
     (r == ERROR_SUCCESS).then_some(out)
 }
 
-fn subkeys(root: HKEY, key: &str) -> Vec<String> {
+pub(super) fn subkeys(root: HKEY, key: &str) -> Vec<String> {
     let k = wide(key);
     let mut h: HKEY = null_mut();
     if unsafe { RegOpenKeyExW(root, k.as_ptr(), 0, KEY_READ, &mut h) } != ERROR_SUCCESS {
@@ -68,7 +68,7 @@ fn subkeys(root: HKEY, key: &str) -> Vec<String> {
     names
 }
 
-fn write(root: HKEY, w: &Write) -> Result<(), String> {
+pub(super) fn write(root: HKEY, w: &Write) -> Result<(), String> {
     let set = |key: &str, name: &str, kind: u32, data: &[u8]| -> Result<(), String> {
         let k = wide(key);
         let mut h: HKEY = null_mut();
@@ -177,9 +177,15 @@ pub fn apply_machine_wide(want: Want) -> Vec<String> {
 
 /// `C:\Users\Default\NTUSER.DAT`, the template for users created later.
 fn apply_default_profile(want: Want) -> String {
+    with_default_profile("sounds", |h| apply_user_root(h, "default profile", want))
+}
+
+/// Loads the default profile for a moment and runs `f` on it (`what`
+/// prefixes the lines when it can't be loaded).
+pub(super) fn with_default_profile(what: &str, f: impl FnOnce(HKEY) -> String) -> String {
     for p in ["SeBackupPrivilege", "SeRestorePrivilege"] {
         if let Err(e) = super::system::enable_privilege(p) {
-            return format!("sounds: default profile skipped: {e}");
+            return format!("{what}: default profile skipped: {e}");
         }
     }
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
@@ -187,36 +193,41 @@ fn apply_default_profile(want: Want) -> String {
     let (mount, path) = (wide(DEFAULT_MOUNT), wide(&file));
     let r = unsafe { RegLoadKeyW(HKEY_USERS, mount.as_ptr(), path.as_ptr()) };
     if r != ERROR_SUCCESS {
-        return format!("sounds: default profile {file} not loaded ({r})");
+        return format!("{what}: default profile {file} not loaded ({r})");
     }
     let mut h: HKEY = null_mut();
     let line = if unsafe { RegOpenKeyExW(HKEY_USERS, mount.as_ptr(), 0, KEY_READ | KEY_WRITE, &mut h) } == ERROR_SUCCESS {
-        let line = apply_user_root(h, "default profile", want);
+        let line = f(h);
         unsafe { RegCloseKey(h) };
         line
     } else {
-        "sounds: default profile not opened".into()
+        format!("{what}: default profile not opened")
     };
     let r = unsafe { RegUnLoadKeyW(HKEY_USERS, mount.as_ptr()) };
     if r != ERROR_SUCCESS { format!("{line} (unload failed: {r})") } else { line }
 }
 
-/// The user behind `token` (their HKCU), as that user.
-pub fn apply_for_user(token: HANDLE, want: Want) -> String {
+/// Runs `f` on the HKCU of the user behind `token`, as that user.
+pub(super) fn with_user(what: &str, token: HANDLE, f: impl FnOnce(HKEY) -> String) -> String {
     if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
-        return format!("sounds: ImpersonateLoggedOnUser failed ({})", std::io::Error::last_os_error());
+        return format!("{what}: ImpersonateLoggedOnUser failed ({})", std::io::Error::last_os_error());
     }
     let mut key: HKEY = null_mut();
     let err = unsafe { RegOpenCurrentUser(KEY_READ | KEY_WRITE, &mut key) };
     let line = if err != 0 {
-        format!("sounds: RegOpenCurrentUser failed ({err})")
+        format!("{what}: RegOpenCurrentUser failed ({err})")
     } else {
-        let line = apply_user_root(key, "user", want);
+        let line = f(key);
         unsafe { RegCloseKey(key) };
         line
     };
     unsafe { RevertToSelf() };
     line
+}
+
+/// The user behind `token` (their HKCU), as that user.
+pub fn apply_for_user(token: HANDLE, want: Want) -> String {
+    with_user("sounds", token, |key| apply_user_root(key, "user", want))
 }
 
 /// The signed-in console user, if any (after a setting change).

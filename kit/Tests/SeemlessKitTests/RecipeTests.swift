@@ -139,6 +139,22 @@ import Testing
         #expect(!keys.localizedCaseInsensitiveContains("volume") && !keys.contains("MMDevices"))
     }
 
+    /// Lean removes the Game Bar, so game capture is off from the first boot
+    /// (Windows asked for an app for `ms-gamingoverlay:` when a game started).
+    /// Lean with Xbox keeps the Game Bar and its capture.
+    @Test func gameCaptureIsOffOnlyWhereTheGameBarIsRemoved() throws {
+        #expect(Self.list("seemless-default", "remove-appx.txt").contains("Microsoft.XboxGamingOverlay"))
+        #expect(!Self.list("seemless-gaming", "remove-appx.txt").contains("Microsoft.XboxGamingOverlay"))
+        let text = try String(contentsOf: repoAssets.recipe("seemless-default").appending(path: "registry/game-dvr.reg"), encoding: .utf8)
+        #expect(text.contains("[HKEY_LOCAL_MACHINE\\zSEEMLESS_SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR]\n\"AllowGameDVR\"=dword:00000000"))
+        #expect(text.contains("[HKEY_LOCAL_MACHINE\\zSEEMLESS_NTUSER\\System\\GameConfigStore]\n\"GameDVR_Enabled\"=dword:00000000"))
+        #expect(text.contains("[HKEY_LOCAL_MACHINE\\zSEEMLESS_NTUSER\\Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR]\n\"AppCaptureEnabled\"=dword:00000000"))
+        let gaming = repoAssets.recipe("seemless-gaming").appending(path: "registry/game-dvr.reg").path(percentEncoded: false)
+        #expect(!FileManager.default.fileExists(atPath: gaming))
+        let files = try SetupPayload(assets: repoAssets, settings: settings { $0.recipeName = "seemless-default" }).render()
+        #expect(files["seemless/recipe/registry/game-dvr.reg"] != nil)
+    }
+
     /// seemless-gaming = seemless-default minus the Xbox apps and legacy WMP.
     @Test func gamingDiffersFromDefaultOnlyByTheGamingKeeps() throws {
         let appxDiff = Set(Self.list("seemless-default", "remove-appx.txt")).subtracting(Self.list("seemless-gaming", "remove-appx.txt"))
