@@ -232,6 +232,9 @@ public actor ZenAgentRelay {
     /// Tier 1 (WP5.4): the newest atlas layout, replayed to a host that
     /// connects late.
     private var atlas = AtlasLayout()
+    /// The foreground, full-screen window and pointer shape, replayed to a
+    /// host that connects late (a game's host always does: WP7.1).
+    private var guestState = RelayGuestState()
     private var ports: [PortID: Port] = [:]
     private var nextPort = 0
     private var nextConnection = 0
@@ -359,6 +362,7 @@ public actor ZenAgentRelay {
         guard let body = e.body, ZenHostPolicy.isForwardedEvent(body) else { return }
         _ = model.apply(body)
         atlas.apply(body, windows: model.windows)
+        guestState.apply(body, windows: model.windows)
         for (pid, port) in ports {
             for (cid, d) in port.connections {
                 send(Seemless_V1_Envelope(seq: d.nextSeq(), body: body), to: d, port: pid, connection: cid)
@@ -404,6 +408,9 @@ public actor ZenAgentRelay {
         send(Seemless_V1_Envelope(seq: d.nextSeq(), body: .windowSnapshot(snap)), to: d, port: pid, connection: cid)
         if let frame = atlas.replay {
             send(Seemless_V1_Envelope(seq: d.nextSeq(), body: .atlasFrame(frame)), to: d, port: pid, connection: cid)
+        }
+        for body in guestState.replay {
+            send(Seemless_V1_Envelope(seq: d.nextSeq(), body: body), to: d, port: pid, connection: cid)
         }
     }
 
@@ -684,4 +691,49 @@ public struct AtlasLayout: Sendable, Equatable {
 
     /// The newest frame (nil before the first).
     public var replay: Seemless_V1_AtlasFrame? { last }
+}
+
+// MARK: - Guest state for late hosts
+
+/// The latest `ForegroundChanged`, `FullscreenState` and `CursorShape`, for
+/// hosts that connect late (WP7.1). The agent sends each only when it
+/// changes, so a host started for a program that is already full screen
+/// (every game: its host starts after its first window) would otherwise
+/// never hear of it, and game mode never began with per-app hosts on.
+/// Pure; the relay feeds it.
+public struct RelayGuestState: Sendable, Equatable {
+    public private(set) var foreground: Seemless_V1_ForegroundChanged?
+    public private(set) var fullscreen: Seemless_V1_FullscreenState?
+    public private(set) var cursor: Seemless_V1_CursorShape?
+
+    public init() {}
+
+    public mutating func apply(_ body: Seemless_V1_Envelope.OneOf_Body, windows: [UInt64: ZenWindowInfo]) {
+        switch body {
+        case .foregroundChanged(let f): foreground = f
+        case .fullscreenState(let f): fullscreen = f.id == 0 ? nil : f
+        case .cursorShape(let c): cursor = c
+        case .windowRemoved(let r):
+            if fullscreen?.id == r.id { fullscreen = nil }
+            if foreground?.id == r.id { foreground = nil }
+        case .windowSnapshot:
+            // A new agent's snapshot: it sends its state again after it.
+            foreground = nil
+            fullscreen = nil
+        default:
+            break
+        }
+        // Only windows the relay knows (the guest is untrusted).
+        if let id = fullscreen?.id, windows[id] == nil { fullscreen = nil }
+        if let id = foreground?.id, id != 0, windows[id] == nil { foreground = nil }
+    }
+
+    /// What a late host gets after its snapshot, in order.
+    public var replay: [Seemless_V1_Envelope.OneOf_Body] {
+        var out: [Seemless_V1_Envelope.OneOf_Body] = []
+        if let fullscreen { out.append(.fullscreenState(fullscreen)) }
+        if let foreground { out.append(.foregroundChanged(foreground)) }
+        if let cursor { out.append(.cursorShape(cursor)) }
+        return out
+    }
 }

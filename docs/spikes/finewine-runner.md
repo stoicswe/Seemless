@@ -298,13 +298,18 @@ S7 lands. Under A:
    `/tmp/seemless-<uid>/runner.sock` (socket paths must stay under
    104 bytes; dir 0700, socket 0600, peer uid checked with `getpeereid`).
    No socket → it starts Seemless.app through LaunchServices with the typed
-   launch argument `--runner-broker` (no window brought forward) and retries
+   launch argument `--runner-broker` (its main window opens behind other
+   apps, not brought forward) and retries
    for 30 s.
 2. The broker resolves the VM: stopped → start it exported (the app's normal
    start: agent link, Zen); paused → resume; starting → wait for the agent
    (Windows sign-in can take a minute; progress lines go to stderr). Zen is
    entered if the VM isn't in Zen already (WacOS VMs stay in the desktop
-   window, as the Programs grid does).
+   window, as the Programs grid does). A desktop window the user had open
+   closes then (Zen and it share the input connection). Zen the runner
+   entered or whose VM it started stays on with no window: runner work
+   never opens the desktop window by itself (`RunnerZenHold`, docs/05
+   "Mode transitions"; owner's first real Play, 2026-12-15).
 3. The broker sends `LaunchProcess` (§2.7) and replies to the runner with
    `Started{launch_id, pid}`. With per-app hosts on, the program's windows
    become their own Mac app named after its exe (D14). FineWine's shortcut
@@ -548,7 +553,7 @@ The runner writes nothing into the prefix folder; FineWine owns it.
   else. For run commands (`launch`, `run-file`, `tool`) the program's console
   output (stdout bytes), raw and possibly empty.
 - **stderr:** human-readable lines starting `seemless: ` (progress such as
-  `seemless: starting VM 'Windows 11'`, notes, and for run commands one final
+  `seemless: vm: starting "Windows 11"` (§2A.12), notes, and for run commands one final
   line, §2A.5). For run commands the program's stderr bytes are passed
   through too. FineWine writes stdout and stderr into the launch log (as
   today, one file) and never parses stderr.
@@ -628,6 +633,8 @@ written only if `--result` itself parsed.
 - SIGTERM, SIGINT, SIGHUP: end the launch gracefully (windows asked to
   close), force after 10 s, then exit 143 or 137 (or the program's own code
   if it exited by itself in that time).
+  Before the program started (Seemless or the VM still starting): exit 143
+  at once and nothing is started (§2A.12).
 - SIGKILL: Seemless notices the runner is gone and ends the launch the same
   way (graceful, forced after 10 s), so the guest program never outlives a
   runner FineWine thinks has ended (Q4).
@@ -695,8 +702,20 @@ feature needs a newer Seemless.
   (interactive users read/write, as for the agent's own pipe). That change
   lives on the device object: a Windows restart in the same QEMU puts the
   driver's ACL back (seen on wp42), so **FineWine must call `channel`
-  before every launch**, not only once per VM run. Older guest tools: 125,
-  "the guest tools are too old for channels (needs 0.0.20 or later; …)".
+  before every launch**, not only once per VM run. Older guest tools
+  (pinned 2026-12-15): status 125, `failure: "vm"`, and the final line
+  starts with `seemless: failed vm: the guest tools are too old for
+  channels` (today it goes on ` (needs 0.0.20 or later; run seemlessctl
+  tools update)`; match the start only). The port has been added by then;
+  a later `channel` after the update returns it. Since 2026-12-15 an
+  agent older than the bundled guest tools is updated in place by itself
+  before a `launch`, `channel`, `run-file` or `play` (the app's
+  `RunnerHost`, `seemlessctl finewine broker`; docs/06 "Automatic tools
+  updates"), so "too old" now means that update failed or is backing off
+  (`seemlessctl tools info` shows why) or the bundle's tools are older
+  than the feature. FineWine's fallback stays VM ▸ Actions ▸ Install
+  Seemless Tools or `seemlessctl tools update --name <vm>`.
+  `launch` and `run-file` need agent 0.0.17 and work on 0.0.18.
 - **Lifetime:** a channel stays until the VM's QEMU process exits (stop,
   crash, or Seemless stopping the VM). A reset inside the same QEMU process
   keeps it: Seemless's `vm restart` and a reboot started in Windows are
@@ -792,9 +811,17 @@ command line, so no feature string.
 - **The Mac file (`--file M`):** absolute path to a regular file, not a
   symlink or folder, ending `.exe` or `.msi` (any case), at most 4 GiB.
   Anything else is 127 before anything starts. The broker checks it again.
+  A bigger file gives `seemless: failed usage: --file: larger than 4 GiB`.
+- **Only M is copied.** An installer that needs files beside it (a
+  setup.exe with a data folder, an `.msi` with external `.cab` files)
+  fails in the guest, and its own error ends as the program's exit code,
+  not as a runner refusal. A folder variant would be a new feature, not a
+  change to `run-file`.
 - **Where it lands:** at the root of a new read-only removable USB drive
-  per call (FAT32, the "Open in Seemless" drive without its auto-start
-  file). The drive letter varies; Seemless finds it by a marker file. The
+  per call (FAT32, labelled `SLFILE`; it holds M and a marker file only).
+  It is not an "Open in Seemless" drive (`SLRUN`, request file), so the
+  guest's elevated `\Seemless\Launcher` task never runs it a second
+  time. The drive letter varies; Seemless finds it by a marker file. The
   guest file name is M's name made Windows-safe: `<>:"/\|?*` and control
   characters become `_`, leading and trailing dots and spaces go, a
   reserved device name (CON, NUL, COM1…) gets `_` in front, the extension
@@ -805,6 +832,9 @@ command line, so no feature string.
   `.msi` that needs administrator rights shows Windows' own consent prompt
   in the guest. Seemless never elevates. The working folder is the drive's
   root.
+  Windows' own policies still apply: with Smart App Control on, Windows
+  blocks unsigned programs such as fwsteam.exe wherever they run from
+  (wp42 has it off; S9, 2026-12-15).
 - **Drive lifetime:** the drive stays while any `run-file` program on that
   VM still runs. At a later `run-file`, drives at least 120 s old are
   unplugged unless a `run-file` program still runs; all of them go when the
@@ -819,9 +849,185 @@ command line, so no feature string.
 - **Where it runs:** in Seemless.app's broker, and in `seemlessctl
   finewine broker` (VM must be running; it does not start VMs). With a mock
   agent the file runs as `E:\<guest name>`.
+- **Checked (2026-12-15):** through the app on wp42, a test exe ran
+  unelevated from `D:\` with its arguments and exit code (19.4 s from a
+  stopped VM, 4.7 s after). The S9 stand-in Steam test through the app:
+  fwsteam.exe from the `SLFILE` drive installed itself and received
+  steamclient64.dll over `files` (20.4 s from stopped, 6.6–8.0 s after);
+  play over `steam` took 2.2–5.6 s, 38 calls, 0 refused.
 - **Contract test:** `cases.json` cases `run-file*` (exit code and output,
   a reserved name, `.dll`, a folder, a symlink, a missing or relative
   file, quarantine).
+
+### 2A.11 `play`: run a game from its Mac folder (`play.v1`, pinned 2026-12-15)
+
+Owner (2026-12-15): the game folder is mounted in the guest, not copied;
+the game's dependencies are installed there; writes are allowed; the
+folder leaves the guest whenever the game ends. Agreed with the FineWine
+and S9 sessions. Additive: `hello` lists `"play.v1"`. Design and
+measurements: [S7-shared-folders.md](S7-shared-folders.md) §4–§7.
+
+`play --prefix P --target T --folder M --mount-at W --path G [--cwd G] [--arg A]… [--deps auto|none] [--wait tree|process] [--result F]`
+
+- **`--folder M`:** the game's Mac folder (Steam's install folder):
+  absolute, a real folder (not a symlink), not `/` and not the home
+  folder itself. Seemless shows it in the guest as an exFAT volume built
+  from it (symlinks and names Windows can't take are left out and logged),
+  labelled `SLGAME` (`GAME` before 2026-12-15; writes kept from then keep
+  it) so the app can dismiss Windows' AutoPlay toast for it (docs/05
+  "Notifications").
+- **`--mount-at W`:** where the game appears in Windows, known before
+  `play` starts: an absolute path on C: (`C:\FineWine\steam\games\<appid>`),
+  ≤ 200 UTF-16 units, no `..`, not under `C:\Windows`, `C:\Program Files*`,
+  `C:\ProgramData` or `C:\Users\*\AppData`. It must not exist or be an
+  empty folder; no link or junction on the way. The agent's service mounts
+  the volume there (an NTFS mount point), records it, and removes it at
+  unmount and at every agent start, so no stale mount survives a reboot.
+  The path is stable for the whole launch. FineWine passes the same path
+  to fwsteam-proxy's `--map` before `play` starts.
+- **`{game}`** in `--path`, `--cwd` and every `--arg` is replaced by
+  `--mount-at`'s path (no trailing backslash). `{{game}}` gives a literal
+  `{game}`.
+- **`--deps auto`** (default): after the mount and before the game
+  starts, Seemless reads every `installscript*.vdf` in the game folder and
+  under `_CommonRedist` (Steam's "Run Process" entries), runs each one this
+  VM has no record of from the game disk through the service (as SYSTEM,
+  hidden, with Steam's own `command N` arguments; `.msi` via
+  `msiexec /i … /qn`; the game's own installers, nothing bundled) and
+  records it in `vms/<name>/game-dependencies.json` (by Steam's
+  `HasRunKey`, else the installer path and arguments). Entries for 32-bit
+  Windows only are skipped; an installer outside the folder
+  (`%INSTALLDIR%` missing, `..`, links, not `.exe`/`.msi`) is skipped with
+  a `deps: skipped:` line. Exit codes 0, 1638, 1641 and 3010 count as
+  installed. Progress lines on stderr start with `seemless: deps: `
+  (`seemless: deps: VCRedist2019: installing`, `…: installed`,
+  `…: already installed`, `seemless: deps: none declared`). A dependency
+  that fails: 126, final line `seemless: failed refused: dependency
+  <name>: <installer> exited <n> (<hex>)`; the disk is unmounted as for
+  any failure. `--deps none` skips it. Agent message: `InstallDependency`
+  (docs/06).
+- **Agent:** the guest tools 0.0.21 (`gamedisk.v1`); older tools are
+  updated by themselves first (§2A.9's rule).
+- **Running:** as `launch` (§2A.4, §2A.5): unelevated, Explorer as parent,
+  `--wait tree` by default, the same exit statuses, signals and result
+  file.
+- **Unmount** (owner): when the process tree ends (then a 5 s grace for
+  stray children), on `stop`/143/137, when the runner is killed, when
+  Seemless quits, when Windows restarts, when the VM stops. Unplugging never
+  waits for the guest: files still open fail with an I/O error.
+- **Writes:** kept aside while the game runs, applied to M after Windows
+  unmounts the volume cleanly (S7 §4b: per file, atomic, journalled). The
+  result file gains `"writes": "none" | "saved" | "pending"` and
+  `"writesReason"`. `pending`: the session ended without a clean unmount
+  (the VM died, the volume was left dirty or failed a check): M is
+  unchanged, the writes are kept, and stderr says so once before the final
+  line (`seemless: game writes not saved yet: <reason>`). The next `play`
+  of the same folder shows Windows the volume as that session left it, so
+  its writes are applied at that run's clean unmount; or the user applies
+  or discards them with `seemlessctl game-disk pending|apply|discard`
+  (`apply` takes only a clean volume; a dirty one is repaired by Windows'
+  `chkdsk` at the next `play` of the folder, then applied at its end).
+  `writes`/`writesReason` are also in the result of a `play` that failed
+  after its disk existed.
+  Kept writes are applied only while M is as it was at that mount (every
+  file's size and modification time checked); otherwise they stay pending
+  and the line says why.
+- **Errors:** 127 for bad options (`--folder`, `--mount-at`, `--path`);
+  126 for quarantine (Files or the agent off), for a folder or `--mount-at`
+  path already used by a running `play` (final line `seemless: failed
+  refused: <M> is already in use by another play`), for a folder Seemless
+  can't show (with the reason) and for a failed dependency; 125 for VM,
+  agent or runner failures. Guest tools without play: 125, final line
+  starting `seemless: failed vm: the guest tools are too old` (the same
+  start as `channel`'s; FineWine matches that start).
+
+### 2A.12 VM progress lines (`seemless: vm: …`, additive, pinned 2026-12-15)
+
+Owner: FineWine may start the VM, with a loading window while it does.
+The runner already starts Seemless and the VM; these lines say how far it
+is, for that window. Every command that may start things prints them on
+stderr before the program runs or the result is printed: `launch`,
+`run-file`, `play`, `channel`, `tool`, `programs`. Exact forms (UTF-8, the
+arrow is U+2192, the VM is the target id in double quotes, `"` in it
+written `'`):
+
+| Line | Meaning | Step |
+|---|---|---|
+| `seemless: vm: starting Seemless` | the runner is opening Seemless.app | 1 |
+| `seemless: vm: starting "Windows 11"` | the VM was stopped; Seemless starts it | 2 |
+| `seemless: vm: resuming "Windows 11"` | the VM was paused | 2 |
+| `seemless: vm: waiting for Windows` | Windows is booting or signing in, or the agent isn't up yet | 3 |
+| `seemless: vm: Windows hasn't started; showing the screen of "Windows 11"` | 60 s after the runner started the VM, Windows' kernel still hasn't run: Seemless shows the VM's screen, as something there may need the user (boot manager recovery, BitLocker, firmware) | 3 |
+| `seemless: vm: Windows didn't start; restarting "Windows 11"` | 3 min after the start it still hasn't: the VM is forced off and started once more | 3 |
+| `seemless: vm: updating Seemless Tools 0.0.20 → 0.0.21` | the guest tools are older than Seemless's; updated first (~10–20 s) | 4 |
+| `seemless: vm: ready` | the agent answers; the command goes on | 5 |
+
+- Steps come in this order; any may be skipped; each line is printed at
+  most once per invocation (step 3 has three lines, in table order). `ready` comes exactly once and is the last vm line.
+- **VM already running and ready:** `seemless: vm: ready` is the only vm
+  line. FineWine opens its loading window only for a vm line other than
+  `ready`, and closes it at `ready` or at the final line.
+- No percentage: a boot has no honest one. Use the step number if a bar
+  is wanted. Other `seemless:` lines (tool-update details, `copying …`)
+  may appear between them; they are notes, not steps.
+- **Failure:** no `ready`; the final line is `seemless: failed vm: <one
+  line>` and the exit status 125 (§2A.5), `failure: "vm"` in the result
+  file (`runner` when Seemless itself can't be started). Reasons:
+  - `"Windows 11" is already running in another Seemless or seemlessctl`
+    (fails at once; Zen needs guest input, which only the starting process
+    has);
+  - `couldn't start "Windows 11": its disk is in use by another program`;
+  - `couldn't start "Windows 11": QEMU failed: <its last line>` (firmware
+    and other start errors), `…: attached media not found: <paths>`;
+  - `Windows in "Windows 11" didn't answer within 5 minutes`;
+  - `Seemless did not answer within 30 s` (`failed runner:`).
+- **Windows stuck before it starts** (added 2026-12-15): only for a VM the
+  runner started. The runner reads QEMU's registers every 5 s from 60 s on
+  (`BootProbe`: Windows' kernel has run once the other vCPUs have). Not
+  started at 60 s: Seemless opens the VM's desktop window and doesn't hide
+  it behind Zen while Windows hasn't started (owner: never hide anything
+  that needs the user), printing `showing the screen of`. Not started at
+  3 min and nobody clicked or typed in that window in the last minute:
+  forced off and started once more (`restarting`), nothing of Windows
+  runs yet, so nothing is lost; the 5-minute wait starts again. While the
+  user clicks or types there the wait goes on and there's no restart.
+  When Windows starts, Zen takes over and the window closes. Owner's
+  'Windows 11', 2026-12-15: after a cut-short shutdown the next boot sat
+  in the firmware for good (Windows Boot Manager wrote `BOOTSTAT.DAT`, the
+  boot went no further, the screen stayed on the firmware logo); a fresh
+  start booted. Checked through the runner on a clone of that disk:
+  restart at 181 s, `ready` at 254 s, the program ran; on a VM with an
+  VM with an empty disk (firmware never finds Windows): desktop window
+  opened at 61 s (CGWindowList; its picture not seen), closed at the
+  restart at 181 s, opened again 60 s later; `failed vm: Windows in "nb"
+  didn't answer within 5 minutes` at 481 s. Showing the screen brings
+  Seemless forward, so its main window comes to the front as well. A
+  desktop window opened while a Zen attempt was under way used to give way
+  to it silently; the runner now waits for that attempt to end first.
+- **Cancel while it starts:** SIGTERM/SIGINT/SIGHUP before the program
+  started ends the runner at once: final line `seemless: terminated`, exit
+  143, result file `status: "terminated"` with `pid` and `started` null.
+  The broker never starts the program for a cancelled run (also if the
+  runner was SIGKILLed). Seemless and the VM keep starting (Q7); the next
+  command finds them further along. A signal while the runner is still
+  opening Seemless takes effect once Seemless answers (normally 1–2 s, at
+  most 30 s).
+- **Seemless shows no window of its own meanwhile:** the VM runs in Zen
+  held by the runner (`RunnerZenHold`, §2.6); its desktop window opens
+  only if the user opens it. FineWine's window is the only UI.
+- Fixtures: `vm-progress.json` (transcripts: cold start, stopped, paused,
+  tools update, already running, repeats, the failures) and `vmLines` in
+  `cases.json` (the mock rig's VM is running: `ready` only, none on a
+  failure before the agent). Code: kit `RunnerVMProgress`,
+  `RunnerVMFailure`; tests `RunnerVMProgressTests` and the contract test.
+- Checked on wp42 with build/app (2026-12-15): cold start (Seemless not
+  running, VM stopped) `starting Seemless` → `starting "wp42"` →
+  `waiting for Windows` → `ready` in 25 s, then the program; already
+  running: `ready` only; cold start with 0.0.20 tools: the update line at
+  12 s, `ready` at 22 s; VM started by `seemlessctl vm run`: `failed vm:
+  "wp42" is already running in another Seemless or seemlessctl`, exit 125,
+  in 2 s. Seemless's main window stays in the background (not brought
+  forward); nothing else opens.
 
 ## 3. Owner decisions (2026-12-14)
 

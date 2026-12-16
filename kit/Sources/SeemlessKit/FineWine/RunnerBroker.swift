@@ -71,6 +71,14 @@ public protocol RunnerBackend: Sendable {
     /// channel (or finds it). Throws `GuestChannels.Failure` or
     /// `RunnerBrokerError`.
     func channel(vm: String, name: String, progress: @escaping @Sendable (String) -> Void) async throws -> GuestChannels.Channel
+    /// `play` (§2A.11): serves the folder as a game disk, plugs it into
+    /// `vm` and has the guest mount it at `mountAt`. Throws
+    /// `GameDiskSession.Failure` or `RunnerBrokerError`.
+    func plugGame(folder: URL, mountAt: String, vm: String, agent: RunnerAgent, deps: Bool,
+                  progress: @escaping @Sendable (String) -> Void) async throws -> GameDiskSession
+    /// Dismounts (if the guest still answers), unplugs, then applies or keeps
+    /// the guest's writes. Never throws: every exit path ends here.
+    func unplugGame(_ session: GameDiskSession, vm: String, agent: RunnerAgent?) async -> GameDiskSession.Outcome
 }
 
 // MARK: Wire
@@ -115,6 +123,10 @@ public enum RunnerWire {
             case .path(let p): o["path"] = .string(p)
             }
             if let cwd = l.cwd { o["cwd"] = .string(cwd) }
+            if let p = l.play {
+                o["op"] = "play"
+                o["folder"] = .string(p.folder); o["mountAt"] = .string(p.mountAt); o["deps"] = .string(p.deps.rawValue)
+            }
             return .object(o)
         case .runFile(let p, let t, let f, let args, let w, _):
             return ["op": "run-file", "prefix": .string(p), "target": .string(t), "file": .string(f),
@@ -147,14 +159,22 @@ public enum RunnerWire {
         if (v["args"]?.arrayValue?.count ?? 0) != args.count || GuestProcessRules.checkArgs(args) != nil { return bad("bad args") }
         let wait = RunnerContract.Wait(rawValue: s("wait") ?? "tree") ?? .tree
         switch op {
-        case "launch":
+        case "launch", "play":
+            var play: RunnerContract.Play?
+            if op == "play" {
+                guard let f = s("folder"), RunnerContract.checkGameFolder(f) == nil else { return bad("bad folder") }
+                guard let m = s("mountAt"), RunnerContract.checkMountAt(m) == nil, !m.hasSuffix("\\") else { return bad("bad mountAt") }
+                guard let d = RunnerContract.Play.Deps(rawValue: s("deps") ?? "auto") else { return bad("bad deps") }
+                guard s("appKey") == nil else { return bad("play takes a path") }
+                play = .init(folder: f, mountAt: m, deps: d)
+            }
             let program: RunnerContract.Launch.Program
             if let k = s("appKey"), s("path") == nil, GuestProcessRules.checkAppKey(k) == nil { program = .appKey(k) }
             else if let p = s("path"), s("appKey") == nil, GuestProcessRules.checkPath(p, requireExe: true) == nil { program = .path(p) }
             else { return bad("bad program") }
             let cwd = s("cwd")
             if let cwd, GuestProcessRules.checkPath(cwd, requireExe: false) != nil { return bad("bad cwd") }
-            return .success(.launch(.init(prefix: prefix, target: target, program: program, cwd: cwd, args: args, wait: wait, result: nil)))
+            return .success(.launch(.init(prefix: prefix, target: target, program: program, cwd: cwd, args: args, wait: wait, result: nil, play: play)))
         case "run-file":
             guard let f = s("file"), RunnerContract.checkMacFile(f, fm) == nil else { return bad("bad file") }
             return .success(.runFile(prefix: prefix, target: target, file: f, args: args, wait: wait, result: nil))
@@ -181,6 +201,51 @@ public enum RunnerWire {
 private final class IteratorBox: @unchecked Sendable {
     var it: AsyncStream<String>.AsyncIterator
     init(_ it: AsyncStream<String>.AsyncIterator) { self.it = it }
+}
+
+/// The runner's side of one run command, read from the moment it is
+/// received: a `terminate` or the runner going away before the program
+/// started (FineWine's Cancel while the VM boots, §2A.12) means it is never
+/// started; after it started, the launch is ended (§2A.6).
+private final class ClientWatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var gone = false, force = false
+    private var target: (GuestProcesses, UInt64)?
+    private(set) var task: Task<Void, Never>?
+
+    init(_ rest: AsyncStream<String>.AsyncIterator, grace: Duration) {
+        let box = IteratorBox(rest)
+        task = Task.detached { [weak self] in
+            var asked = false
+            while let line = await box.it.next() {
+                guard let v = RunnerWire.decode(line), let op = v["op"]?.stringValue else { continue }
+                if op == "terminate" {
+                    asked = true
+                    await self?.end(force: v["force"]?.boolValue ?? false, grace: grace)
+                } else if op == "detach" {
+                    return
+                }
+            }
+            if !Task.isCancelled && !asked { await self?.end(force: false, grace: grace) }
+        }
+    }
+
+    private func end(force f: Bool, grace: Duration) async {
+        let t = lock.withLock { () -> (GuestProcesses, UInt64)? in
+            if target == nil { gone = true; force = f }
+            return target
+        }
+        if let (processes, id) = t { try? await processes.terminate(id, force: f, grace: grace) }
+    }
+
+    /// The runner cancelled before the program started.
+    var cancelled: Bool { lock.withLock { gone } }
+
+    /// The program started: a cancel that came meanwhile ends it now.
+    func started(_ processes: GuestProcesses, _ id: UInt64, grace: Duration) async {
+        let (g, f) = lock.withLock { () -> (Bool, Bool) in target = (processes, id); return (gone, force) }
+        if g { try? await processes.terminate(id, force: f, grace: grace) }
+    }
 }
 
 // MARK: Broker
@@ -322,6 +387,12 @@ public actor RunnerBroker {
             }
         case let e as AgentError: return RunnerBrokerError(.vm, e.description)
         case let e as GuestProcesses.InvalidLaunch: return RunnerBrokerError(.usage, e.reason)
+        case let e as GameDiskSession.Failure:
+            switch e {
+            case .inUse, .refused: return RunnerBrokerError(.refused, e.description)
+            case .vm: return RunnerBrokerError(.vm, e.description)
+            }
+        case let e as ExFATVolume.BuildError: return RunnerBrokerError(.refused, "Seemless can't show the game folder in Windows: \(e)")
         case let e as GuestChannels.Failure:
             switch e {
             case .badName: return RunnerBrokerError(.usage, e.description)
@@ -334,11 +405,16 @@ public actor RunnerBroker {
 
     private nonisolated func run(_ command: RunnerContract.Command, reply: @escaping @Sendable (JSONValue) -> Void,
                                  progress: @escaping @Sendable (String) -> Void, rest: AsyncStream<String>.AsyncIterator) async {
+        let watch = ClientWatch(rest, grace: grace)
+        defer { watch.task?.cancel() }
+        let cancelled = "the runner was cancelled before the program started"
         // Resolve what to start.
         let vm: String, prefix: String, launch: GuestProcesses.Launch, name: String
+        var playing: RunnerContract.Play?
         switch command {
         case .launch(let l):
             vm = l.target; prefix = l.prefix
+            playing = l.play
             switch l.program {
             case .appKey(let k):
                 launch = .init(target: .appKey(k), args: l.args, workingDirectory: l.cwd ?? "", waitTree: l.wait == .tree)
@@ -379,6 +455,41 @@ public actor RunnerBroker {
             reply(Self.failed(Self.brokerError(error)))
             return
         }
+        if watch.cancelled { log("runner: \(vm): \(cancelled)"); return }
+        // play: the game folder goes in first; it comes out on every path
+        // below (owner: unmounted however the game ends).
+        var game: GameDiskSession?
+        if let p = playing {
+            do {
+                game = try await backend.plugGame(folder: URL(fileURLWithPath: p.folder), mountAt: p.mountAt, vm: vm, agent: agent, deps: p.deps == .auto, progress: progress)
+            } catch let f as GamePlayFailure {
+                var o = Self.failed(Self.brokerError(f.error))
+                if case .object(var d) = o {
+                    d["writes"] = .string(f.outcome.writes.rawValue)
+                    d["writesReason"] = f.outcome.reason.map { .string($0) } ?? .null
+                    o = .object(d)
+                }
+                reply(o)
+                return
+            } catch {
+                reply(Self.failed(Self.brokerError(error)))
+                return
+            }
+            await playStarted()
+            if watch.cancelled {
+                log("runner: \(vm): \(cancelled)")
+                _ = await backend.unplugGame(game!, vm: vm, agent: agent)
+                await playEnded()
+                return
+            }
+        }
+        let endGame: @Sendable (Bool) async -> [String: JSONValue] = { [backend, game] processAlive in
+            guard let game else { return [:] }
+            let o = await backend.unplugGame(game, vm: vm, agent: processAlive ? agent : nil)
+            await self.playEnded()
+            self.log("runner: game disk for \(game.folder.path(percentEncoded: false)): writes \(o.writes.rawValue)\(o.summary.map { " (\($0))" } ?? "")\(o.reason.map { ": \($0)" } ?? "")")
+            return ["writes": .string(o.writes.rawValue), "writesReason": o.reason.map { .string($0) } ?? .null]
+        }
         // An app key must be in the agent's latest list.
         if case .appKey = launch.target {
             do { _ = try await GuestPrograms.list(agent.client) } catch {
@@ -390,7 +501,9 @@ public actor RunnerBroker {
         do {
             (started, events) = try await agent.processes.launch(launch)
         } catch {
-            reply(Self.failed(Self.brokerError(error)))
+            var f = Self.failed(Self.brokerError(error))
+            if case .object(var o) = f { o.merge(await endGame(true)) { a, _ in a }; f = .object(o) }
+            reply(f)
             return
         }
         let key = "\(vm)/\(started.launchID)"
@@ -401,24 +514,8 @@ public actor RunnerBroker {
                "exe": .string(started.exe), "capturing": .bool(started.capturing)])
         log("runner: \(vm) launch \(started.launchID) pid \(started.pid) \(started.exe) for \(prefix)")
         // The runner may ask to terminate; its going away without asking
-        // means it was killed: end the launch gracefully.
-        let processes = agent.processes, id = started.launchID
-        let box = IteratorBox(rest)
-        let watcher = Task.detached {
-            var asked = false
-            while let line = await box.it.next() {
-                guard let v = RunnerWire.decode(line), let op = v["op"]?.stringValue else { continue }
-                if op == "terminate" {
-                    asked = true
-                    try? await processes.terminate(id, force: v["force"]?.boolValue ?? false, grace: self.grace)
-                } else if op == "detach" {
-                    return
-                }
-            }
-            if !Task.isCancelled && !asked {
-                try? await processes.terminate(id, force: false, grace: self.grace)
-            }
-        }
+        // means it was killed: end the launch gracefully (ClientWatch).
+        await watch.started(agent.processes, started.launchID, grace: grace)
         var ended = false
         for await e in events {
             switch e {
@@ -426,17 +523,48 @@ public actor RunnerBroker {
                 reply(["ev": "output", "stderr": .bool(stderr), "data": .string(data.base64EncodedString())])
             case .exited(let code, let terminated, let forced, let dropped):
                 if dropped > 0 { progress("\(dropped) bytes of output dropped (over the 4 MiB cap)") }
-                reply(["ev": "exited", "code": .number(Double(code)), "terminated": .bool(terminated), "forced": .bool(forced)])
+                var o: [String: JSONValue] = ["ev": "exited", "code": .number(Double(code)), "terminated": .bool(terminated), "forced": .bool(forced)]
+                if game != nil {
+                    // --wait process: children the game left get a moment.
+                    if launch.waitTree == false { try? await Task.sleep(for: Self.playGrace) }
+                    progress("unmounting the game folder")
+                    o.merge(await endGame(true)) { a, _ in a }
+                }
+                reply(.object(o))
                 ended = true
             case .lost(let why):
-                reply(Self.failed(RunnerBrokerError(.vm, why)))
+                var f = Self.failed(RunnerBrokerError(.vm, why))
+                if game != nil, case .object(var o) = f { o.merge(await endGame(false)) { a, _ in a }; f = .object(o) }
+                reply(f)
                 ended = true
             }
         }
-        if !ended { reply(Self.failed(RunnerBrokerError(.vm, "the launch was no longer followed"))) }
-        watcher.cancel()
+        if !ended {
+            var f = Self.failed(RunnerBrokerError(.vm, "the launch was no longer followed"))
+            if game != nil, case .object(var o) = f { o.merge(await endGame(false)) { a, _ in a }; f = .object(o) }
+            reply(f)
+        }
         await unregister(key)
     }
+
+    /// After a `play` with `--wait process` ends, before unmounting (§2A.11).
+    public static let playGrace: Duration = .seconds(5)
+    private var plays = 0
+    private var playWaiters: [CheckedContinuation<Void, Never>] = []
+    private func playStarted() { plays += 1 }
+    private func playEnded() {
+        plays -= 1
+        if plays == 0 { playWaiters.forEach { $0.resume() }; playWaiters = [] }
+    }
+    /// Waits (bounded) until every `play`'s game disk is unmounted and its
+    /// writes handled (Seemless quits after `stopAll`).
+    public func waitForPlays(timeout: Duration = .seconds(60)) async {
+        if plays == 0 { return }
+        let t = Task { try? await Task.sleep(for: timeout); self.releasePlayWaiters() }
+        await withCheckedContinuation { playWaiters.append($0) }
+        t.cancel()
+    }
+    private func releasePlayWaiters() { playWaiters.forEach { $0.resume() }; playWaiters = [] }
 
     private func register(_ key: String, _ info: LaunchInfo, _ p: GuestProcesses) {
         launches[key] = (info, p)

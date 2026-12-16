@@ -36,6 +36,9 @@ pub const PUBLISH_WAIT: Duration = Duration::from_secs(15);
 const READ_CONTROL: u32 = 0x0002_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+/// The port's name exists but its device isn't started yet (seen on wp42
+/// right after a hot-add, 2026-12-15): wait as for not-found.
+const ERROR_NO_SUCH_DEVICE: u32 = 433;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_SHARING_VIOLATION: u32 = 32;
@@ -57,8 +60,10 @@ pub fn prepare(name: &str) -> Result<(), String> {
         }
         let err = unsafe { GetLastError() };
         match err {
-            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND if start.elapsed() < PUBLISH_WAIT => thread::sleep(Duration::from_millis(250)),
-            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_NO_SUCH_DEVICE if start.elapsed() < PUBLISH_WAIT => {
+                thread::sleep(Duration::from_millis(250))
+            }
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_NO_SUCH_DEVICE => {
                 return Err(format!("{path} did not appear within {} s", PUBLISH_WAIT.as_secs()));
             }
             // vioserial admits one opener: a program has the port open, so

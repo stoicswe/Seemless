@@ -11,12 +11,15 @@ extension VMManager {
     }
 
     public enum ToolsError: Error, Equatable, CustomStringConvertible {
-        case noISO(String), badVersion(String), didNotReturn(String, String), didNotStop(Int)
+        case noISO(String), badVersion(String), didNotReturn(String, String), didNotStop(Int), busy, waitingForPrograms(String)
 
         public var description: String {
             switch self {
             case .didNotStop(let s):
                 return "the agent accepted the update but kept answering for \(s) s; see %ProgramData%\\Seemless\\logs\\tools-update.log in the guest"
+            case .busy: return "another tools update or install for this VM is running"
+            case .waitingForPrograms(let v):
+                return "the guest tools need an update to \(v) first, which waits until the programs started from FineWine have ended"
             case .noISO(let p): return "no tools ISO at \(p) (build it with guest/tools/build.sh)"
             case .badVersion(let p): return "\(p) holds no valid tools version"
             case .didNotReturn(let want, let last):
@@ -26,7 +29,13 @@ extension VMManager {
     }
 
     /// The version of the agent answering in VM `name` (from its Hello).
+    /// The agent channel serves one client: a connection this process holds
+    /// already (Zen, the runner) answers instead of a new one.
     public func installedToolsVersion(_ name: String, timeout: Duration = .seconds(10)) async throws -> String {
+        if let socket = VMRemote.attach(store.files(for: name))?.record.run.agentSocket,
+           let held = await AgentPresence.shared.holder(socket: socket) {
+            return GuestTools.version(fromBuild: held.build)
+        }
         let client = try await agentClient(name, helloTimeout: timeout)
         defer { Task { await client.close() } }
         return GuestTools.version(fromBuild: await client.negotiated?.peerBuild ?? "")
@@ -36,17 +45,130 @@ extension VMManager {
     /// a CD, sends `UpdateTools`, waits until the agent says Hello with the
     /// new version, then unplugs the CD. Does nothing when the versions match,
     /// unless `force`.
+    ///
+    /// The agent channel serves one client: when this process already holds
+    /// it (Zen, the runner), the update goes over that client, which is told
+    /// to expect the restart (`AgentClient.expectRestart`) so Zen survives
+    /// it. One update per VM at a time, across processes (`ToolsUpdateLock`).
+    /// The VM's `tools-install.json` records the result either way.
     public func updateTools(_ name: String, tools: GuestTools, force: Bool = false,
                             returnTimeout: Duration = .seconds(180),
-                            log: @Sendable (String) -> Void = { _ in }) async throws -> ToolsUpdate {
+                            log: @escaping @Sendable (String) -> Void = { _ in }) async throws -> ToolsUpdate {
         guard try store.load(name).allows(.agent) else { throw ManagerError.quarantined(name, .agent) }
         guard tools.hasISO else { throw ToolsError.noISO(tools.iso.path(percentEncoded: false)) }
         guard let target = tools.version else { throw ToolsError.badVersion(tools.agentDirectory.appending(path: "version.txt").path(percentEncoded: false)) }
+        let files = store.files(for: name)
+        guard let lock = ToolsUpdateLock(files) else { throw ToolsError.busy }
+        defer { lock.release() }
+        do {
+            let result: ToolsUpdate
+            if let socket = VMRemote.attach(files)?.record.run.agentSocket,
+               let held = await AgentPresence.shared.holder(socket: socket) {
+                result = try await updateTools(name, tools: tools, target: target, over: held.client, force: force,
+                                               returnTimeout: returnTimeout, log: log)
+            } else {
+                result = try await updateToolsFresh(name, tools: tools, target: target, force: force,
+                                                    returnTimeout: returnTimeout, log: log)
+            }
+            var record = ToolsInstallRecord.load(files) ?? ToolsInstallRecord()
+            if result.outcome == .updated || record.agentVersion != result.after || record.lastError != nil {
+                record.succeeded(result.outcome == .updated ? "updated \(result.before) → \(result.after)" : "up to date (\(result.after))",
+                                 version: result.after)
+                try? record.save(files)
+            }
+            return result
+        } catch {
+            var record = ToolsInstallRecord.load(files) ?? ToolsInstallRecord()
+            record.lastResult = "update to \(target) failed"
+            record.lastError = "\(error)"
+            record.updated = Date()
+            try? record.save(files)
+            throw error
+        }
+    }
 
+    /// The update over a client this process holds: the CD, `UpdateTools`
+    /// on that client, then its fresh Hello with the new version.
+    private func updateTools(_ name: String, tools: GuestTools, target: String, over client: AgentClient, force: Bool,
+                             returnTimeout: Duration, log: @escaping @Sendable (String) -> Void) async throws -> ToolsUpdate {
+        let before = GuestTools.version(fromBuild: await client.negotiated?.peerBuild ?? "")
+        log("installed: \(before) (over the connection this process holds)")
+        log("tools ISO: \(target)")
+        if before == target && !force { return ToolsUpdate(outcome: .upToDate, before: before, after: before) }
+        // Never downgrade unless asked (docs/06 "Automatic tools updates").
+        if !force, ToolsUpdatePolicy.decide(installed: before, bundled: target) == .newerInstalled {
+            log("the installed agent is newer than these tools: not downgraded (--force reinstalls them)")
+            return ToolsUpdate(outcome: .upToDate, before: before, after: before)
+        }
+        try await withQMP(name) { qmp in try await GuestTools.attach(iso: tools.iso, qmp: qmp) }
+        log("tools CD attached (volume \(GuestTools.volumeLabel))")
+        do {
+            var request = Seemless_V1_UpdateTools()
+            request.isoVolumeLabel = GuestTools.volumeLabel
+            request.version = target
+            let mountDeadline = ContinuousClock.now + .seconds(30)
+            while true {
+                do {
+                    let reply = try await client.request(.updateTools(request), timeout: .seconds(15))
+                    guard case .ack = reply.body else {
+                        throw AgentError.unexpectedReply(expected: "Ack", got: reply.body.map { "\($0)" } ?? "")
+                    }
+                    break
+                } catch AgentError.remote(_, let message) where message.hasPrefix("no volume labelled") && ContinuousClock.now < mountDeadline {
+                    log("waiting for Windows to mount the CD")
+                    try await Task.sleep(for: .seconds(2))
+                } catch AgentError.peerRestarted where ContinuousClock.now < mountDeadline {
+                    log("the agent sent a fresh Hello; asking again")
+                    try await Task.sleep(for: .seconds(5))
+                }
+            }
+            await client.expectRestart(within: returnTimeout)
+            await AgentPresence.shared.expectRestart(socket: client.socketPath, within: returnTimeout)
+            let restartsBefore = await client.restarts
+            log("update started in the guest; waiting for the agent to come back as \(target)")
+            let deadline = ContinuousClock.now + returnTimeout
+            var lastSeen = ""
+            var done = false
+            while ContinuousClock.now < deadline && !done {
+                if await client.isConnected {
+                    // Only a Hello after the Ack counts: with --force the
+                    // old agent reports the same version.
+                    if await client.restarts > restartsBefore {
+                        lastSeen = GuestTools.version(fromBuild: await client.negotiated?.peerBuild ?? "")
+                        done = lastSeen == target
+                    }
+                } else if let v = try? await installedToolsVersion(name, timeout: .seconds(3)) {
+                    lastSeen = v
+                    done = v == target
+                }
+                if !done { try await Task.sleep(for: .milliseconds(500)) }
+            }
+            guard done else { throw ToolsError.didNotReturn(target, lastSeen) }
+            await withQMPQuiet(name) { qmp in await GuestTools.detach(qmp: qmp) }
+            log("tools CD removed")
+            return ToolsUpdate(outcome: .updated, before: before, after: target)
+        } catch {
+            await withQMPQuiet(name) { qmp in await GuestTools.detach(qmp: qmp) }
+            throw error
+        }
+    }
+
+    private func withQMPQuiet(_ name: String, _ body: (QMPClient) async -> Void) async {
+        _ = try? await withQMP(name) { qmp in await body(qmp) }
+    }
+
+    /// The update over fresh connections (nobody here holds the channel).
+    private func updateToolsFresh(_ name: String, tools: GuestTools, target: String, force: Bool,
+                                  returnTimeout: Duration, log: @escaping @Sendable (String) -> Void) async throws -> ToolsUpdate {
         let before = try await installedToolsVersion(name)
         log("installed: \(before)")
         log("tools ISO: \(target)")
         if before == target && !force { return ToolsUpdate(outcome: .upToDate, before: before, after: before) }
+        // Never downgrade unless asked (docs/06 "Automatic tools updates").
+        if !force, ToolsUpdatePolicy.decide(installed: before, bundled: target) == .newerInstalled {
+            log("the installed agent is newer than these tools: not downgraded (--force reinstalls them)")
+            return ToolsUpdate(outcome: .upToDate, before: before, after: before)
+        }
 
         try await withQMP(name) { qmp in try await GuestTools.attach(iso: tools.iso, qmp: qmp) }
         log("tools CD attached (volume \(GuestTools.volumeLabel))")

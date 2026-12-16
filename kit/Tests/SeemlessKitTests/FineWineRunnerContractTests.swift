@@ -35,10 +35,12 @@ private final class Rig: @unchecked Sendable {
     let agentSocket: URL
     let broker: RunnerBroker
     let backend: DirectRunnerBackend
+    /// Set: the VM "boots" this long before the agent answers (§2A.12).
+    let slow: SlowBackend?
     let server: Task<Void, Error>
     let mockLog = LogBox()
 
-    init(grace: Duration = .seconds(1)) async throws {
+    init(grace: Duration = .seconds(1), agentDelay: Duration? = nil) async throws {
         let id = UUID().uuidString.prefix(8)
         dir = URL(filePath: NSTemporaryDirectory()).appending(path: "fw-contract-\(id)", directoryHint: .isDirectory)
         root = dir.appending(path: "root", directoryHint: .isDirectory)
@@ -57,6 +59,11 @@ private final class Rig: @unchecked Sendable {
         try Data("MZ".utf8).write(to: dir.appending(path: "helper.dll"))
         try FileManager.default.createDirectory(at: dir.appending(path: "folder.exe"), withIntermediateDirectories: true)
         try? FileManager.default.createSymbolicLink(at: dir.appending(path: "link.exe"), withDestinationURL: dir.appending(path: "fwsteam.exe"))
+        // §2A.11: a game folder for `play` ({dir}/Game) and a link to it.
+        try FileManager.default.createDirectory(at: dir.appending(path: "Game/Data"), withIntermediateDirectories: true)
+        try Data("MZ".utf8).write(to: dir.appending(path: "Game/Game.exe"))
+        try Data("data".utf8).write(to: dir.appending(path: "Game/Data/a.pak"))
+        try? FileManager.default.createSymbolicLink(at: dir.appending(path: "GameLink"), withDestinationURL: dir.appending(path: "Game"))
         // §2A.9: channels are refused here (agent on, Files off).
         let qFiles = VMFiles(directory: layout.vm(named: "Quarantined (Files off)"))
         try FileManager.default.createDirectory(at: qFiles.directory, withIntermediateDirectories: true)
@@ -73,7 +80,10 @@ private final class Rig: @unchecked Sendable {
             try await Task.sleep(for: .milliseconds(20))
         }
         backend = DirectRunnerBackend(layout: layout, socket: agentSocket)
-        broker = RunnerBroker(backend: backend, socketPath: RunnerMain.socketPath(storageRoot: root), grace: grace)
+        let direct = backend
+        let slowed = agentDelay.map { SlowBackend(inner: direct, delay: $0) }
+        slow = slowed
+        broker = RunnerBroker(backend: slowed ?? direct, socketPath: RunnerMain.socketPath(storageRoot: root), grace: grace)
         try await broker.start()
     }
 
@@ -83,6 +93,32 @@ private final class Rig: @unchecked Sendable {
         server.cancel()
         unlink(agentSocket.path(percentEncoded: false))
         try? FileManager.default.removeItem(at: dir)
+    }
+}
+
+/// A VM that takes `delay` to boot: `vm: starting`/`waiting` first.
+struct SlowBackend: RunnerBackend {
+    let inner: DirectRunnerBackend
+    let delay: Duration
+    func agent(for vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> RunnerAgent {
+        progress(RunnerVMProgress.starting(vm: vm).text)
+        progress(RunnerVMProgress.waitingForWindows.text)
+        try await Task.sleep(for: delay)
+        return try await inner.agent(for: vm, progress: progress)
+    }
+    func stage(file: URL, vm: String, keepDrives: Bool, progress: @escaping @Sendable (String) -> Void) async throws -> String {
+        try await inner.stage(file: file, vm: vm, keepDrives: keepDrives, progress: progress)
+    }
+    func showSettings(vm: String) async throws { try await inner.showSettings(vm: vm) }
+    func channel(vm: String, name: String, progress: @escaping @Sendable (String) -> Void) async throws -> GuestChannels.Channel {
+        try await inner.channel(vm: vm, name: name, progress: progress)
+    }
+    func plugGame(folder: URL, mountAt: String, vm: String, agent: RunnerAgent, deps: Bool,
+                  progress: @escaping @Sendable (String) -> Void) async throws -> GameDiskSession {
+        try await inner.plugGame(folder: folder, mountAt: mountAt, vm: vm, agent: agent, deps: deps, progress: progress)
+    }
+    func unplugGame(_ session: GameDiskSession, vm: String, agent: RunnerAgent?) async -> GameDiskSession.Outcome {
+        await inner.unplugGame(session, vm: vm, agent: agent)
     }
 }
 
@@ -102,7 +138,8 @@ private struct Run {
 }
 
 private func runRunner(_ exe: URL, _ argv: [String], cwd: URL,
-                       signalAfterStart: Int32? = nil, killAfterStart: Bool = false) async throws -> Run {
+                       signalAfterStart: Int32? = nil, killAfterStart: Bool = false,
+                       signalAfterLine: (String, Int32)? = nil) async throws -> Run {
     let p = Process()
     p.executableURL = exe
     p.arguments = argv
@@ -133,6 +170,10 @@ private func runRunner(_ exe: URL, _ argv: [String], cwd: URL,
         }
         if killAfterStart { kill(p.processIdentifier, SIGKILL) }
         else if let s = signalAfterStart { kill(p.processIdentifier, s) }
+    }
+    if let (line, sig) = signalAfterLine {
+        for _ in 0..<500 where !errText.all.joined().contains(line) { try await Task.sleep(for: .milliseconds(10)) }
+        kill(p.processIdentifier, sig)
     }
     while p.isRunning { try await Task.sleep(for: .milliseconds(10)) }
     for _ in 0..<500 where done.all.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
@@ -174,6 +215,10 @@ struct FineWineRunnerContractTests {
             if let f = c["final"]?.stringValue { #expect(run.finalLine == f, "\(name): \(run.stderr.debugDescription)") }
             if let f = c["finalPrefix"]?.stringValue { #expect(run.finalLine.hasPrefix(f), "\(name): \(run.finalLine)") }
             if let s = c["stdout"]?.stringValue { #expect(run.stdout.contains(s), "\(name): stdout \(run.stdout)") }
+            if let want = c["vmLines"]?.arrayValue {
+                let got = run.stderr.split(whereSeparator: \.isNewline).map(String.init).filter { $0.hasPrefix("seemless: vm: ") }
+                #expect(got == want.compactMap(\.stringValue), "\(name): vm lines \(got)")
+            }
             if let want = c["result"]?.objectValue {
                 let got = (try? Data(contentsOf: URL(filePath: result)))
                     .flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
@@ -190,6 +235,36 @@ struct FineWineRunnerContractTests {
                 for k in (c["jsonKeys"]?.arrayValue ?? []).compactMap(\.stringValue) { #expect(v?[k] != nil, "\(name): \(k)") }
             }
         }
+    }
+
+    /// §2A.12: a slow boot prints the vm steps; FineWine's Cancel (SIGTERM)
+    /// while the VM boots ends the runner at once (143, `terminated`), and
+    /// the program is never started when the VM is up.
+    @Test func vmStepsAndCancelWhileTheVMStarts() async throws {
+        guard let exe = runnerExecutable() else { Issue.record("runner not built"); return }
+        let rig = try await Rig(agentDelay: .seconds(2))
+        defer { Task { await rig.close() } }
+        let result = rig.dir.appending(path: "r-slow.json").path(percentEncoded: false)
+        let argv = ["launch", "--prefix", rig.prefix.path(percentEncoded: false), "--target", "Windows 11",
+                    "--path", #"C:\Windows\System32\cmd.exe"#, "--arg", "/c", "--arg", "exit 7",
+                    "--result", result, "--root", rig.root.path(percentEncoded: false)]
+        let ok = try await runRunner(exe, argv, cwd: rig.prefix)
+        let vm = ok.stderr.split(whereSeparator: \.isNewline).map(String.init).filter { $0.hasPrefix("seemless: vm: ") }
+        #expect(vm == [#"seemless: vm: starting "Windows 11""#, "seemless: vm: waiting for Windows", "seemless: vm: ready"], "\(ok.stderr)")
+        #expect(ok.status == 7)
+        let launchesBefore = rig.mockLog.all.filter { $0.lowercased().contains("launch") }.count
+
+        let t0 = ContinuousClock.now
+        let cancelled = try await runRunner(exe, argv, cwd: rig.prefix, signalAfterLine: ("seemless: vm: waiting for Windows", SIGTERM))
+        #expect(ContinuousClock.now - t0 < .seconds(1.5), "the runner waited for the VM")
+        #expect(cancelled.status == 143, "\(cancelled.stderr)")
+        #expect(cancelled.finalLine == "seemless: terminated", "\(cancelled.stderr)")
+        #expect(!cancelled.stderr.contains("seemless: vm: ready"))
+        let r = (try? Data(contentsOf: URL(filePath: result))).flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
+        #expect(r?["status"]?.stringValue == "terminated" && r?["pid"] == .null && r?["started"] == .null)
+        // The VM comes up after the cancel: nothing is launched.
+        try await Task.sleep(for: .seconds(3))
+        #expect(rig.mockLog.all.filter { $0.lowercased().contains("launch") }.count == launchesBefore, "\(rig.mockLog.all)")
     }
 
     /// A SIGKILLed runner can't say anything: the broker ends the launch.

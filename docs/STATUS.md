@@ -1,8 +1,250 @@
 # Status
 
-Updated: 2026-12-15 (WP6.9c runner byte channels (`channel.v1`, §2A.9): runner `channel` hot-adds a virtio-serial port with a QEMU socket in `/tmp/seemless-<uid>/chan/`, agent 0.0.20 `PrepareChannel` lets unelevated programs open it; on wp42 an unelevated program echoes 16 B and 4 KiB messages byte for byte (p50 ≈ 0.1 ms), also through the app: the bundled runner started Seemless and the stopped VM and returned the channel in 14 s; Real peripherals only, non-optional (docs/spikes/real-input-only.md): host input gate, QEMU patch 0006 (guest input only on the inherited seemless-input monitor), Seemless's own input automation in debug builds only, agent 0.0.19 drops injected guest input; checked on wp42 and with the owner's real keyboard and trackpad; Guest tools in the release and a tools CD for VMs without an agent (agent 0.0.18): the owner's release-built 'Windows 11' installed its agent, NetKVM, vioserial and viogpu3d by itself at start, `agent info` answers; every New VM path waits for the drivers; WP6.9 Track S: FineWine runner built; agent 0.0.17 `process.v1` starts programs unelevated with Explorer as parent, exit codes, job-tree waiting, terminate; `seemless-finewine-runner` in the bundle, app broker, Settings ▸ General ▸ FineWine; on 'Windows 11' `cmd.exe /c exit 7` gives 7, Notepad from a stopped VM appears as its own Mac app, closing it gives 0, SIGTERM 143; contract test passes; nothing checked by eye; FineWine runner: owner decided Q1–Q9 (FineWine side built in parallel, programs installed in the VM, shared VMs), runner contract v1 pinned, D18 Decided except the untried unelevated guest launch, WP6.9 in two parallel tracks; nothing built; Windows system sounds off by default (agent 0.0.16): only programs make sound; per-VM setting turns Windows' default scheme back on, also while running; checked on 'Windows 11' through the registry and the captured audio stream, not by ear; WP7.10e part: D3D12 pipeline cache (host PSO repeat −99%, variant −91–94%), Metal 4 gap profiled (DXIL at parity, DXBC/airconv +40% from fragment argument emission); Windows notifications on the Mac: guest toasts reach `seemlessctl agent notifications` on 'Windows 11' (agent 0.0.15, notifications.v1), the app posts them under the program's name; the macOS banner and click not checked by eye; Present as a physical PC: per-VM hardware identity (SMBIOS, ACPI OEM IDs, disk model via `patches/qemu/0004`, no hypervisor flag via `patches/qemu/0005`), off by default, checked on wp42 with `vm probe-identity`; Zen bench: `seemlessctl bench zen`, and Zen now draws only the windows that changed: presents −60/−89 %, Seemless CPU −24 % with 4 windows / 1 live, no WindowServer regression across interleaved repeats; tools update hang: QEMU virtio-serial bug fixed (`patches/qemu/0003`), host waits for the old agent to stop; App stack: DXMT umbrella is the app's D3D12 (vkd3d-proton a per-VM fallback), Apple's converter bundled unmodified, D3D11 181/181, ladder + sm66 pass on host and guest; Q12: published agent built with LLVM-MinGW (`aarch64-pc-windows-gnullvm`), no Microsoft CRT/SDK; live checks on 'Windows 11' match the MSVC build; WP7.10b part 2: DXIL through Apple's Metal Shader Converter 4.0.4, SM 6.6 + 16-bit, ladder + new sm66 compute check pass on host and guest; bundling waits for DXMT D3D12 in the app's stack; Minimal VM page and program filters: the Programs grid is the page, details in Info, filters Apps/Desktop/Store/Recent/System Tools/All saved per VM; Programs view: installed programs grid on the VM page, ListApps/Launch in agent 0.0.13; D17 for the app shell and kit: no `SEEMLESS_*` environment reads left; settings, typed launch arguments and `seemlessctl` options instead; D17 for Zen: Zen and per-app host switches are settings (`display.json`, `developer.json`), not environment variables; WP7.10d: D3D12 on a Metal 4 core by default (Metal 3 as a per-VM setting; no environment switches), ladder passes host + guest, slower than Metal 3 on draw-heavy lists; WP7.10b part 1: DXMT runs D3D12 in the guest, DXIL on, no overrides, frames = host; Agent robustness: guest never sleeps, session agent elevated, agent 0.0.12; Q13: the app downloads UTM's signed guest graphics driver, verified by SHA-256; WP7.10c: `seemlessctl bench d3d12`, vkd3d-proton baseline in `docs/bench/`; WP7.10a: DXMT's D3D12 built natively in one umbrella, host ladder rungs 1–3 pass; WP7.6: D3D12 route decided (D3c), DXIL passes in the guest with host overrides; WP5.3: Zen focus and input on the real agent, test script passes on wp42; WP5.2: Zen on the real agent's window feed, verified on wp42; WP6.8: per-app host processes, checked on a real Windows VM, the default; WP6.8b: program icons and Store-app names, agent 0.0.11; S5: atlas feasibility, design changed; WP5.4: tier 1 atlas, agent 0.0.10, one visual step left to the owner)
+Updated: 2026-12-15 (WP7.1 game mode: a full-screen Windows game in Zen goes native macOS full screen after 500 ms in front, letterboxed, MetalFX-upscaled when smaller than the screen, and leaves when the game does; agent 0.0.23 takes the atlas overlay down while a game is in front (it hid full-screen games in black), detects exclusive mode changes and SDL-style windows; checked on wp42 and p2 with `guest/tools/fullscreentest`, per-app hosts on and off; the picture not seen by eye; Runner shows the VM's screen when Windows hasn't started after 60 s, then restarts it once at 3 min, both as `vm:` lines; agent 0.0.22 forces programs closed 15 s into a Seemless shutdown. Owner's second failed Play fixed: quitting Seemless cut Windows' shutdown short (power button only, 30 s), so the next boot stopped in the firmware; quit and Stop now ask Windows through the agent over Zen's held connection and wait 90 s, and the runner restarts a VM it started whose Windows never began within 3 min; FineWine VM loading progress: the runner prints `seemless: vm: …` steps (starting Seemless, starting/resuming the VM, waiting for Windows, updating Seemless Tools, ready) for FineWine's loading window, pinned in §2A.12 with fixtures, a VM held by another process fails in 2 s; checked cold on wp42 through build/app; Runner work no longer flashes the desktop window: owner's first real Play showed Seemless's desktop window opening and closing every ~2 s while FineWine prepared the game; Zen now holds with no window while the runner uses the VM (`RunnerZenHold`), checked on wp42 through build/app, and Windows' AutoPlay toasts for Seemless's own drives (SLFILE, SLRUN, game disks now labelled SLGAME) are dismissed by the app; WP6.9e runner `play` done: Mac game folders mounted in Windows as exFAT game disks, writes applied after a clean unmount or kept pending, every exit path checked on wp42 with stand-ins, agent 0.0.21; `--deps auto` installs Steam's declared redistributables; works through the app, Seemless quit mid-game checked; FineWine's Steam Play stand-in passes through `play` (21 s cold, 38 Steam calls, 0 refused); real Steam left to the owner; Automatic guest tools updates: an agent older than the bundled tools is updated in place with no user action (app, `vm run`, FineWine runner/broker; never downgraded; backoff; Zen survives the restart); on the p2 test VM `vm run` updated 0.0.17 → 0.0.19 at boot in 9 s and the broker updated 0.0.19 → 0.0.20 over its own connection before a `channel`; the app/Zen path not run on a VM; WP6.9d runner `run-file` (§2A.10): Mac `.exe`/`.msi` on a read-only `SLFILE` USB drive, run unelevated; works through the app on wp42. WP6.9c runner byte channels (`channel.v1`, §2A.9): runner `channel` hot-adds a virtio-serial port with a QEMU socket in `/tmp/seemless-<uid>/chan/`, agent 0.0.20 `PrepareChannel` lets unelevated programs open it; on wp42 an unelevated program echoes 16 B and 4 KiB messages byte for byte (p50 ≈ 0.1 ms), also through the app: the bundled runner started Seemless and the stopped VM and returned the channel in 14 s; Real peripherals only, non-optional (docs/spikes/real-input-only.md): host input gate, QEMU patch 0006 (guest input only on the inherited seemless-input monitor), Seemless's own input automation in debug builds only, agent 0.0.19 drops injected guest input; checked on wp42 and with the owner's real keyboard and trackpad; Guest tools in the release and a tools CD for VMs without an agent (agent 0.0.18): the owner's release-built 'Windows 11' installed its agent, NetKVM, vioserial and viogpu3d by itself at start, `agent info` answers; every New VM path waits for the drivers; WP6.9 Track S: FineWine runner built; agent 0.0.17 `process.v1` starts programs unelevated with Explorer as parent, exit codes, job-tree waiting, terminate; `seemless-finewine-runner` in the bundle, app broker, Settings ▸ General ▸ FineWine; on 'Windows 11' `cmd.exe /c exit 7` gives 7, Notepad from a stopped VM appears as its own Mac app, closing it gives 0, SIGTERM 143; contract test passes; nothing checked by eye; FineWine runner: owner decided Q1–Q9 (FineWine side built in parallel, programs installed in the VM, shared VMs), runner contract v1 pinned, D18 Decided except the untried unelevated guest launch, WP6.9 in two parallel tracks; nothing built; Windows system sounds off by default (agent 0.0.16): only programs make sound; per-VM setting turns Windows' default scheme back on, also while running; checked on 'Windows 11' through the registry and the captured audio stream, not by ear; WP7.10e part: D3D12 pipeline cache (host PSO repeat −99%, variant −91–94%), Metal 4 gap profiled (DXIL at parity, DXBC/airconv +40% from fragment argument emission); Windows notifications on the Mac: guest toasts reach `seemlessctl agent notifications` on 'Windows 11' (agent 0.0.15, notifications.v1), the app posts them under the program's name; the macOS banner and click not checked by eye; Present as a physical PC: per-VM hardware identity (SMBIOS, ACPI OEM IDs, disk model via `patches/qemu/0004`, no hypervisor flag via `patches/qemu/0005`), off by default, checked on wp42 with `vm probe-identity`; Zen bench: `seemlessctl bench zen`, and Zen now draws only the windows that changed: presents −60/−89 %, Seemless CPU −24 % with 4 windows / 1 live, no WindowServer regression across interleaved repeats; tools update hang: QEMU virtio-serial bug fixed (`patches/qemu/0003`), host waits for the old agent to stop; App stack: DXMT umbrella is the app's D3D12 (vkd3d-proton a per-VM fallback), Apple's converter bundled unmodified, D3D11 181/181, ladder + sm66 pass on host and guest; Q12: published agent built with LLVM-MinGW (`aarch64-pc-windows-gnullvm`), no Microsoft CRT/SDK; live checks on 'Windows 11' match the MSVC build; WP7.10b part 2: DXIL through Apple's Metal Shader Converter 4.0.4, SM 6.6 + 16-bit, ladder + new sm66 compute check pass on host and guest; bundling waits for DXMT D3D12 in the app's stack; Minimal VM page and program filters: the Programs grid is the page, details in Info, filters Apps/Desktop/Store/Recent/System Tools/All saved per VM; Programs view: installed programs grid on the VM page, ListApps/Launch in agent 0.0.13; D17 for the app shell and kit: no `SEEMLESS_*` environment reads left; settings, typed launch arguments and `seemlessctl` options instead; D17 for Zen: Zen and per-app host switches are settings (`display.json`, `developer.json`), not environment variables; WP7.10d: D3D12 on a Metal 4 core by default (Metal 3 as a per-VM setting; no environment switches), ladder passes host + guest, slower than Metal 3 on draw-heavy lists; WP7.10b part 1: DXMT runs D3D12 in the guest, DXIL on, no overrides, frames = host; Agent robustness: guest never sleeps, session agent elevated, agent 0.0.12; Q13: the app downloads UTM's signed guest graphics driver, verified by SHA-256; WP7.10c: `seemlessctl bench d3d12`, vkd3d-proton baseline in `docs/bench/`; WP7.10a: DXMT's D3D12 built natively in one umbrella, host ladder rungs 1–3 pass; WP7.6: D3D12 route decided (D3c), DXIL passes in the guest with host overrides; WP5.3: Zen focus and input on the real agent, test script passes on wp42; WP5.2: Zen on the real agent's window feed, verified on wp42; WP6.8: per-app host processes, checked on a real Windows VM, the default; WP6.8b: program icons and Store-app names, agent 0.0.11; S5: atlas feasibility, design changed; WP5.4: tier 1 atlas, agent 0.0.10, one visual step left to the owner)
 
 ## Done
+
+- **WP7.1 game-mode presentation + auto-enter (agent 0.0.23) ✅**
+  (2026-12-15, owner via Project open items). Design and limits: docs/05
+  "Game mode"; tests: docs/testing/seamless.md "Game mode".
+  - Kit `ZenGameMode` (500 ms in front → enter; leave on close, loss of
+    fullscreen after a 3 s resize grace, quit; user exit respected; never
+    resize an exclusive game or one that didn't follow) and `ZenLetterbox`
+    (aspect-kept picture, click mapping, MetalFX decision, guest size for
+    the screen); `RelayGuestState` replays foreground/fullscreen/cursor to
+    late per-app hosts. 15 new kit tests, 3 agent tests.
+  - App: native full screen on the game's Zen window (own Space), whole
+    display letterboxed, MetalFX spatial upscaling, no `SetWindowRect`
+    during the full-screen animation, View ▸ Enter Full Screen (⌃⌘F) in
+    hosts and the main app.
+  - Agent 0.0.23: overlay down while the fullscreen window is foreground
+    or front-most (cause of the owner's "the fullscreen game just never
+    showed up"); `exclusive` from current vs registry display mode (was
+    always false); fullscreen rule relaxed for SDL2's minimise box;
+    `FullscreenState` re-sent after snapshots.
+  - Runs (fullscreentest through the runner, dev app): wp42 borderless →
+    game mode at 0.5 s, `metalFX(2531×1898)` from 800×600, left on quit;
+    sdl held with the overlay down; `--windowed-after` left; per-app hosts:
+    host window 1512×949 full screen until quit. p2: exclusive 1024×768 →
+    `exclusive true`, no resize, full screen, left on quit. Neither VM
+    follows display resizes, so resize-and-follow is unit-tested only.
+  - `scripts/check.sh` (with `DEVELOPER_DIR` = Xcode; with the Command
+    Line Tools selected, bootstrap fails on "Xcode"): "Test run with 494
+    tests in 102 suites passed", cargo session 58, windows-model 28 + 8,
+    svc 61, "All checks passed."
+  - Not seen by eye: the letterboxed/MetalFX picture and the Space switch;
+    user exit with ⌃⌘F not run (needs real input). No `bench zen`
+    before/after: game mode is a new path, not a change to the existing one.
+  - Follow-ups: the image's Launcher console flash at logon steals the
+    guest foreground; a host started in the background enters full screen
+    without moving the user to its Space (cooperative activation: FineWine
+    could yield activation); a p2 `run-file` failed once with os error 193
+    (race?); the main app's relay doesn't see a user leaving full screen in
+    a host, so the guest keeps the screen size until the game leaves.
+
+- **Never hide a VM stuck before Windows; forced shutdown (agent 0.0.22) ✅**
+  (2026-12-15, owner via Project open items). Runner: a VM it started whose
+  Windows kernel hasn't run after 60 s gets its desktop window shown
+  (`seemless: vm: Windows hasn't started; showing the screen of "X"`), and
+  isn't hidden behind Zen until Windows starts; at 3 min, unless the user
+  clicked or typed there in the last minute, it is forced off and started
+  once more (`seemless: vm: Windows didn't start; restarting "X"`), both
+  step 3, pinned in §2A.12 and `vm-progress.json`. Fixed on the way: a
+  desktop window opened during a Zen attempt silently gave way to it, and
+  a window whose QEMU was forced off stayed open (the runner now closes it
+  before the restart; the underlying missed end is a follow-up). Checked
+  on a VM with an empty disk via the runner: window at 61 s, closed at the
+  181 s restart, opened again, `failed vm` at 481 s (window seen by
+  CGWindowList only). Agent 0.0.22: Seemless's `Shutdown` forces programs
+  closed after 15 s (docs/06 "System"); wp42 updated to 0.0.22 by itself,
+  `vm stop` with a shutdown-blocking test program open: 5–6 s, but Windows
+  ended that program itself, so the forced steps ran in unit test only.
+- **Owner's second failed Play: cut-short shutdown, stuck next boot ✅**
+  (2026-12-15). Failure B (cold start by the runner, 5-min timeout):
+  Windows never started. Read-only on the owner's VM: only vCPU 0 had run,
+  waiting in the firmware's boot manager (BdsDxe → WaitForEvent), screen
+  frozen on the firmware logo; disk not marked corrupt, firmware variables
+  and TPM normal (no Secure Boot keys). On a `cp -c` clone of the owner's
+  disk, vars and TPM, the first boot hung identically every time, a guest
+  reset did not help, a fresh start booted (3 of 3); swapping in the
+  original vars or TPM booted, the original disk hung. Windows Boot Manager
+  had written `EFI\Microsoft\Boot\BOOTSTAT.DAT` at 15:38:02 in that boot
+  (the previous boot hadn't ended cleanly). The previous run ended when
+  the owner quit Seemless: drawing stopped at 15:04:41, QEMU was closed at
+  15:05:24. Cause on our side: app quit (`stopOwned`) pressed only the
+  ACPI power button and forced QEMU off after 30 s, and Stop's agent
+  request opened a new connection, which gets no Hello while Zen holds the
+  one-client channel. Failure A ("closed by the host", 2 s into `channel`
+  at 15:04:08) fits Zen ending at the start of that quit (inferred from
+  timing; no app log). Fixes: `AgentLink.requestShutdown` uses the
+  holding client (`AgentPresence.holder`), Zen and `finewine broker`
+  negotiate `system.v1`, quit asks through the agent and waits 90 s
+  (`VMManager.quitGrace`, alert text says so) and logs each stop; the
+  runner restarts once a VM it started whose kernel hasn't run after 3 min
+  (`BootProbe`, §2A.12). Tests `shutdownGoesOverTheHeldClient`,
+  `BootProbeTests`. Checked: quit with Zen on wp42 → "wp42 stopped:
+  guestShutdown (asked through the agent) after 4 s"; runner cold start on
+  the clone's hanging disk → restart at 181 s, `ready` at 254 s, program
+  exit 7. Not done: the agent's shutdown doesn't force programs closed
+  (`InitiateSystemShutdownExW` bForceAppsClosed 0), so a program that holds
+  Windows' shutdown can still outlast 90 s; the owner's own VM was not
+  touched (it boots after the next fresh start).
+- **FineWine VM loading progress ✅** (2026-12-15; owner: "if the VM is
+  not running, FineWine can request the VM to start. There will be a
+  loading window"). The runner already started Seemless and the VM; it now
+  prints pinned steps for FineWine's window (docs/spikes/finewine-runner.md
+  §2A.12): `seemless: vm: starting Seemless`, `starting "<vm>"` /
+  `resuming "<vm>"`, `waiting for Windows`, `updating Seemless Tools A → B`,
+  `ready`; once each, in order, `ready` alone when the VM is up; no
+  percentage. Failures end with `seemless: failed vm: <one line>`, exit
+  125: already running in another Seemless or seemlessctl (now at once,
+  before it waited 5 min for Zen), disk in use, QEMU's last line, Windows
+  not answering in 5 min. Seemless shows no window meanwhile
+  (`RunnerZenHold`). Code: kit `RunnerVMProgress` (+ a per-invocation
+  filter in `RunnerMain.IO`), `RunnerVMFailure`, `VMManager.owns`; the
+  update line comes from `ensureToolsCurrent`, so the app and
+  `finewine broker` print it alike. Fixtures `vm-progress.json` and
+  `vmLines` in `cases.json`; tests `RunnerVMProgressTests`, contract test.
+  On wp42 with build/app: cold start 25 s to `ready`; warm `ready` only;
+  cold start with 0.0.20 tools printed the update at 12 s, `ready` at 22 s;
+  VM started by `seemlessctl vm run` failed in 2 s; Seemless's main window
+  stays behind other apps (`--runner-broker` doesn't bring it forward; an
+  earlier "no window" here was a wrong check); wp42 snapshot
+  restored. The disk-in-use and firmware reasons are checked by unit test
+  only. Cancel while the VM boots (SIGTERM before the program started)
+  now exits 143 at once and the broker never starts the program (before:
+  the runner waited for the VM, then the program started and was ended);
+  test `vmStepsAndCancelWhileTheVMStarts`. FineWine's window is built on
+  the FineWine side. In passing: a
+  game disk's folder locks now end at `finish`, not at deinit (check.sh
+  failed once: the next play of the same folder saw it "in use").
+- **Runner work no longer flashes the desktop window ✅** (2026-12-15;
+  owner's bug from the first real Play: "while the steam files are being
+  put in the VM, it shows and disappears the desktop").
+  - **Cause, seen on the owner's live run** (window list of the installed
+    app, read only): a new 800×632 desktop window every ~2 s for about 1 s
+    while the runner's `channel` waited (2+ minutes). The runner enters Zen
+    quietly (`runnerAgent`); with no program window Zen gives way to the
+    desktop after 1 s (docs/05 "Mode transitions"); the runner polled every
+    2 s, never caught Zen's agent in that window, and entered Zen again,
+    closing the desktop. Zen held only for VMs the runner started or while
+    a runner program ran, and the owner's VM was started by them.
+  - **Fix (app):** `RunnerZenHold` (kit): Zen stays on with no window while
+    the runner started the VM, entered Zen for it, or runs a program in it;
+    Show Display / Exit Zen end the hold for runner-entered Zen, a stopped
+    VM ends both. The runner checks for Zen's agent every 250 ms (Zen
+    retried every 2 s). A desktop window that finishes opening while Zen
+    is on or starting closes again (seen when `--open start` and a runner
+    request raced at boot: both views stayed open on one input monitor).
+  - **AutoPlay:** every hot-plugged USB disk raises Windows' toast
+    "SLFILE (D:) — Choose what to do with removable drive." (screendumps on
+    wp42; ~18 had piled up in its notification centre). Windows 11 ignored
+    the `CancelAutoplay\Files` list, an `IQueryCancelAutoPlay` in the ROT
+    (HKCU and HKLM) and a USB disk reported fixed. So the app's notification
+    bridge dismisses AutoPlay toasts whose title is a Seemless drive label
+    (`SLRUN`, `SLFILE`, `SLGAME`; game disks were labelled `GAME`, writes
+    kept from then keep it) and posts nothing; other drives' toasts pass.
+    No agent change. With the VM's notifications off the toasts stay in
+    Windows (Zen doesn't show them). No Explorer window appeared in any run.
+  - **The stuck Play (same bug):** the owner's `channel` (pid 21062) waited
+    4+ min because `runnerAgent` never caught Zen (app stack sample:
+    `runnerChannel → runnerAgent → enterZen` alternating with
+    `showDisplay`); no `files` socket was made. Their earlier
+    "agent connection closed: Zen mode ended" (15:57Z) reproduced once on
+    wp42 right after an automatic 0.0.20 → 0.0.21 update: Zen ended with
+    an alert under a `run-file`. Only the client the update went over was
+    told to expect the restart, and only until the first fresh Hello
+    (`AgentPresence.holder` picks any holding client). Now every client of
+    the process on that socket expects it, with a 15 s tail after the
+    first Hello (`restartInStepsAndOtherClientsAreExcused`); Zen's end
+    reason is logged. The stale 0-byte `tools-update.lock` is harmless
+    (flock, released). Owner's path on wp42 (snapshot, tools downgraded to
+    0.0.20 built from HEAD, app starts the VM with its desktop window,
+    then at once `run-file`, `channel files`, `run-file`, `play`): 5 runs
+    passed with the Zen hold, the last also with the restart fix (update at boot by the app or by the runner,
+    game disk unmounted, no pending writes, desktop window never back);
+    snapshot restored. The failing ordering itself was not hit again, so
+    that part of the fix rests on the code path and the test. Dismissing
+    AutoPlay uses the agent's `DismissNotification`
+    (`UserNotificationListener.RemoveNotification`): no input is posted.
+    Seen in passing: the app's boot-time updater, while Zen connects,
+    first tries a fresh connection, fails "did not answer Hello" (counted
+    as a failure, status line), then succeeds on the next Hello.
+  - **Checked on wp42 with build/app** (VM started by the app, desktop
+    window open, then `run-file`, `channel`, `run-file`, `play`): the
+    desktop window closed once at the first request (Zen took over) and
+    never reopened; afterwards Windows listed no `SLFILE`/`SLRUN`/`SLGAME`
+    AutoPlay toast, only one older `GAME (D:)`. Tests:
+    `RunnerZenHoldTests`, `autoPlayForSeemlessDrives*`, game disk label in
+    `oneFolderOnePlayAndPendingWritesSurvive`. Not seen by eye (window list
+    and screendumps only); the owner's installed app has the old code until
+    the next package.
+- **WP6.9e Runner `play`: games from the Mac folder ✅**
+  (2026-12-15; owner: exFAT, writes allowed, no copy, unmount on every exit
+  path; contract §2A.11 `play.v1` agreed with FineWine and S9).
+  - **What:** the Mac game folder becomes an exFAT disk (built in kit,
+    served over NBD, hot-plugged as USB) mounted in Windows at the folder
+    FineWine names (`--mount-at`, `{game}`). Guest writes are kept aside and
+    applied to the Mac folder after a clean unmount, per file and
+    journalled; otherwise they stay pending (next `play`, or `seemlessctl
+    game-disk apply|discard`). Agent 0.0.21 (`gamedisk.v1`, also carries
+    the 433 PrepareChannel fix): mount at a folder, dismount, chkdsk repair
+    of a dirty disk, stale mount points removed at every start.
+  - **Checked:** contract fixtures (8 `play` cases) and host tests (macOS's
+    own exFAT driver and fsck as the oracle; hostile names, checksums,
+    planted symlinks) pass; on wp42 every exit path in S7 §8 leaves no mount
+    behind and the Mac folder consistent, including QEMU killed mid-write
+    (writes pending, then saved by the next play).
+  - **Deps:** `--deps auto` installs the game's Steam-declared
+    redistributables from the game disk as SYSTEM and records them per VM;
+    checked on wp42 with stand-in installers (installed, then skipped;
+    a failing one gives 126).
+  - **App:** play through the app works; Seemless killed mid-game gives
+    `writes: pending` and the next play saves them; Seemless quit mid-game
+    (⌘Q path, alert answered by the debug `--quit-after`) ends the game,
+    unmounts, saves its writes, shuts the VM down and exits in 19 s.
+  - **FineWine's stand-in test** (FineWine's session, 2026-12-15):
+    FineWine's Steam Play through `play` on wp42 from a cold start in
+    about 21 s: game folder mounted, `deps: none declared`, 38 Steam calls
+    with 0 refused, folder unmounted. The only failed check was the
+    stand-in's own `C:\SteamLibrary` layout test, as expected now that the
+    game is at `--mount-at`. FineWine's copy path is gone.
+  - **Left to the owner:** real Steam and real games (and their real
+    redistributables). Nothing was checked by eye.
+
+- **WP6.9d Runner `run-file` in detail ✅ through the app** (2026-12-15;
+  owner "Yes, add it"; contract `docs/spikes/finewine-runner.md` §2A.10,
+  agreed with the FineWine and S9 sessions).
+  - **What:** `run-file --file M` puts the Mac `.exe`/`.msi` on a new
+    read-only USB drive labelled `SLFILE` and runs it unelevated, like
+    `launch`. The old elevated `\Seemless\Launcher` only reads `SLRUN`
+    drives with a request file, so it never runs these. The guest file name
+    is M's, made Windows-safe (`con.EXE` → `_con.exe`). Drives stay while a
+    run-file program runs; images are deleted when the VM stops (also
+    for "Open in Seemless"). 126 in quarantine. Works in the app and in
+    `seemlessctl finewine broker`. No agent change (0.0.21 stays free).
+  - **wp42 through the app** (Seemless not running, VM stopped):
+    ```
+    seemless: starting Seemless / starting wp42 / waiting for Windows and the Seemless agent in wp42
+    seemless: copying rfprobe.exe to wp42
+    seemless: started d:\rfprobe.exe in 'wp42' (pid 7712)
+    exe=D:\rfprobe.exe cwd=D:\ elevated=0 argc=3 [a b] [--install]
+    seemless: exit 42 (0x0000002A)          (19.4 s; next call 4.7 s: e:\_con.exe)
+    Volume in drive D is SLFILE / Volume in drive E is SLFILE
+    ```
+  - **Tests:** 8 `run-file*` fixture cases, `RunFileNameTests`,
+    `RunFileDriveTests` (label and contents of a mounted drive).
+    `scripts/check.sh`: "Test run with 447 tests in 92 suites passed",
+    "All checks passed."
+  - **S9 stand-in Steam test through the app** (S9 session, owner's OK,
+    wp42, FineWine's real copy and play code in a scratch harness):
+    copy = `channel files` + run-file of fwsteam.exe from the `SLFILE`
+    drive (installed itself to C:\FineWine\steam, received
+    steamclient64.dll) + `launch --receive` of the game: 20.4 s from a
+    stopped VM and app, 6.6–8.0 s after. Play = `channel steam` +
+    fwsteam-proxy + `launch`: 2.2–5.6 s, 38 calls, 0 refused, exit code
+    back in the result file. No Seemless-side problems.
+  - **Not done:** nothing checked by eye.
 
 - **WP6.9c Runner byte channels (`channel.v1`) ✅ on wp42 without the
   app** (2026-12-15; owner "Yes, build it"; contract
@@ -2549,3 +2791,4 @@ Open questions come last.
 | 2026-12-15 | Guest tools in release + tools CD | Release bundles agent 0.0.18 + setup exe + ISO (audit, notices); every New VM path waits for drivers; app installs a tools CD (agent + downloaded drivers) into VMs without an agent via `\Seemless\Launcher` once per tools version; `tools install`, Install Seemless Tools; owner's 'Windows 11' got agent + NetKVM/vioserial/viogpu3d by itself at start (9 s after the CD), `agent info` answers |
 | 2026-12-15 | Release audit fix + reinstall | `audit-bundle.sh`'s two `strings … \| grep -q` checks failed under `pipefail` (grep -q closes the pipe → SIGPIPE): the 0006 check reported a patched QEMU as unpatched, and the debug-automation check would have passed a debug app. Now `grep … >/dev/null`. The audit then caught a real race: another session's debug `build-app.sh` overwrote `build/app/Seemless.app` between `--release` and packaging. Rebuilt with nothing else building: audit 0 problems; installed in /Applications: QEMU has 0006, app has no automation, guest tools 0.0.19 |
 | 2026-12-15 | WP6.9c runner byte channels | `channel.v1` built: runner `channel`, kit `GuestChannels` (QMP hot-add, `/tmp/seemless-<uid>/chan/`, limit 4, quarantine 126), agent 0.0.20 `PrepareChannel` (vioserial ACL blocked unelevated programs). wp42: unelevated echo 2000×16 B / 2000×4 KiB byte-exact, p50 102/89 µs; restart in the same QEMU needs another `channel`. Through the app: stopped VM → channel in 14 s, same echo passes; check.sh passes |
+| 2026-12-15 | Automatic tools updates | kit `ToolsAutoUpdate` (version rule by numbers, never downgrade, per-VM flock, backoff 2→120 min), `AgentPresence` + `holdsChannel` (update over Zen/runner connection, `expectRestart` keeps Zen), record fields `lastError`/`updateFailures`/`nextUpdateAttempt` for every install/update; app status + Info rows, runner/broker update first, `vm run --tools`, `tools info` error/retry. p2 'Windows 11' (snapshot, restored): `vm run` 0.0.17→0.0.19 at boot (before sign-in) in 9 s; `finewine broker --tools` 0.0.19→0.0.20 over its held connection, then `channel` went on; manual `tools update` with older tools refuses to downgrade. Drivers stay out of the automatic path. Found: the first `PrepareChannel` after hot-adding a new port fails (os error 433), a repeat works |

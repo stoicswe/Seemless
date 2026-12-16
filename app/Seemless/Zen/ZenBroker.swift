@@ -37,6 +37,13 @@ final class ZenBroker {
     /// The relay's events, validated, for growing the display (WP5.4).
     private var atlas = ZenAtlas()
     private var atlasGrowth = ZenAtlasGrowth()
+    /// Game mode (WP7.1): the hosts show it; the broker, which drives the
+    /// display size, runs the same decisions on the same events to ask for
+    /// the screen's size and back. It doesn't see a host's window leaving
+    /// full screen by the user's hand, so the game keeps the screen-sized
+    /// display until it leaves full screen itself.
+    private var gameMode = ZenGameMode()
+    private var gameModeCheck: Task<Void, Never>?
     private let clockStart = ContinuousClock.now
 
     private struct Host {
@@ -85,7 +92,7 @@ final class ZenBroker {
         do {
             agent = try await AgentClient.connect(
                 socket: agentSocket,
-                options: AgentClient.Options(capabilities: ZenSession.capabilities),
+                options: AgentClient.Options(capabilities: ZenSession.capabilities).holding(),
                 connectTimeout: .seconds(3))
         } catch {
             await qmp.close()
@@ -196,10 +203,21 @@ final class ZenBroker {
         }
         _ = model.apply(body)
         switch body {
-        case .windowSnapshot, .windowAdded, .windowUpdated, .windowRemoved: break
+        case .windowSnapshot:
+            gameActions(gameMode.snapshot(now: now))
+        case .windowRemoved(let r):
+            gameActions(gameMode.windowRemoved(id: r.id, now: now))
+        case .windowAdded, .windowUpdated: break
+        case .fullscreenState(let f):
+            let id = model.windows[f.id] != nil ? f.id : 0
+            gameActions(gameMode.fullscreenChanged(id: id, exclusive: f.exclusive, now: now))
+            return
+        case .foregroundChanged(let f):
+            gameActions(gameMode.foregroundChanged(id: f.id, now: now))
+            return
         case .atlasFrame(let f):
             // Hosts draw; the broker only grows the display when windows don't fit.
-            if (try? atlas.apply(f)) != nil, let screen = NSScreen.screens.first {
+            if (try? atlas.apply(f)) != nil, !gameMode.isActive, let screen = NSScreen.screens.first {
                 let base = ZenGeometry.guestDisplaySize(forUsableArea: screen.visibleFrame.size, pointsPerPixel: pointsPerPixel)
                 if atlasGrowth.update(atlas, base: base) { requestDisplaySize() }
             }
@@ -392,13 +410,45 @@ final class ZenBroker {
     private func checkDisplaySize() {
         guard !stopped, let s = display.scanout(), s.width > 0, s.height > 0,
               s.width != model.bounds.width || s.height != model.bounds.height else { return }
+        if gameMode.isActive { NSLog("Zen %@: guest display %dx%d -> %dx%d (game mode)", vm, model.bounds.width, model.bounds.height, s.width, s.height) }
         _ = model.setBounds(GuestRect(x: 0, y: 0, width: s.width, height: s.height))
         updatePlan()
     }
 
+    private func gameActions(_ actions: [ZenGameMode.Action]) {
+        for action in actions {
+            switch action {
+            case .checkAfter(let delay):
+                gameModeCheck?.cancel()
+                gameModeCheck = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled, let self, !self.stopped else { return }
+                    self.gameActions(self.gameMode.tick(now: self.now))
+                }
+            case .enter(let id, let resize):
+                NSLog("Zen %@: game mode for window %llu%@", vm, id, resize ? ": asking for the screen's size" : "")
+                if resize { requestDisplaySize() }
+            case .leave(let id, let restore):
+                NSLog("Zen %@: game mode ends for window %llu", vm, id)
+                if restore { requestDisplaySize() }
+            }
+        }
+    }
+
     private func requestDisplaySize() {
         guard !stopped, let screen = NSScreen.screens.first else { return }
-        let size = atlasGrowth.size(base: ZenGeometry.guestDisplaySize(forUsableArea: screen.visibleFrame.size, pointsPerPixel: pointsPerPixel))
+        var size = atlasGrowth.size(base: ZenGeometry.guestDisplaySize(forUsableArea: screen.visibleFrame.size, pointsPerPixel: pointsPerPixel))
+        if gameMode.isActive {
+            // Never fight a game's own mode change (WP7.1).
+            guard gameMode.resized else { return }
+            // Not when the driver ignored the last request (as ZenSession).
+            if let last = lastDisplayRequest, last != (model.bounds.width, model.bounds.height) {
+                NSLog("Zen %@: the guest kept %dx%d after asking for %dx%d: no game resize", vm, model.bounds.width, model.bounds.height, last.width, last.height)
+                return
+            }
+            size = ZenLetterbox.guestDisplaySize(forScreen: screen.frame.size, pointsPerPixel: pointsPerPixel)
+            NSLog("Zen %@: asking for a %dx%d display for the game (now %dx%d)", vm, size.width, size.height, model.bounds.width, model.bounds.height)
+        }
         if let last = lastDisplayRequest, last == size { return }
         lastDisplayRequest = size
         var mm = (width: 0, height: 0)
@@ -427,6 +477,7 @@ final class ZenBroker {
         observers.removeAll()
         lastWindowCheck?.cancel()
         planCheck?.cancel()
+        gameModeCheck?.cancel()
         for t in tasks { t.cancel() }
         let apps = hosts.values.compactMap(\.app)
         hosts.removeAll()

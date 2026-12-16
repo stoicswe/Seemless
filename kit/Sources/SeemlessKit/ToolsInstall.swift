@@ -152,15 +152,40 @@ public struct ToolsInstallRecord: Codable, Sendable, Equatable {
     public var agentVersion: String?
     /// The tools version last installed automatically at VM start.
     public var autoAttempt: String?
-    /// The outcome of the last install, for display ("installed 0.0.18 (…)").
+    /// The outcome of the last install or update, for display
+    /// ("installed 0.0.18 (…)", "updated 0.0.18 (…) → 0.0.20 (…)").
     public var lastResult: String?
     public var updated: Date
+    /// Why the last install or update failed (cleared by a success); shown
+    /// in the VM's Info and `seemlessctl tools info`.
+    public var lastError: String?
+    /// Automatic updates to `updateTarget` that failed in a row, and when
+    /// the next one may start (`ToolsUpdatePolicy.backoff`).
+    public var updateFailures: Int?
+    public var updateTarget: String?
+    public var nextUpdateAttempt: Date?
 
-    public init(agentVersion: String? = nil, autoAttempt: String? = nil, lastResult: String? = nil, updated: Date = Date()) {
+    public init(agentVersion: String? = nil, autoAttempt: String? = nil, lastResult: String? = nil, updated: Date = Date(),
+                lastError: String? = nil, updateFailures: Int? = nil, updateTarget: String? = nil, nextUpdateAttempt: Date? = nil) {
         self.agentVersion = agentVersion
         self.autoAttempt = autoAttempt
         self.lastResult = lastResult
         self.updated = updated
+        self.lastError = lastError
+        self.updateFailures = updateFailures
+        self.updateTarget = updateTarget
+        self.nextUpdateAttempt = nextUpdateAttempt
+    }
+
+    /// A success: `version` answers; failures and the error are cleared.
+    public mutating func succeeded(_ result: String, version: String, at now: Date = Date()) {
+        agentVersion = version
+        lastResult = result
+        lastError = nil
+        updateFailures = nil
+        updateTarget = nil
+        nextUpdateAttempt = nil
+        updated = now
     }
 
     public static let fileName = "tools-install.json"
@@ -201,6 +226,18 @@ extension VMManager {
         /// How long after VM start an agent may take to answer before the
         /// automatic install starts.
         public var agentGrace: Duration = .seconds(120)
+        /// What the automatic install and update are doing, per VM (the
+        /// app's "Updating Seemless Tools…").
+        public var event: @Sendable (_ vm: String, _ event: ToolsEvent) -> Void = { _, _ in }
+        /// True while restarting the agent would break something: FineWine
+        /// launches whose exit codes the runner waits for. An update then
+        /// waits (`ToolsUpdatePolicy.busyRetry`).
+        public var isBusy: @Sendable (_ vm: String) async -> Bool = { _ in false }
+        /// Updates agents older than `tools` (owner, 2026-12-15).
+        public var autoUpdate = true
+        /// Installs the tools CD into a VM whose agent never answers
+        /// (`seemlessctl vm run` turns it off: it may be installing Windows).
+        public var installWithoutAgent = true
 
         public init(tools: GuestTools, drivers: @escaping @Sendable () async -> GuestDrivers?,
                     log: @escaping @Sendable (_ vm: String, _ line: String) -> Void = { _, _ in }) {
@@ -208,6 +245,15 @@ extension VMManager {
             self.drivers = drivers
             self.log = log
         }
+    }
+
+    /// The automatic install's and update's progress, for status lines.
+    public enum ToolsEvent: Sendable, Equatable {
+        case installing(String)
+        case updating(from: String, to: String)
+        case waiting(String)
+        case done(String)
+        case failed(String)
     }
 
     public struct ToolsInstall: Sendable, Equatable {
@@ -251,7 +297,6 @@ extension VMManager {
             noteAgent(name, version: seen)
             log("an agent answers (\(seen)): updating through it")
             let u = try await updateTools(name, tools: tools, force: force, log: log)
-            noteAgent(name, version: u.after)
             return ToolsInstall(outcome: u.outcome == .upToDate ? .alreadyInstalled : .updated, version: u.after)
         }
 
@@ -271,15 +316,14 @@ extension VMManager {
             await removeToolsDrives(name)
             log("tools CD and launch drive removed")
             record = ToolsInstallRecord.load(files) ?? record
-            record.agentVersion = version
-            record.lastResult = "installed \(version)"
-            record.updated = Date()
+            record.succeeded("installed \(version)", version: version)
             try? record.save(files)
             return ToolsInstall(outcome: .installed, version: version)
         } catch {
             await removeToolsDrives(name)
             record = ToolsInstallRecord.load(files) ?? record
-            record.lastResult = "failed: \(error)"
+            record.lastResult = "install failed"
+            record.lastError = "\(error)"
             record.updated = Date()
             try? record.save(files)
             throw error
@@ -326,48 +370,5 @@ extension VMManager {
         record.agentVersion = version
         record.updated = Date()
         try? record.save(files)
-    }
-
-    /// At VM start (`start`): if no agent answers within the grace period
-    /// and this tools version was never installed automatically in this
-    /// VM, installs the tools (`installTools`, automatic).
-    func startToolsAutoInstall(_ name: String, config: VMConfig) {
-        autoInstalls[name]?.cancel()
-        autoInstalls[name] = nil
-        guard config.allows(.agent), config.allows(.files), let source = toolsSource,
-              source.tools.canInstallWithoutAgent, let target = source.tools.version else { return }
-        autoInstalls[name] = Task { [weak self] in
-            await self?.autoInstallTools(name, source: source, target: target)
-        }
-    }
-
-    private func autoInstallTools(_ name: String, source: ToolsSource, target: String) async {
-        let log: @Sendable (String) -> Void = { source.log(name, $0) }
-        let deadline = ContinuousClock.now + source.agentGrace
-        while ContinuousClock.now < deadline {
-            if Task.isCancelled { return }
-            let state = await status(of: name).state
-            guard state == .running || state == .paused else { return }
-            if let v = try? await installedToolsVersion(name, timeout: .seconds(3)) {
-                noteAgent(name, version: v)
-                return
-            }
-            try? await Task.sleep(for: .seconds(5))
-        }
-        let files = store.files(for: name)
-        guard ToolsInstallRecord.shouldAutoInstall(ToolsInstallRecord.load(files), tools: target) else {
-            log("no agent answered; tools \(target) were already installed automatically once (use Install Seemless Tools to retry)")
-            return
-        }
-        log("no agent answered within \(source.agentGrace.components.seconds) s: installing Seemless tools \(target)")
-        let drivers = await source.drivers()
-        if drivers == nil { log("no guest drivers found: the tools CD carries the agent only") }
-        do {
-            let r = try await installTools(name, tools: source.tools, drivers: drivers, automatic: true, log: log)
-            log("Seemless tools installed: \(r.version)")
-        } catch is CancellationError {
-        } catch {
-            log("installing the tools failed: \(error)")
-        }
     }
 }

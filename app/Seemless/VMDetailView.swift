@@ -366,6 +366,13 @@ private struct InfoPage: View {
                 if !programs.agentVersion.isEmpty { InfoRow("Guest agent", programs.agentVersion) }
                 if !programs.osBuild.isEmpty { InfoRow("Windows build", programs.osBuild) }
                 if let tools = model.toolsStatus[item.id] { InfoRow("Seemless tools", tools.line) }
+                if let record = model.toolsRecord(item.id) {
+                    if let last = record.lastResult { InfoRow("Last tools change", "\(last) (\(record.updated.formatted(date: .abbreviated, time: .shortened)))") }
+                    if let e = record.lastError { InfoRow("Tools error", e) }
+                    if let next = record.nextUpdateAttempt, next > Date() {
+                        InfoRow("Next tools update", "after \(next.formatted(date: .omitted, time: .shortened)) (the old tools keep working)")
+                    }
+                }
             }
             .padding(.horizontal, SectionMetrics.padding)
             HardwareSection(item: item, edit: edit)

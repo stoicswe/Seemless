@@ -22,7 +22,29 @@ public enum RunnerMain {
             stdout: { d in FileHandle.standardOutput.write(d) },
             stderr: { d in FileHandle.standardError.write(d) })
 
-        func note(_ s: String) { stderr(Data("seemless: \(s)\n".utf8)) }
+        /// `vm: …` lines (§2A.12) go through one tracker per invocation:
+        /// each phase once, in order, `ready` once.
+        let vmLines = VMLines()
+
+        func note(_ s: String) {
+            if s.hasPrefix("vm: ") {
+                guard let t = vmLines.pass(s) else { return }
+                stderr(Data("seemless: \(t)\n".utf8))
+                return
+            }
+            stderr(Data("seemless: \(s)\n".utf8))
+        }
+    }
+
+    /// Filters `vm:` progress text by its phase (`RunnerVMProgress.Tracker`).
+    final class VMLines: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tracker = RunnerVMProgress.Tracker()
+        func pass(_ text: String) -> String? {
+            guard let p = RunnerVMProgress(text: text) else { return text }
+            lock.lock(); defer { lock.unlock() }
+            return tracker.note(p)
+        }
     }
 
     /// The app's preferences domain (`AppPreferences`).
@@ -117,10 +139,15 @@ public enum RunnerMain {
         }
     }
 
-    static func finish(_ outcome: RunnerContract.Outcome, pid: UInt32?, started: Date?, result: String?, io: IO) {
+    static func finish(_ outcome: RunnerContract.Outcome, pid: UInt32?, started: Date?, result: String?, io: IO,
+                       writes: (String, String?)? = nil) {
+        // play (§2A.11): pending writes are said once, before the final line.
+        if let writes, writes.0 == "pending" {
+            io.stderr(Data("seemless: game writes not saved yet: \(RunnerContract.oneLine(writes.1 ?? "unknown"))\n".utf8))
+        }
         io.stderr(Data((outcome.finalLine + "\n").utf8))
         if let result {
-            let json = RunnerContract.resultJSON(outcome, pid: pid, started: started, ended: Date())
+            let json = RunnerContract.resultJSON(outcome, pid: pid, started: started, ended: Date(), writes: writes)
             do { try RunnerContract.writeAtomically(RunnerContract.encode(json), to: result) }
             catch { io.note("cannot write the result file: \(error)") }
         }
@@ -166,7 +193,7 @@ public enum RunnerMain {
         guard let app = appBundle(for: executable) else {
             return .failure(RunnerBrokerError(.runner, "Seemless is not running and this runner is not inside Seemless.app"))
         }
-        io.note("starting Seemless")
+        io.note(RunnerVMProgress.startingSeemless.text)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         var args = ["-g", "-j", "-a", app.path(percentEncoded: false), "--args", "--runner-broker"]
@@ -242,6 +269,7 @@ public enum RunnerMain {
         let lock = NSLock()
         var fd: Int32 = -1
         var signalled = false
+        var started = false
     }
 
     static func runCommand(_ inv: RunnerContract.Invocation, root: URL, executable: URL, io: IO) async -> Int32 {
@@ -263,6 +291,9 @@ public enum RunnerMain {
         if case .runFile = command, let config = config(target, root: root), let why = GuestChannels.quarantineReason(config) {
             return fail(.refused, why)
         }
+        if case .launch(let l) = command, l.play != nil, let config = config(target, root: root), let why = GuestChannels.quarantineReason(config) {
+            return fail(.refused, why)
+        }
         if let why = checkTarget(target, root: root) { return fail(.vm, why) }
         // Signals: end the launch gracefully (the broker forces after 10 s).
         let state = SignalState()
@@ -274,11 +305,18 @@ public enum RunnerMain {
                 state.lock.lock()
                 let first = !state.signalled
                 state.signalled = true
-                let fd = state.fd
+                let fd = state.fd, started = state.started
                 state.lock.unlock()
-                if first {
+                guard first else { return }
+                if started {
                     io.note("ending the program (signal \(sig))")
                     if fd >= 0 { _ = RunnerWire.send(["op": "terminate"], fd: fd) }
+                } else if fd >= 0 {
+                    // Nothing started yet (Seemless or the VM still starting,
+                    // FineWine's Cancel, §2A.12): tell the broker and stop
+                    // reading now; the VM keeps starting (Q7).
+                    _ = RunnerWire.send(["op": "terminate"], fd: fd)
+                    shutdown(fd, SHUT_RDWR)
                 }
             }
             s.resume()
@@ -295,15 +333,25 @@ public enum RunnerMain {
             state.fd = fd
             return state.signalled
         }
-        if early { return fail(.runner, "ended by a signal before the program started") }
+        if early {
+            Self.finish(.terminated(forced: false, code: nil), pid: nil, started: nil, result: result, io: io)
+            return RunnerContract.Outcome.terminated(forced: false, code: nil).status
+        }
         guard let req = RunnerWire.request(command), RunnerWire.send(req, fd: fd) else { return fail(.runner, "Seemless closed the connection") }
         var pid: UInt32?
         var started: Date?
         // The program's stderr may end mid-line: the final line starts a new one.
         var stderrOpen = false
-        func finishRun(_ o: RunnerContract.Outcome, pid: UInt32?, started: Date?, result: String?, io: IO) {
+        var isPlay = false
+        if case .launch(let l) = command, l.play != nil { isPlay = true }
+        func writes(_ v: JSONValue) -> (String, String?)? {
+            guard isPlay else { return nil }
+            let w = v["writes"]?.stringValue.flatMap { ["none", "saved", "pending"].contains($0) ? $0 : nil } ?? "none"
+            return (w, v["writesReason"]?.stringValue)
+        }
+        func finishRun(_ o: RunnerContract.Outcome, pid: UInt32?, started: Date?, result: String?, io: IO, writes: (String, String?)? = nil) {
             if stderrOpen { io.stderr(Data("\n".utf8)) }
-            Self.finish(o, pid: pid, started: started, result: result, io: io)
+            Self.finish(o, pid: pid, started: started, result: result, io: io, writes: writes)
         }
         for await line in RunnerWire.lines(fd: fd) {
             guard let v = RunnerWire.decode(line) else { continue }
@@ -312,6 +360,7 @@ public enum RunnerMain {
                 io.note(v["text"]?.stringValue.map(RunnerContract.oneLine) ?? "")
             case "started":
                 started = Date()
+                state.lock.withLock { state.started = true }
                 pid = v["pid"]?.doubleValue.flatMap { UInt32(exactly: $0) }
                 let exe = RunnerContract.oneLine(v["exe"]?.stringValue ?? "")
                 io.note("started \(exe) in '\(target)' (pid \(pid.map(String.init) ?? "?"))")
@@ -326,20 +375,27 @@ public enum RunnerMain {
                 let code = v["code"]?.doubleValue.flatMap { UInt32(exactly: $0) }
                 let outcome: RunnerContract.Outcome = v["terminated"]?.boolValue == true
                     ? .terminated(forced: v["forced"]?.boolValue == true, code: code) : .exited(code: code)
-                finishRun(outcome, pid: pid, started: started, result: result, io: io)
+                finishRun(outcome, pid: pid, started: started, result: result, io: io, writes: writes(v))
                 _ = RunnerWire.send(["op": "detach"], fd: fd)
                 return outcome.status
             case "failed":
                 let f = v["failure"]?.stringValue.flatMap(RunnerContract.Failure.init(rawValue:)) ?? .runner
                 let o = RunnerContract.Outcome.failed(f, v["reason"]?.stringValue ?? "unknown")
-                finishRun(o, pid: pid, started: started, result: result, io: io)
+                finishRun(o, pid: pid, started: started, result: result, io: io, writes: writes(v))
                 return o.status
             default:
                 continue
             }
         }
+        if started == nil, state.lock.withLock({ state.signalled }) {
+            // Cancelled before the program started: nothing ran.
+            finishRun(.terminated(forced: false, code: nil), pid: nil, started: nil, result: result, io: io)
+            return RunnerContract.Outcome.terminated(forced: false, code: nil).status
+        }
         let o = RunnerContract.Outcome.failed(.vm, "Seemless closed the connection before the program ended")
-        finishRun(o, pid: pid, started: started, result: result, io: io)
+        // A play's disk was still in Windows: its writes wait (game-disk pending).
+        finishRun(o, pid: pid, started: started, result: result, io: io,
+                  writes: isPlay ? ("pending", "Seemless stopped before the game disk was unmounted") : nil)
         return o.status
     }
 }

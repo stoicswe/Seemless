@@ -170,7 +170,7 @@ extension GuestChannels {
     /// same QEMU puts the driver's ACL back. Throws `RunnerBrokerError(.vm)`.
     public static func prepareInGuest(_ client: AgentClient, name: String, timeout: Duration = .seconds(25)) async throws {
         guard let n = await client.negotiated, n.capabilities.contains(AgentHandshake.Capability.channel) else {
-            throw RunnerBrokerError(.vm, "the guest tools are too old for channels (needs \(minimumAgent) or later; run seemlessctl tools update)")
+            throw RunnerBrokerError(.vm, "the guest tools are too old for channels (needs \(minimumAgent) or later; Seemless updates them by itself before a channel, so the update failed: see `seemlessctl tools info`)")
         }
         var msg = Seemless_V1_PrepareChannel()
         msg.name = name

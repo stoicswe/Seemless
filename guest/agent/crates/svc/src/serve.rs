@@ -26,6 +26,8 @@ pub enum Event {
     SessionState(proto::v1::SessionState),
     /// A worker finished preparing a byte channel (`Output::PrepareChannel`).
     ChannelPrepared { seq: u64, epoch: u64, result: Result<(), String> },
+    /// A worker finished a game disk job (`Output::GameDisk`).
+    GameDiskDone { seq: u64, epoch: u64, result: Result<Option<u32>, String> },
     /// Stop the service (SCM stop/shutdown, or a test).
     Stop,
 }
@@ -130,11 +132,15 @@ type SessionConn = (u64, Writer, Box<dyn Fn() + Send>);
 /// waits for Windows to publish the port). Runs on a worker thread.
 pub type PrepareChannel = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+/// Mounts or unmounts a game disk; may block. Runs on a worker thread.
+pub type GameDisk = Arc<dyn Fn(&crate::router::GameDiskOp) -> Result<Option<u32>, String> + Send + Sync>;
+
 /// What the loop hands work to: the event sender (workers post their result
 /// back) and the platform's channel preparer.
 pub struct Workers {
     pub tx: Sender<Event>,
     pub prepare_channel: PrepareChannel,
+    pub game_disk: GameDisk,
 }
 
 /// Runs the router until [`Event::Stop`].
@@ -147,6 +153,7 @@ pub fn run(mut router: Router, rx: Receiver<Event>, workers: Workers) {
             Event::Stop => break,
             Event::SessionState(state) => router.handle(Input::SessionState(state)),
             Event::ChannelPrepared { seq, epoch, result } => router.handle(Input::ChannelPrepared { seq, epoch, result }),
+            Event::GameDiskDone { seq, epoch, result } => router.handle(Input::GameDiskDone { seq, epoch, result }),
             Event::HostOpened(w) => {
                 host = Some(w);
                 router.start()
@@ -226,6 +233,17 @@ pub fn run(mut router: Router, rx: Receiver<Event>, workers: Workers) {
                     });
                     if let Err(e) = spawned {
                         let _ = workers.tx.send(Event::ChannelPrepared { seq, epoch, result: Err(format!("no worker thread: {e}")) });
+                    }
+                }
+                Output::GameDisk { seq, epoch, op } => {
+                    let tx = workers.tx.clone();
+                    let job = workers.game_disk.clone();
+                    let spawned = thread::Builder::new().name("gamedisk".into()).spawn(move || {
+                        let result = job(&op);
+                        let _ = tx.send(Event::GameDiskDone { seq, epoch, result });
+                    });
+                    if let Err(e) = spawned {
+                        let _ = workers.tx.send(Event::GameDiskDone { seq, epoch, result: Err(format!("no worker thread: {e}")) });
                     }
                 }
             }
@@ -327,6 +345,7 @@ mod tests {
                 seen.lock().unwrap().push(name.to_owned());
                 if name == "probe" { Ok(()) } else { Err("port never appeared".into()) }
             }),
+            game_disk: Arc::new(|_| Ok(None)),
         };
         let loop_thread = thread::spawn(move || run(Router::new("svc test", info), rx, workers));
 
@@ -356,7 +375,7 @@ mod tests {
         assert_eq!(sess.recv().reply_to, sh);
         assert_eq!(sess.recv().body, Some(Body::Hello(hello)), "the host's Hello is forwarded");
         let Some(Body::Hello(again)) = host.recv().body else { panic!("fresh Hello to the host") };
-        assert_eq!(again.capabilities, ["apps.v1", "channel.v1", "core.v1", "system.v1"]);
+        assert_eq!(again.capabilities, ["apps.v1", "channel.v1", "core.v1", "gamedisk.v1", "system.v1"]);
 
         // A host request travels to the session agent and back.
         let req = host.send(0, Body::ListApps(ListApps {}));
@@ -369,7 +388,7 @@ mod tests {
         // Session agent goes away: capabilities drop back to the service's own.
         sess.stream.shutdown(std::net::Shutdown::Both).unwrap();
         let Some(Body::Hello(after)) = host.recv().body else { panic!() };
-        assert_eq!(after.capabilities, ["channel.v1", "core.v1", "system.v1"]);
+        assert_eq!(after.capabilities, ["channel.v1", "core.v1", "gamedisk.v1", "system.v1"]);
         let p = host.send(0, Body::Ping(Ping { nonce: 5 }));
         assert_eq!(host.recv().reply_to, p);
 

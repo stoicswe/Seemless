@@ -242,3 +242,122 @@ struct FineWineRegistrationTests {
         #expect(!AppLaunchArguments.parse(["--runner-broker=1"]).problems.isEmpty)
     }
 }
+
+/// Runner work never opens the desktop window by itself (owner's first real
+/// Play, 2026-12-15: the window flashed every ~2 s while `channel` waited).
+@Suite struct RunnerZenHoldTests {
+    @Test func zenHoldsWhileTheRunnerUsesTheVM() {
+        var hold = RunnerZenHold()
+        #expect(!hold.keepsZen("w", runnerProgramRunning: false))      // the user's own Zen
+        #expect(hold.keepsZen("w", runnerProgramRunning: true))
+        // A VM the user started: the runner entering Zen holds it, with no
+        // program running (run-file copying, channel, play mounting).
+        hold.runnerEnteredZen("w")
+        #expect(hold.keepsZen("w", runnerProgramRunning: false))
+        #expect(!hold.keepsZen("other", runnerProgramRunning: false))
+        // The user asks for the desktop or leaves Zen: their call again.
+        hold.userTookOver("w")
+        #expect(!hold.keepsZen("w", runnerProgramRunning: false))
+        // A VM the runner started stays in Zen, even after Show Display…
+        hold.runnerStarted("w")
+        hold.userTookOver("w")
+        #expect(hold.keepsZen("w", runnerProgramRunning: false))
+        // …until it stops: a later start is not the runner's.
+        hold.runnerEnteredZen("w")
+        hold.vmStopped("w")
+        #expect(hold == RunnerZenHold())
+    }
+}
+
+/// §2A.12 `seemless: vm: …` lines: the transcripts FineWine's loading
+/// window is tested with (Fixtures/finewine-runner-v1/vm-progress.json).
+struct RunnerVMProgressTests {
+    static let fixture = URL(filePath: #filePath).deletingLastPathComponent()
+        .appending(path: "Fixtures/finewine-runner-v1/vm-progress.json")
+
+    final class Lines: @unchecked Sendable {
+        var all: [String] = []
+        let lock = NSLock()
+        func add(_ d: Data) { lock.lock(); all += String(decoding: d, as: UTF8.self).split(separator: "\n").map(String.init); lock.unlock() }
+    }
+
+    @Test func transcriptsPrintThePinnedLines() throws {
+        let table = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: Self.fixture))
+        let failures: [String: String] = [
+            "VM already running in another Seemless":
+                RunnerVMFailure.startFailed(vm: "Windows 11", error: VMProcess.ProcessError.alreadyRunning(4242)),
+            "disk locked by another program":
+                RunnerVMFailure.startFailed(vm: "Windows 11", error: VMProcess.ProcessError.childFailed(
+                    "QEMU", "qemu-system-aarch64: Failed to get \"write\" lock\nIs another process using the image [disk.qcow2]?")),
+            "Windows never answers": "Windows in \(RunnerVMProgress.quoted("Windows 11")) didn't answer within 5 minutes",
+            "Seemless can't be started": "Seemless did not answer within \(RunnerMain.brokerWait.components.seconds) s",
+        ]
+        let cases = table["transcripts"]?.arrayValue ?? []
+        #expect(cases.count >= 10)
+        for c in cases {
+            let name = c["name"]?.stringValue ?? "?"
+            let out = Lines()
+            let io = RunnerMain.IO(stdout: { _ in }, stderr: { out.add($0) })
+            for p in (c["progress"]?.arrayValue ?? []).compactMap(\.stringValue) {
+                #expect(RunnerVMProgress(text: p) != nil, "\(name): \(p) parses")
+                io.note(p)
+            }
+            #expect(out.all == (c["stderr"]?.arrayValue ?? []).compactMap(\.stringValue), "\(name): \(out.all)")
+            if let final = c["final"]?.stringValue {
+                #expect(!out.all.contains("seemless: vm: ready"), "\(name): no ready on failure")
+                let reason = try #require(failures[name], "\(name): no reason mapped")
+                let f: RunnerContract.Failure = name.hasPrefix("Seemless can't") ? .runner : .vm
+                let o = RunnerContract.Outcome.failed(f, reason)
+                #expect(o.finalLine == final, "\(name): \(o.finalLine)")
+                #expect(o.status == Int32(c["status"]?.intValue ?? -1))
+            }
+        }
+    }
+
+    @Test func linesRoundTripAndOtherNotesPass() {
+        let all: [RunnerVMProgress] = [.startingSeemless, .starting(vm: "Windows 11"), .resuming(vm: "Game VM"),
+                                       .waitingForWindows, .showingScreen(vm: "Windows 11"), .restarting(vm: "Windows 11"),
+                                       .updatingTools(from: "0.0.20", to: "0.0.21"), .ready]
+        for p in all { #expect(RunnerVMProgress(text: p.text) == p, "\(p.text)") }
+        #expect(all.map(\.step) == [1, 2, 2, 3, 3, 3, 4, 5])
+        // A VM name with quotes or control characters stays one line.
+        #expect(RunnerVMProgress.starting(vm: "a\"b\nc").line == #"seemless: vm: starting "a'b c""#)
+        // Other progress (not vm:) is never filtered.
+        let out = Lines()
+        let io = RunnerMain.IO(stdout: { _ in }, stderr: { out.add($0) })
+        io.note("vm: ready"); io.note("copying x.exe to Windows 11"); io.note("vm: something new")
+        #expect(out.all == ["seemless: vm: ready", "seemless: copying x.exe to Windows 11", "seemless: vm: something new"])
+    }
+
+    @Test func startFailuresAreOneClearLine() {
+        let vm = "Windows 11"
+        #expect(RunnerVMFailure.startFailed(vm: vm, error: VMManager.ManagerError.notOwned(vm))
+                == #""Windows 11" is already running in another Seemless or seemlessctl"#)
+        #expect(RunnerVMFailure.startFailed(vm: vm, error: VMProcess.ProcessError.childFailed("QEMU", "x\nqemu: firmware not found\n\n"))
+                == #"couldn't start "Windows 11": QEMU failed: qemu: firmware not found"#)
+        #expect(RunnerVMFailure.startFailed(vm: vm, error: VMManager.ManagerError.mediaMissing(["/x.iso"]))
+                == #"couldn't start "Windows 11": attached media not found: /x.iso"#)
+    }
+}
+
+/// `BootProbe`: the owner's stuck boot (2026-12-15) against a running Windows.
+struct BootProbeTests {
+    @Test func secondaryCPUsTellWhetherWindowsStarted() {
+        // Owner's VM, firmware waiting: only vCPU 0 ever ran (abridged dump).
+        let stuck = """
+        CPU#0
+         PC=000000023f6b0924 X00=000000023e93ad98 X01=0000000000000000
+        PSTATE=60000305 -ZC- EL1h
+        CPU#1
+         PC=0000000000000000 X00=0000000000000000 X01=0000000000000000
+        CPU#2
+         PC=0000000000000000 X00=0000000000000000 X01=0000000000000000
+        """
+        #expect(BootProbe.kernelStarted(registers: stuck) == false)
+        let running = stuck.replacingOccurrences(of: "CPU#2\n PC=0000000000000000", with: "CPU#2\n PC=fffff8045a3c1d70")
+        #expect(BootProbe.kernelStarted(registers: running) == true)
+        #expect(BootProbe.kernelStarted(registers: "CPU#0\n PC=000000023f6b0924") == nil)
+        #expect(BootProbe.kernelStarted(registers: "garbage") == nil)
+        #expect(BootProbe.firmwareLimit >= .seconds(120) && BootProbe.screenAfter < BootProbe.firmwareLimit)
+    }
+}

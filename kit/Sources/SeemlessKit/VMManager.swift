@@ -187,6 +187,15 @@ public actor VMManager {
         }
     }
 
+    /// QMP access for `play`'s game disk (`GamePlay.QMP`): the owner's
+    /// connection or a fresh one.
+    public nonisolated func qmpAccess(_ name: String) -> GamePlay.QMP {
+        { body in try await self.withQMP(name) { q in try await body(q) } }
+    }
+
+    /// True when this process started `name` (it alone has its guest input).
+    public func owns(_ name: String) -> Bool { owned[name] != nil }
+
     /// A guest input connection for a VM this process started
     /// (`VMProcess.openGuestInput`). Nobody else can send guest input
     /// (docs/spikes/real-input-only.md §4), so a VM started elsewhere has none.
@@ -246,12 +255,30 @@ public actor VMManager {
     }
 
     /// Stops every VM this process started (app quit). VMs started
-    /// elsewhere keep running.
-    public func stopOwned(graceful: Duration = .seconds(30)) async {
-        await withTaskGroup(of: Void.self) { group in
-            for vm in owned.values { group.addTask { await vm.stop(graceful: graceful) } }
+    /// elsewhere keep running. Windows is asked through the agent first,
+    /// as for `stop`: the power button alone was cut short by the timeout
+    /// on a busy session, leaving Windows to stop at its next boot.
+    @discardableResult
+    public func stopOwned(graceful: Duration = VMManager.quitGrace) async -> [String: String] {
+        let names = Array(owned.keys)
+        return await withTaskGroup(of: (String, String).self) { group in
+            for name in names {
+                guard let vm = owned[name] else { continue }
+                group.addTask {
+                    let asked = graceful > .zero ? await self.askAgentToShutDown(name) : false
+                    let how = await vm.stop(graceful: graceful)
+                    return (name, "\(how.rawValue)\(asked ? " (asked through the agent)" : "")")
+                }
+            }
+            var out: [String: String] = [:]
+            for await (n, h) in group { out[n] = h }
+            return out
         }
     }
+
+    /// How long quitting waits for Windows to shut down before forcing the
+    /// VM off (Stop VM in the app waits as long).
+    public static let quitGrace: Duration = .seconds(90)
 
     public var ownedActiveNames: [String] {
         get async {

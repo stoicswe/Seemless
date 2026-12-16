@@ -11,6 +11,7 @@
 //! (`sc.exe`; auto-start, restart on failure).
 
 pub mod channels;
+pub mod gamedisk;
 pub mod info;
 pub mod power;
 pub mod runtimes;
@@ -119,6 +120,10 @@ fn serve_until_stopped(supervise: bool) {
         return;
     }
 
+    // Mount points of game disks a previous run left (VM died, Windows
+    // restarted with a game running).
+    gamedisk::clean_up();
+
     if let Err(e) = system::spawn_poller(tx.clone()) {
         crate::log(&format!("session-state thread: {e}"));
     }
@@ -156,7 +161,7 @@ fn serve_until_stopped(supervise: bool) {
         }
     };
 
-    let workers = serve::Workers { tx: tx.clone(), prepare_channel: Arc::new(channels::prepare) };
+    let workers = serve::Workers { tx: tx.clone(), prepare_channel: Arc::new(channels::prepare), game_disk: Arc::new(gamedisk::run) };
     serve::run(router, rx, workers);
     if let Some(close) = host_close.lock().ok().and_then(|mut g| g.take()) {
         close();

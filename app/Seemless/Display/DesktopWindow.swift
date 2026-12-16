@@ -405,7 +405,11 @@ final class DesktopSession: NSObject, NSWindowDelegate {
 
     func pointer(at p: CGPoint) { enqueue([absolute(p)]) }
 
+    /// When the user last clicked or typed in this window (real input).
+    private(set) var lastUserInput: ContinuousClock.Instant?
+
     func button(_ number: Int, down: Bool, at p: CGPoint) {
+        lastUserInput = .now
         guard let name = GuestInputEvent.buttonName(number) else { return }
         enqueue([absolute(p), .button(name, down: down)])
     }
@@ -416,7 +420,7 @@ final class DesktopSession: NSObject, NSWindowDelegate {
         enqueue(GuestInputEvent.wheel(clicksY: c.y, clicksX: c.x))
     }
 
-    func keyDown(code: UInt16) { enqueue(translator.keyDown(keyCode: Int(code))) }
+    func keyDown(code: UInt16) { lastUserInput = .now; enqueue(translator.keyDown(keyCode: Int(code))) }
     func keyUp(code: UInt16) { enqueue(translator.keyUp(keyCode: Int(code))) }
 
     func modifiers(code: UInt16, flags: NSEvent.ModifierFlags) {

@@ -94,6 +94,9 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     private let bench = ZenDiagnostics.benchOut.flatMap { ZenBenchRecorder(folder: $0) }
     /// A taller guest display when the atlas drops windows.
     private var atlasGrowth = ZenAtlasGrowth()
+    /// Game mode (WP7.1): when a full-screen game's window goes full screen.
+    private var gameMode = ZenGameMode()
+    private var gameModeCheck: Task<Void, Never>?
 
     /// The window became key on the Mac: make it the guest's foreground
     /// window too, so keys and clicks reach it and its crop shows it.
@@ -179,7 +182,9 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// What the session asks the agent for.
     nonisolated static let capabilities = [AgentHandshake.Capability.core, AgentHandshake.Capability.windows,
                                            AgentHandshake.Capability.atlas, AgentHandshake.Capability.notifications,
-                                           AgentHandshake.Capability.process, AgentHandshake.Capability.channel]
+                                           AgentHandshake.Capability.process, AgentHandshake.Capability.channel, AgentHandshake.Capability.gameDisk,
+                                           // system.v1: Shutdown over Zen's held connection (quit, Stop).
+                                           AgentHandshake.Capability.system]
 
     /// Connects to a running VM. `agentSocket` is the VM's agent channel, or
     /// a `seemlessctl mock-agent` socket while the Windows agent does not exist.
@@ -215,7 +220,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         do {
             agent = try await AgentClient.connect(
                 socket: agentSocket,
-                options: AgentClient.Options(capabilities: Self.capabilities),
+                options: AgentClient.Options(capabilities: Self.capabilities).holding(),
                 connectTimeout: .seconds(3))
         } catch {
             await qmp.close()
@@ -437,16 +442,24 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         }
         let changes = model.apply(body)
         switch body {
-        case .windowSnapshot: stack.reset(backToFront: model.mirrored.map(\.id))
+        case .windowSnapshot:
+            stack.reset(backToFront: model.mirrored.map(\.id))
+            gameActions(gameMode.snapshot(now: now))
+        case .fullscreenState(let f):
+            // Untrusted: only a window the model knows can be the game.
+            let id = model.windows[f.id] != nil ? f.id : 0
+            if Self.stats { NSLog("Zen %@: fullscreen window %llu (exclusive %d)", vm, id, f.exclusive ? 1 : 0) }
+            gameActions(gameMode.fullscreenChanged(id: id, exclusive: f.exclusive, now: now))
         case .windowAdded(let a): stack.raise(a.window.id)   // new windows open on top
         case .windowRemoved(let r):
             stack.remove(r.id)
             atlas.remove(r.id)
+            gameActions(gameMode.windowRemoved(id: r.id, now: now))
         case .atlasFrame(let f):
             do {
                 let wasShown = atlas.shown
                 try atlas.apply(f)
-                if options.drivesDisplaySize, atlasGrowth.update(atlas, base: baseDisplaySize()) {
+                if options.drivesDisplaySize, !gameMode.isActive, atlasGrowth.update(atlas, base: baseDisplaySize()) {
                     if Self.stats { NSLog("Zen %@: atlas full (dropped %@): asking for a taller display", vm, atlas.dropped.sorted().description) }
                     requestDisplaySize()
                 }
@@ -462,6 +475,8 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
             // agent sends no other z-order changes).
             if f.id != 0 { stack.raise(f.id) }
             sendInput.yield(.foreground(f.id))
+            if Self.stats { NSLog("Zen %@: foreground window %llu", vm, f.id) }
+            gameActions(gameMode.foregroundChanged(id: f.id, now: now))
         case .cursorShape(let c):
             cursor = ZenCursor(c.kind)
             applyCursorIfOver()
@@ -476,6 +491,67 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
             return
         }
         watchForLastWindow()
+    }
+
+    // MARK: Game mode (WP7.1, docs/05 "Game mode")
+
+    private func gameActions(_ actions: [ZenGameMode.Action]) {
+        defer {
+            for w in windows.values { w.gameCandidate = w.guestID == gameMode.dismissed }
+        }
+        for action in actions {
+            switch action {
+            case .checkAfter(let delay):
+                gameModeCheck?.cancel()
+                gameModeCheck = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled, let self, !self.stopped else { return }
+                    self.gameActions(self.gameMode.tick(now: self.now))
+                }
+            case .enter(let id, let resize):
+                NSLog("Zen %@: game mode for window %llu (%@)", vm, id,
+                      resize ? "asking for the screen's size" : gameMode.exclusive ? "the game's own display mode" : "display kept")
+                if resize { requestDisplaySize() }
+                // A per-app host acts only for its own program's window.
+                if let w = windows[id] {
+                    if !NSApp.isActive { NSApp.activate() }
+                    w.enterGameMode(goFullScreen: true)
+                    w.makeKeyAndOrderFront(nil)
+                }
+            case .leave(let id, let restore):
+                NSLog("Zen %@: game mode ends for window %llu", vm, id)
+                if restore { requestDisplaySize() }
+                // A closed window just closes (its Space goes with it).
+                if model.windows[id] != nil { windows[id]?.leaveGameMode(geometry: geometry) }
+            }
+        }
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        guard let w = notification.object as? ZenWindow else { return }
+        let byZen = w.zenTogglingFullScreen
+        w.fullScreenDidEnd()
+        // The user put the game's window in full screen again (Control-Command-F).
+        if !byZen, w.guestID == gameMode.fullscreen {
+            let actions = gameMode.userEnteredFullScreen(id: w.guestID, now: now)
+            if gameMode.active == w.guestID { w.enterGameMode(goFullScreen: false) }   // before candidates sync
+            gameActions(actions)
+        }
+        w.view.render()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        guard let w = notification.object as? ZenWindow else { return }
+        let byZen = w.zenTogglingFullScreen
+        w.fullScreenDidEnd()
+        if !byZen { gameActions(gameMode.userLeftFullScreen(id: w.guestID, now: now)) }
+        w.finishLeavingGameMode(geometry: geometry)
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        guard let w = window as? ZenWindow else { return }
+        w.fullScreenDidEnd()
+        NSLog("Zen %@: window %llu couldn't enter full screen", vm, w.guestID)
     }
 
     /// The guest closed its last app window (minimised ones still count):
@@ -593,7 +669,20 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
 
     private func requestDisplaySize() {
         guard options.drivesDisplaySize, let screen = NSScreen.screens.first else { return }
-        let size = atlasGrowth.size(base: baseDisplaySize())
+        var size = atlasGrowth.size(base: baseDisplaySize())
+        if gameMode.isActive {
+            // Never fight a game's own mode change; ask for the whole screen
+            // only when game mode decided so on entry.
+            guard gameMode.resized else { return }
+            // A driver that ignored the last request (Windows' basic display
+            // driver) isn't asked again: asking still makes Windows refit
+            // windows to the work area (wp42, WP7.1), which ends game mode.
+            if let last = lastDisplayRequest, last != (geometry.guestWidth, geometry.guestHeight) {
+                if Self.stats { NSLog("Zen %@: the guest kept %dx%d after asking for %dx%d: no game resize", vm, geometry.guestWidth, geometry.guestHeight, last.width, last.height) }
+                return
+            }
+            size = ZenLetterbox.guestDisplaySize(forScreen: screen.frame.size, pointsPerPixel: geometry.pointsPerPixel)
+        }
         if let last = lastDisplayRequest, last == size { return }
         lastDisplayRequest = size
         var mm = (width: 0, height: 0)
@@ -711,6 +800,9 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// The part of the display frame a window shows now (`ZenCropView.cropProvider`);
     /// nil keeps its last picture.
     private func crop(for w: ZenWindow) -> ZenCropView.Crop? {
+        // Game mode: the whole display (tier 3; the agent keeps the atlas
+        // overlay down while a full-screen window is in front).
+        if w.gameMode { return (0, 0, 1, 1) }
         let info = w.info
         switch atlas.source(for: info, guestWidth: geometry.guestWidth, guestHeight: geometry.guestHeight) {
         case .atlas(let u, let v, let width, let height):
@@ -803,11 +895,17 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// Moves are never sent: a Zen window moves on the Mac only (owner,
     /// 2026-11-24), and the guest window stays where Windows has it.
     private func sendSize(of window: ZenWindow) {
+        // Game mode's window is the screen, not the guest window's size:
+        // the full-screen animation is a live resize too (it shrank a
+        // borderless game to the work area on wp42, ending game mode).
+        // Nor is a full-screen game's window ever fitted into the work area.
+        guard !window.gameMode, !window.isFullScreen, !window.zenTogglingFullScreen,
+              window.guestID != gameMode.fullscreen else { return }
         let id = window.guestID
         pendingMoves[id]?.cancel()
         let agent = agent
         pendingMoves[id] = Task { [weak self] in
-            guard !Task.isCancelled, let self, let window = self.windows[id] else { return }
+            guard !Task.isCancelled, let self, let window = self.windows[id], !window.gameMode, !window.isFullScreen else { return }
             self.pendingMoves[id] = nil
             let info = window.info
             let s = self.geometry.pointsPerPixel
@@ -846,7 +944,8 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// Any Mac-side move (title-bar drag, snapping, Stage Manager) only
     /// changes where the window is shown: its offset from the guest position.
     func windowDidMove(_ notification: Notification) {
-        guard let w = notification.object as? ZenWindow, !w.applyingGuestFrame, !w.inLiveResize else { return }
+        guard let w = notification.object as? ZenWindow, !w.applyingGuestFrame, !w.inLiveResize,
+              !w.gameMode, !w.isFullScreen else { return }
         // A dialog moved along with its owner, which is following the guest:
         // it is put back by the owner (ZenWindow.followGuestFrame).
         if let owner = w.parent as? ZenWindow, owner.applyingGuestFrame { return }
@@ -910,7 +1009,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// During a live resize the guest window follows the edge (paced), so the
     /// app re-lays itself out as the user drags.
     func windowDidResize(_ notification: Notification) {
-        guard let w = notification.object as? ZenWindow, w.inLiveResize, !stopped else { return }
+        guard let w = notification.object as? ZenWindow, w.inLiveResize, !stopped, !w.gameMode, !w.isFullScreen else { return }
         let id = w.guestID
         var pacer = resizePacer[id] ?? LiveResizePacer()
         let decision = pacer.sizeChanged(now: now)
@@ -929,7 +1028,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
-        guard let w = notification.object as? ZenWindow else { return }
+        guard let w = notification.object as? ZenWindow, !w.gameMode, !w.isFullScreen, !w.zenTogglingFullScreen else { return }
         resizePacer[w.guestID] = nil
         sendSize(of: w)
         // Snap to the size the guest really took (apps have minimum sizes),
@@ -997,6 +1096,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         pendingMoves.removeAll()
         hoverRetry.removeAll()
         lastWindowCheck?.cancel()
+        gameModeCheck?.cancel()
         for w in windows.values { w.delegate = nil; w.close() }
         windows.removeAll()
         sendInput.yield(.releaseAll)      // after any queued key-downs
@@ -1028,7 +1128,13 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
 
     /// The guest pixel under a Mac point of `window`, through its offset.
     private func guestPoint(_ p: CGPoint, in window: ZenWindow) -> CGPoint {
-        geometry.guestPoint(fromMac: p, offset: window.offset)
+        if window.gameMode {
+            // Through the letterbox: the view's point, origin top-left.
+            let v = window.view.convert(window.convertPoint(fromScreen: p), from: nil)
+            let topLeft = CGPoint(x: v.x, y: window.view.bounds.height - v.y)
+            return window.view.letterbox.guestPoint(fromView: topLeft)
+        }
+        return geometry.guestPoint(fromMac: p, offset: window.offset)
     }
 
     private func absolute(_ p: CGPoint, in window: ZenWindow) -> GuestInputEvent {
@@ -1051,7 +1157,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// `HoverHitTestThrottle`: at most one request in flight per window, ten
     /// a second while moving, and one for the point where the pointer rests.
     private func hoverHitTest(_ window: ZenWindow, atMac point: CGPoint) {
-        guard hitTestSupported, !stopped else { return }
+        guard hitTestSupported, !stopped, !window.gameMode else { return }
         let id = window.guestID
         lastHover[id] = point
         var throttle = hoverThrottle[id] ?? HoverHitTestThrottle()
@@ -1099,6 +1205,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     }
 
     func hitArea(atMac point: CGPoint, in window: ZenWindow) -> ZenHitArea {
+        if window.gameMode { return .passThrough }   // every click is the game's
         let g = guestPoint(point, in: window)
         let (area, why) = hitAreaDecision(g, window)
         if Self.stats { NSLog("Zen %@: mouse-down at guest (%.0f, %.0f) on window %llu: %@ (%@)", vm, g.x, g.y, window.guestID, String(describing: area), why) }

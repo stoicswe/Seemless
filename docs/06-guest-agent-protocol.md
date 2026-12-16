@@ -530,6 +530,39 @@ Win32 side. Envelope 140–144.
   `GuestProcesses` (SeemlessKit) ends its streams with `.lost` when the
   agent restarts or the connection closes.
 
+### Service: game disks (gamedisk.v1, agent 0.0.21)
+
+Runner `play` (contract §2A.11; design and tests in
+[spikes/S7-shared-folders.md](spikes/S7-shared-folders.md)) hot-plugs a
+Mac game folder as an exFAT USB disk (Seemless serves it over NBD) and asks
+the service, as SYSTEM, to show it at a folder on C:.
+
+- `MountGameDisk`: the router checks `mount_at` (`validate_mount_at`:
+  `C:\` plus at least two folders, no `.`/`..`/empty/invalid names, not
+  under `Windows`, `Program Files*`, `ProgramData`, `Users\*\AppData`,
+  `$Recycle.Bin`, `System Volume Information`, `Recovery`, `Boot`, `EFI`;
+  ≤ 200 UTF-16 units). On a worker thread the service waits up to 30 s for
+  an exFAT volume with that serial; repairs it with `chkdsk /f /x` if it is
+  marked dirty (a session the VM died in comes back this way); makes the
+  folder (refusing a link or junction on the way, a file, or a non-empty
+  folder; a stale *volume* mount point at the folder itself is removed);
+  records it under `HKLM\SOFTWARE\Seemless\Agent\GameDisks` (flushed to
+  disk first); `SetVolumeMountPointW`; removes the drive letter Windows gave.
+- `UnmountGameDisk`: `FlushFileBuffers`, `FSCTL_LOCK_VOLUME` (10 tries,
+  then a forced dismount, logged), `FSCTL_DISMOUNT_VOLUME`, removes the
+  mount point and its empty folder, forgets the record.
+- At every service start, every recorded mount point is removed.
+- `InstallDependency { path, command_line }` (runner `--deps auto`): runs
+  a game's dependency installer as SYSTEM, hidden, and waits (20 min at
+  most) → `DependencyResult { exit_code }`. The path must be `C:\…\x.exe`
+  or `.msi` without `.`/`..` components (router) and below a mount folder
+  the service recorded, a regular file (no reparse point); an `.msi` runs
+  as `msiexec /i "<path>" /qn <command_line>`. Counts against the 4 game
+  disk jobs.
+- The host gives each disk its own USB serial (`SLGD<serial>`) and waits
+  3 s after an unplug before the next plug: Windows missed a disk plugged
+  within about a second of the previous one's unplug.
+
 ### Service: byte channels (channel.v1, agent 0.0.20)
 
 FineWine's runner can ask for named byte channels (runner contract §2A.9,
@@ -586,9 +619,21 @@ Direction: H→G host to guest, G→H guest to host. This table is the contract;
   temporary `defaultuser0`; the host decides what counts as a desktop.
 - `TimeSync`: range-checked (2020–2200), then `SetSystemTime` with
   SeSystemtimePrivilege. `Ack`, or `Error INTERNAL` if Windows refused.
-- `Shutdown`: shutdown/restart via `InitiateSystemShutdownExW` (apps asked,
-  not forced; planned reason), logoff via `WTSLogoffSession` on the console
+- `Shutdown`: shutdown/restart via `InitiateSystemShutdownExW` (apps asked
+  first; planned reason), logoff via `WTSLogoffSession` on the console
   session; started 1 s after the `Ack`. `HIBERNATE` → `UNSUPPORTED` (S6b).
+  Agent 0.0.22 (owner: a clean stop must work every time): if the service
+  is still running 15 s later (`svc/src/shutdown.rs` `FORCE_AFTER`), a
+  program is holding shutdown up, and it forces programs closed, trying
+  in order until one is accepted: `AbortSystemShutdownW` (lets a forced
+  request replace a pending one; failing is normal), then
+  `InitiateSystemShutdownExW` with bForceAppsClosed, `InitiateShutdownW`
+  with `SHUTDOWN_FORCE_OTHERS|SHUTDOWN_FORCE_SELF`, `ExitWindowsEx` with
+  `EWX_FORCE`; each logged (`shutdown: <step> accepted|failed (<error>)`).
+  On wp42 Windows itself ended a test program that cancels shutdown and
+  holds a `ShutdownBlockReasonCreate` reason within 6 s (`vm stop` 5–6 s),
+  so the forced steps never ran there; they are checked by unit test
+  only.
 - `SetHostInfo`: bounds-checked, `Ack`ed and stored by the service, sent to
   the session agent (and replayed to each new one). The session agent
   applies only `appearance` so far: `AppsUseLightTheme` +
@@ -691,7 +736,7 @@ ACPI power button and finally a forced stop. `seemlessctl agent shutdown
 | `WindowCommand { id, cmd: close|minimize|restore|maximize }` | H→G | Title-bar-equivalent actions from Mac menus/Dock |
 | `HitTest { id, point } → HitTestResult { code }` | H→G | For host-driven move (v2) |
 | `CursorState { visible, clipped, clip_rect }` | G→H | Game-mode detection (08) |
-| `FullscreenState { id, exclusive }` | G→H | Game-mode trigger |
+| `FullscreenState { id, exclusive }` | G→H | Game-mode trigger (docs/05 "Game mode"). `id` = the fullscreen-class window, 0 for none; `exclusive` = the display mode differs from the registry's (a game changed it; always false before 0.0.23). Since 0.0.23 it is re-sent after every snapshot and when `exclusive` changes, and the atlas overlay is down while that window is foreground or front-most; the host checks `id` against its window list |
 
 Window ids are agent-assigned `u64`s, not raw HWNDs (HWNDs get reused).
 
@@ -716,6 +761,9 @@ Window ids are agent-assigned `u64`s, not raw HWNDs (HWNDs get reused).
 | `ProcessExited { launch_id, exit_code, terminated, output_dropped, forced }` | G→H | The launch ended (exit code as Windows reports it, `u32`) |
 | `TerminateProcess { launch_id, force, grace_ms } → Ack` | H→G | End a launch: graceful (`WM_CLOSE`, forced after `grace_ms`, default 10 s) or forced |
 | `PrepareChannel { name } → Ack` | H→G | Service (channel.v1, agent 0.0.20): let interactive users open the hot-added port `app.seemless.chan.<name>` (see "Service: byte channels"); `INTERNAL` if it never appeared |
+| `MountGameDisk { serial, mount_at } → Ack` | H→G | Service (gamedisk.v1, agent 0.0.21): show the hot-plugged exFAT game disk with that volume serial at folder `mount_at` (see "Service: game disks"); `INVALID` for a refused folder |
+| `UnmountGameDisk { serial, mount_at } → Ack` | H→G | Service (gamedisk.v1): flush and dismount the game disk, remove the mount point; Ack also when it is already gone |
+| `InstallDependency { path, command_line } → DependencyResult { exit_code }` | H→G | Service (gamedisk.v1): run a game's dependency installer from a mounted game disk as SYSTEM and wait |
 
 ### Clipboard and drag and drop
 
@@ -923,7 +971,8 @@ the app's drivers (downloaded first if needed). So it happens once per
 tools version; a failed attempt is retried by hand. Each VM keeps
 `vms/<name>/tools-install.json`: `agentVersion` (last Hello seen),
 `autoAttempt` (tools version installed automatically), `lastResult`,
-`updated`. `seemlessctl vm run` does not install by itself.
+`updated` (and the update fields below). `seemlessctl vm run` does not
+install by itself; it does update ("Automatic tools updates").
 
 **By hand:** the VM page's Actions ▸ Install Seemless Tools (progress on
 the page under the VM's state) and `seemlessctl tools install --name <vm>
@@ -931,6 +980,75 @@ the page under the VM's state) and `seemlessctl tools install --name <vm>
 (downloads missing drivers first, like `image build`). `seemlessctl tools
 info` shows whether the tools can install without an agent and the VM's
 record. Quarantined VMs with the agent or files connection off refuse it.
+
+### Automatic tools updates
+
+Owner, 2026-12-15: "Guest tools should always auto update, we should not
+need to manually be doing this ever." Whoever owns a running VM updates an
+agent older than its guest tools in place (`UpdateTools`, above), with no
+user action (kit `ToolsAutoUpdate.swift`):
+
+- **Who:** the app (`VMManager.start` → `startToolsAutomation`, the same
+  task as the install without an agent) and `seemlessctl vm run` (`--tools
+  <dir>`, default the bundle's or `build/guest-tools`; `--agent-link-skip
+  tools` turns it off for debugging). `vm run` never installs into a VM
+  without an agent: it may be installing Windows. FineWine's runner path
+  updates first and then goes on, rather than failing "too old": the app's
+  `RunnerHost` before a launch, `channel` or `run-file`, and `seemlessctl
+  finewine broker [--tools <dir>]` when it connects. `VMManager.ensureToolsCurrent` is that
+  call.
+- **When:** at the first Hello after VM start, normally the service's at
+  boot, before anyone signs in, before Zen or programs show. After that,
+  every Hello this process sees (an `AgentLink` sync every 5 min, Zen's
+  reconnects, `AgentPresence`) is checked again. **The version rule**
+  (`ToolsUpdatePolicy`, numbers only): older → update; the same number
+  (another build, or a `+dirty` developer build) → nothing (`tools update
+  --force` reinstalls); newer in the guest → never downgrade; a version
+  that does not parse → leave it alone. A manual `tools update` without
+  `--force` installs another build of the same number but never downgrades.
+- **Running programs and Zen:** the agent channel serves one client, so
+  when this process holds it (Zen, the runner: `AgentClient.Options.
+  holdsChannel`), the update goes over that connection. Every open client
+  of this process on that socket is told to expect the restart
+  (`AgentPresence.expectRestart`, not only the one the update uses), and
+  the expectation keeps a 15 s tail after the first fresh Hello
+  (`AgentClient.restartTail`; the agent can come back in steps): missed
+  pongs do not end Zen, and the fresh Hello (`peerRestarted`) resyncs
+  windows as after any agent restart. Before 2026-12-15 only the update's
+  client was told and only until the first Hello: on the owner's first
+  real Play Zen ended "unresponsive" under a `run-file` right after the
+  0.0.20 → 0.0.21 update. Windows' own programs keep running, because only the agent
+  restarts. Zen keeps drawing, but window changes (new, moved, closed)
+  pause for the ~5–10 s the agent needs. While programs
+  started from FineWine run in that VM (their exit codes would be lost),
+  the update waits (`ToolsSource.isBusy`, checked every minute). A runner
+  call that needs the newer agent then fails with "waits until the
+  programs started from FineWine have ended".
+- **Safety:** one install or update per VM at a time, across processes
+  (`flock` on `vms/<name>/tools-update.lock`; a second caller gets "another
+  tools update … is running", and the runner waits for the running one).
+  A failure keeps the old agent (agent\install.cmd moves each running
+  binary to `*.old` and puts it back if the copy fails; the SCM restarts
+  the service; the CD is unplugged) and backs off per target
+  version: 2, 4, 8 … minutes, at most 2 h, never a loop. A newer tools
+  version starts again at once.
+- **Status:** the app shows "Updating Seemless Tools 0.0.18 → 0.0.20…" in
+  the VM's header and Info (non-blocking; a success fades after 15 s, a
+  failure stays with the retry time). Info also shows the record's last
+  change and error. `seemlessctl tools info` prints `error:` and `retry:`
+  lines.
+- **The record:** every install and update, automatic or by hand (`tools
+  update`, `tools install`, the app), writes `tools-install.json`:
+  `agentVersion`, `lastResult` ("updated 0.0.18 (…) → 0.0.20 (…)"),
+  `lastError`, `updateFailures`, `updateTarget`, `nextUpdateAttempt`,
+  `updated`. Older files still load.
+- **Drivers are not part of it** (decision, 2026-12-15): the update ISO
+  never carries drivers (Q13), and swapping viogpu3d under a running
+  session resets the display (and NetKVM drops the network), so it is not
+  something to do silently mid-session. New VMs and the no-agent CD get the
+  pinned drivers. Updating installed drivers when a newer pinned release
+  ships is a separate work item: at VM start, before Zen, comparing
+  `GuestInfo` driver versions.
 
 ## Host side: `AgentClient` (SeemlessKit)
 

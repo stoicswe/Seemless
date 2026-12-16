@@ -42,6 +42,8 @@ pub mod capability {
     /// a hot-added byte channel port (runner contract §2A.9; docs/06
     /// "Service: byte channels"). Implemented by the service itself.
     pub const CHANNEL: &str = "channel.v1";
+    /// Game disks mounted at a folder (agent 0.0.21, runner contract §2A.11).
+    pub const GAME_DISK: &str = "gamedisk.v1";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

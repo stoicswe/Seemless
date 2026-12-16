@@ -150,6 +150,40 @@ pub enum Input {
     SessionState(SessionState),
     /// A `PrepareChannel` the loop ran on a worker thread finished.
     ChannelPrepared { seq: u64, epoch: u64, result: Result<(), String> },
+    /// A game disk job (`Output::GameDisk`) finished.
+    /// `Some(code)`: a dependency installer's exit code.
+    GameDiskDone { seq: u64, epoch: u64, result: Result<Option<u32>, String> },
+}
+
+/// Game disk work for a worker thread (gamedisk.v1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameDiskOp {
+    Mount { serial: u32, mount_at: String },
+    Unmount { serial: u32, mount_at: String },
+    /// Run a game's dependency installer (path checked against the mounts by the service).
+    InstallDependency { path: String, command_line: String },
+}
+
+/// Longest dependency installer command line.
+pub const MAX_DEPENDENCY_ARGS: usize = 4096;
+
+/// A dependency installer path: `C:\…\x.exe|.msi`, no `.`/`..`/empty
+/// components, no control or wildcard characters. Whether it is below a
+/// game disk mount is the service's check.
+pub fn validate_dependency_path(path: &str) -> Result<(), String> {
+    if path.encode_utf16().count() > 400 {
+        return Err("installer path too long".into());
+    }
+    let lower = path.to_ascii_lowercase();
+    if !lower.starts_with("c:\\") || !(lower.ends_with(".exe") || lower.ends_with(".msi")) {
+        return Err("installer must be an .exe or .msi on C:".into());
+    }
+    for c in lower[3..].split('\\') {
+        if c.is_empty() || c == "." || c == ".." || c.chars().any(|ch| (ch as u32) < 0x20 || "<>:\"/|?*".contains(ch)) {
+            return Err(format!("bad installer path component {c:?}"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq)]
@@ -164,6 +198,47 @@ pub enum Output {
     /// thread (it waits for Windows to publish the port), then hand back
     /// `Input::ChannelPrepared` with the same seq and epoch.
     PrepareChannel { seq: u64, epoch: u64, name: String },
+    /// Mount or unmount a game disk on a worker thread, then hand back
+    /// `Input::GameDiskDone` with the same seq and epoch.
+    GameDisk { seq: u64, epoch: u64, op: GameDiskOp },
+}
+
+/// Longest `mount_at`, UTF-16 units (runner contract §2A.11).
+pub const MAX_MOUNT_AT: usize = 200;
+/// Game disk jobs at once.
+pub const MAX_GAME_DISK_JOBS: usize = 4;
+
+/// A game disk's mount folder: `C:\a\b…` (at least two folders), no `.`,
+/// `..`, empty or Windows-invalid components, no trailing dot or space, and
+/// not inside Windows' own folders. Returns the path as given, minus a
+/// trailing backslash.
+pub fn validate_mount_at(path: &str) -> Result<String, String> {
+    let p = path.strip_suffix('\\').unwrap_or(path);
+    if p.encode_utf16().count() > MAX_MOUNT_AT {
+        return Err(format!("mount folder longer than {MAX_MOUNT_AT} characters"));
+    }
+    let lower = p.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("c:\\") else { return Err("mount folder must be an absolute path on C:".into()) };
+    let parts: Vec<&str> = rest.split('\\').collect();
+    if parts.len() < 2 {
+        return Err("mount folder must be at least two folders deep".into());
+    }
+    for c in &parts {
+        if c.is_empty() || *c == "." || *c == ".." || c.ends_with('.') || c.ends_with(' ') {
+            return Err(format!("bad folder name {c:?}"));
+        }
+        if c.chars().any(|ch| (ch as u32) < 0x20 || "<>:\"/|?*".contains(ch)) {
+            return Err(format!("bad character in {c:?}"));
+        }
+    }
+    let first = parts[0];
+    let refused = matches!(first, "windows" | "program files" | "program files (x86)" | "programdata" | "$recycle.bin" | "system volume information" | "recovery" | "boot" | "efi")
+        || (first == "users" && parts.len() >= 3 && parts[2] == "appdata")
+        || first.starts_with("program files");
+    if refused {
+        return Err("mount folder is inside a Windows system folder".into());
+    }
+    Ok(p.to_string())
 }
 
 /// Longest byte channel name (runner contract §2A.9).
@@ -226,6 +301,8 @@ pub struct Router {
     host_epoch: u64,
     /// `PrepareChannel`s still running.
     channel_jobs: usize,
+    /// Game disk jobs still running.
+    game_disk_jobs: usize,
 }
 
 impl Router {
@@ -245,6 +322,7 @@ impl Router {
             to_host: HashMap::new(),
             host_epoch: 0,
             channel_jobs: 0,
+            game_disk_jobs: 0,
         }
     }
 
@@ -291,6 +369,21 @@ impl Router {
                     self.reply_host(&mut out, seq, body);
                 }
             }
+            Input::GameDiskDone { seq, epoch, result } => {
+                self.game_disk_jobs = self.game_disk_jobs.saturating_sub(1);
+                match &result {
+                    Ok(_) => out.push(Output::Log(format!("game disk job done (request {seq})"))),
+                    Err(why) => out.push(Output::Log(format!("game disk job failed (request {seq}): {why}"))),
+                }
+                if epoch == self.host_epoch && self.host_negotiated.is_some() {
+                    let body = match result {
+                        Ok(None) => Body::Ack(Ack {}),
+                        Ok(Some(exit_code)) => Body::DependencyResult(proto::v1::DependencyResult { exit_code }),
+                        Err(why) => Body::Error(ProtoError { code: error::Code::Internal as i32, message: why }),
+                    };
+                    self.reply_host(&mut out, seq, body);
+                }
+            }
             Input::Session(env) => self.on_session(env, &mut out),
             Input::SessionClosed => self.drop_session(&mut out, "session agent exited"),
             Input::SessionState(state) => {
@@ -322,6 +415,40 @@ impl Router {
     fn host_envelope(&mut self, reply_to: u64, body: Body) -> Envelope {
         let seq = self.next_host_seq();
         Envelope { seq, reply_to, body: Some(body) }
+    }
+
+    /// Checks a game disk request and hands it to a worker thread.
+    fn game_disk(&mut self, seq: u64, mount_at: String, op: impl FnOnce(String) -> GameDiskOp, out: &mut Vec<Output>) {
+        let negotiated = self.host_negotiated.as_ref().is_some_and(|n| n.capabilities.iter().any(|c| c == capability::GAME_DISK));
+        if !negotiated {
+            self.reply_host(out, seq, Self::unsupported("game disks without gamedisk.v1"));
+            return;
+        }
+        let path = match validate_mount_at(&mount_at) {
+            Ok(p) => p,
+            Err(why) => {
+                self.reply_host(out, seq, Body::Error(ProtoError { code: error::Code::Invalid as i32, message: why }));
+                return;
+            }
+        };
+        self.game_disk_checked(seq, op(path), out);
+    }
+
+    /// Capability and job-count checks, then the worker.
+    fn game_disk_checked(&mut self, seq: u64, op: GameDiskOp, out: &mut Vec<Output>) {
+        let negotiated = self.host_negotiated.as_ref().is_some_and(|n| n.capabilities.iter().any(|c| c == capability::GAME_DISK));
+        if !negotiated {
+            self.reply_host(out, seq, Self::unsupported("game disks without gamedisk.v1"));
+            return;
+        }
+        if self.game_disk_jobs >= MAX_GAME_DISK_JOBS {
+            let e = Body::Error(ProtoError { code: error::Code::Busy as i32, message: "too many game disk jobs".into() });
+            self.reply_host(out, seq, e);
+            return;
+        }
+        self.game_disk_jobs += 1;
+        out.push(Output::Log(format!("game disk: {op:?} (request {seq})")));
+        out.push(Output::GameDisk { seq, epoch: self.host_epoch, op });
     }
 
     fn reply_host(&mut self, out: &mut Vec<Output>, request: u64, body: Body) {
@@ -460,6 +587,21 @@ impl Router {
                     self.channel_jobs += 1;
                     out.push(Output::Log(format!("preparing channel {} (request {})", p.name, env.seq)));
                     out.push(Output::PrepareChannel { seq: env.seq, epoch: self.host_epoch, name: p.name });
+                }
+            }
+            Body::MountGameDisk(m) => self.game_disk(env.seq, m.mount_at, |mount_at| GameDiskOp::Mount { serial: m.serial, mount_at }, out),
+            Body::UnmountGameDisk(m) => self.game_disk(env.seq, m.mount_at, |mount_at| GameDiskOp::Unmount { serial: m.serial, mount_at }, out),
+            Body::InstallDependency(d) => {
+                let bad = validate_dependency_path(&d.path).err().or_else(|| {
+                    (d.command_line.len() > MAX_DEPENDENCY_ARGS || d.command_line.contains('\0'))
+                        .then(|| "bad installer command line".to_string())
+                });
+                if let Some(why) = bad {
+                    self.reply_host(out, env.seq, Body::Error(ProtoError { code: error::Code::Invalid as i32, message: why }));
+                } else {
+                    // The path stands in for mount_at in the shared checks
+                    // (capability, job count); it is validated above.
+                    self.game_disk_checked(env.seq, GameDiskOp::InstallDependency { path: d.path, command_line: d.command_line }, out);
                 }
             }
             body if is_session_request(&body) => self.forward_to_session(env.seq, body, out),
@@ -664,7 +806,12 @@ impl Router {
 /// What the service itself implements: core and the system family
 /// (GuestInfo, UpdateTools, TimeSync, Shutdown, SetHostInfo, SessionState).
 fn base_capabilities() -> Vec<String> {
-    let mut caps = vec![capability::CORE.to_owned(), capability::SYSTEM.to_owned(), capability::CHANNEL.to_owned()];
+    let mut caps = vec![
+        capability::CORE.to_owned(),
+        capability::SYSTEM.to_owned(),
+        capability::CHANNEL.to_owned(),
+        capability::GAME_DISK.to_owned(),
+    ];
     caps.sort();
     caps
 }
@@ -819,7 +966,7 @@ mod tests {
         assert_eq!((h[0].seq, h[0].reply_to), (1, 1));
         let Some(Body::Hello(ours)) = &h[0].body else { panic!() };
         assert_eq!(ours.role, Role::GuestService as i32);
-        assert_eq!(ours.capabilities, ["channel.v1", "core.v1", "system.v1"]);
+        assert_eq!(ours.capabilities, ["channel.v1", "core.v1", "gamedisk.v1", "system.v1"]);
         assert_eq!(r.host().unwrap().capabilities, ["core.v1"]);
     }
 
@@ -922,7 +1069,7 @@ mod tests {
         let mut r = router();
         let out = r.handle(Input::Host(env(1, 0, Body::Hello(host_hello()))));
         let Some(Body::Hello(h)) = &to_host(&out)[0].body else { panic!() };
-        assert_eq!(h.capabilities, vec!["channel.v1".to_owned(), "core.v1".to_owned(), "system.v1".to_owned()]);
+        assert_eq!(h.capabilities, vec!["channel.v1".to_owned(), "core.v1".to_owned(), "gamedisk.v1".to_owned(), "system.v1".to_owned()]);
     }
 
     #[test]
@@ -1020,6 +1167,30 @@ mod tests {
             self.0.lock().unwrap().push((label.into(), version.into()));
             self.1.clone()
         }
+    }
+
+    #[test]
+    fn dependency_installers_are_exe_or_msi_on_c() {
+        assert!(validate_dependency_path(r"C:\FineWine\steam\games\620\_CommonRedist\vcredist\2019\VC_redist.x64.exe").is_ok());
+        assert!(validate_dependency_path(r"C:\G\x\dotNetFx40_Full_x86_x64.MSI").is_ok());
+        for bad in [r"C:\G\x\..\..\Windows\System32\cmd.exe", r"D:\x\a.exe", r"C:\G\x\a.bat", r"C:\G\.\a.exe", r"\\srv\s\a.exe", r"C:\G\a*.exe", r"C:\G\\a.exe"] {
+            assert!(validate_dependency_path(bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn mount_folders_stay_out_of_windows_folders() {
+        assert_eq!(validate_mount_at(r"C:\FineWine\steam\games\620").unwrap(), r"C:\FineWine\steam\games\620");
+        assert_eq!(validate_mount_at(r"c:\Games\x\").unwrap(), r"c:\Games\x");
+        for bad in [
+            r"C:\", r"C:\Games", r"D:\Games\x", r"\\server\share\x", r"\\?\C:\a\b", r"C:\a\..\Windows\x", r"C:\a\.\b",
+            r"C:\Windows\Temp", r"C:\windows\system32\x", r"C:\Program Files\x", r"C:\Program Files (x86)\x",
+            r"C:\ProgramData\x", r"C:\Users\bob\AppData\Roaming", r"C:\a\b:c", r"C:\a\b.", r"C:\a\b ", r"C:\a\\b",
+            r"C:\a\b*", r"C:/a/b", "C:\\a\\b\u{1}",
+        ] {
+            assert!(validate_mount_at(bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(validate_mount_at(&format!(r"C:\a\{}", "x".repeat(200))).is_err());
     }
 
     #[test]
@@ -1155,7 +1326,7 @@ mod tests {
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].reply_to, 0);
         let Some(Body::Hello(again)) = &h[0].body else { panic!() };
-        assert_eq!(again.capabilities, ["channel.v1", "core.v1", "system.v1", "windows.v1"]);
+        assert_eq!(again.capabilities, ["channel.v1", "core.v1", "gamedisk.v1", "system.v1", "windows.v1"]);
     }
 
     #[test]
@@ -1251,7 +1422,7 @@ mod tests {
         assert_eq!(h[0].reply_to, 7);
         assert!(matches!(&h[0].body, Some(Body::Error(e)) if e.code == error::Code::Internal as i32));
         let Some(Body::Hello(hello)) = &h[1].body else { panic!("capabilities changed: fresh Hello") };
-        assert_eq!(hello.capabilities, ["channel.v1", "core.v1", "system.v1"]);
+        assert_eq!(hello.capabilities, ["channel.v1", "core.v1", "gamedisk.v1", "system.v1"]);
     }
 
     #[test]

@@ -215,10 +215,22 @@ struct FineWineCommand: AsyncParsableCommand {
                 """)
         @Option(help: ArgumentHelp("Storage root (the one the runner gets with --root).", valueName: "dir")) var root: String?
         @Option(name: .customLong("agent-socket"), help: ArgumentHelp("Use this agent socket for every target.", valueName: "path")) var agentSocket: String?
+        @Option(help: ArgumentHelp("Guest tools for updating older agents before a launch (default: the app bundle's, or build/guest-tools).", valueName: "dir"))
+        var tools: String?
 
         func run() async throws {
             let rootURL = root.map { URL(filePath: $0, directoryHint: .isDirectory).standardizedFileURL } ?? StorageLayout.default.root
-            let backend = DirectRunnerBackend(layout: StorageLayout(root: rootURL), socket: agentSocket.map { URL(filePath: $0) })
+            let layout = StorageLayout(root: rootURL)
+            // Agents older than the guest tools are updated before a launch
+            // (docs/06 "Automatic tools updates").
+            var updater: DirectRunnerBackend.ToolsUpdater?
+            if agentSocket == nil, let tools = tools.map({ GuestTools(root: URL(filePath: $0, directoryHint: .isDirectory)) }) ?? GuestTools.locate(),
+               let stack = HostStack.locate(explicit: nil) {
+                let manager = VMManager(layout: layout, stack: stack)
+                await manager.setToolsSource(VMManager.ToolsSource(tools: tools, drivers: { nil }))
+                updater = { vm, progress in _ = try await manager.ensureToolsCurrent(vm, log: progress) }
+            }
+            let backend = DirectRunnerBackend(layout: layout, socket: agentSocket.map { URL(filePath: $0) }, updateTools: updater)
             let path = RunnerMain.socketPath(storageRoot: rootURL)
             setvbuf(stdout, nil, _IOLBF, 0)
             let broker = RunnerBroker(backend: backend, socketPath: path) { print($0) }

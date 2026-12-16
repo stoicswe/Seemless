@@ -196,4 +196,48 @@ private func withdrawn(_ changes: [GuestNotificationCenter.Change]) -> [UInt64] 
         await client.close()
         _ = try? await server.value
     }
+
+    // Owner's first real Play (2026-12-15): every Seemless drive raised
+    // "SLFILE (D:) — Choose what to do with removable drive." in Windows.
+    private func autoPlay(_ id: UInt64, _ title: String, ageSeconds: Double = 1) -> Seemless_V1_Notification {
+        var t = toast(id, title, body: "Choose what to do with removable drive.", ageSeconds: ageSeconds)
+        t.appKey = "Windows.SystemToast.AutoPlay"
+        t.appName = "AutoPlay"
+        t.programKey = ""
+        return t
+    }
+
+    @Test func autoPlayForSeemlessDrivesIsRecognised() throws {
+        func ours(_ raw: Seemless_V1_Notification) throws -> Bool {
+            GuestNotifications.isSeemlessDriveAutoPlay(try GuestNotifications.validate(raw, now: now))
+        }
+        #expect(try ours(autoPlay(1, "SLFILE (D:)")))
+        #expect(try ours(autoPlay(2, "SLRUN (E:)")))
+        #expect(try ours(autoPlay(3, "SLGAME (F:)")))
+        #expect(try ours(autoPlay(4, "slfile")))
+        #expect(try !ours(autoPlay(5, "GAME (D:)")))          // someone else's drive
+        #expect(try !ours(autoPlay(6, "USB Drive (D:)")))
+        #expect(try !ours(autoPlay(7, "SLFILE (D:) extra")))
+        #expect(try !ours(autoPlay(8, "SLFILE (DD:)")))
+        #expect(try !ours(autoPlay(9, "XSLFILE (D:)")))
+        #expect(try !ours(toast(10, "SLFILE (D:)")))           // not AutoPlay's toast
+        #expect(GuestNotifications.seemlessDriveLabels == ["SLRUN", "SLFILE", "SLGAME"])
+    }
+
+    @Test func autoPlayForSeemlessDrivesIsDismissedNotPosted() {
+        var center = GuestNotificationCenter()
+        // First look: old ones of ours are dismissed too; others' old ones stay quiet.
+        let first = center.list(GuestNotifications.Watch(notifications: [
+            autoPlay(1, "SLFILE (D:)", ageSeconds: 3600), autoPlay(2, "USB Drive (E:)", ageSeconds: 3600), toast(3, ageSeconds: 2),
+        ]), now: now)
+        #expect(first.contains(.dismissInGuest(1)) && !first.contains(.dismissInGuest(2)))
+        #expect(posted(first) == [3])
+        #expect(center.live[1] == nil && center.live[2] != nil)
+        // Live events: ours dismissed (once), others posted.
+        #expect(center.added(autoPlay(4, "SLGAME (F:)"), now: now) == [.dismissInGuest(4)])
+        #expect(posted(center.added(autoPlay(5, "USB Drive (G:)"), now: now)) == [5])
+        // Still listed (the dismissal didn't take yet): asked again, never posted.
+        let again = center.list(GuestNotifications.Watch(notifications: [autoPlay(4, "SLGAME (F:)"), autoPlay(5, "USB Drive (G:)")]), now: now)
+        #expect(again.contains(.dismissInGuest(4)) && posted(again).isEmpty)
+    }
 }

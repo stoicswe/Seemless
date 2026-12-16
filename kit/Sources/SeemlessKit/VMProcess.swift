@@ -379,6 +379,8 @@ public actor VMProcess {
         try? FileManager.default.removeItem(at: files.runningRecord)
         for socket in run.sockets { try? FileManager.default.removeItem(at: socket) }
         GuestChannels.removeSockets(vmDirectory: files.directory)   // §2A.9: channels end with QEMU
+        // Launch drives (Open in Seemless, run-file §2A.10) end with QEMU too.
+        try? FileManager.default.removeItem(at: files.directory.appending(path: "launch", directoryHint: .isDirectory))
         // Keep the run directory only if something unexpected is still in it
         // (qemu.log is archived to the VM's logs directory first).
         try? FileManager.default.removeItem(at: run.qemuLog)

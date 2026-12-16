@@ -212,9 +212,27 @@ public actor AgentLink {
     /// Asks the agent to shut Windows down (or restart / sign out). True
     /// once the agent acknowledged; false when no agent with the system
     /// family answered within `timeout`.
+    /// Asks Windows to shut down over an open client (`system.v1`).
+    public static func requestShutdown(over client: AgentClient, mode: Seemless_V1_Shutdown.Mode = .shutdown,
+                                       timeout: Duration = .seconds(3)) async -> Bool {
+        guard await client.negotiated?.capabilities.contains(AgentHandshake.Capability.system) == true else { return false }
+        var request = Seemless_V1_Shutdown()
+        request.mode = mode
+        guard let reply = try? await client.request(.shutdown(request), timeout: timeout), case .ack = reply.body else { return false }
+        return true
+    }
+
     public static func requestShutdown(socket: URL, mode: Seemless_V1_Shutdown.Mode = .shutdown,
                                        timeout: Duration = .seconds(3)) async -> Bool {
         guard FileManager.default.fileExists(atPath: socket.path(percentEncoded: false)) else { return false }
+        // The agent channel takes one client: while Zen or the runner holds
+        // it, a new connection gets no Hello. Ask over theirs (owner's
+        // 'Windows 11', 2026-12-15: quit fell back to the power button, the
+        // 30 s ran out mid-shutdown, and the next boot stopped in the
+        // firmware).
+        if let held = await AgentPresence.shared.holder(socket: socket) {
+            if await requestShutdown(over: held.client, mode: mode, timeout: timeout) { return true }
+        }
         var options = AgentClient.Options(capabilities: [AgentHandshake.Capability.core, AgentHandshake.Capability.system])
         options.helloTimeout = timeout
         guard let client = try? await AgentClient.connect(socket: socket, options: options, connectTimeout: .seconds(1)) else { return false }

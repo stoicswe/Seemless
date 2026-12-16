@@ -96,4 +96,13 @@ import Testing
         let bad = AppLaunchArguments.parse(["--capture-after", "500"])
         #expect(bad.captureAfter == 8 && bad.problems.count == 1)
     }
+
+    @Test func quitAfterLaunchArgument() {
+        #expect(AppLaunchArguments.parse(["--runner-broker", "--quit-after", "75"]).quitAfter == 75)
+        #expect(AppLaunchArguments.parse([]).quitAfter == nil)
+        for bad in ["0", "5000", "soon"] {
+            let a = AppLaunchArguments.parse(["--quit-after", bad])
+            #expect(a.quitAfter == nil && a.problems.count == 1, "\(bad)")
+        }
+    }
 }

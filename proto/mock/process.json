@@ -1,6 +1,6 @@
 {
   "build": "seemless-mock-agent process",
-  "capabilities": ["core.v1", "apps.v1", "process.v1"],
+  "capabilities": ["core.v1", "apps.v1", "process.v1", "gamedisk.v1"],
   "replies": {
     "listApps": {"appList": {"apps": [
       {"appKey": "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "name": "Notepad", "source": "SOURCE_UWP"},
@@ -17,6 +17,7 @@
     "C:\\Tests\\denied.exe": {"refuse": "denied"},
     "E:\\fwsteam.exe": {"exitCode": 5, "stdout": "installed\r\n"},
     "E:\\_CON.exe": {"exitCode": 0},
+    "C:\\Games\\Test\\Game.exe": {"exitCode": 9, "stdout": "played\r\n"},
     "C:\\Tests\\lost.exe": {"untilTerminated": true, "disconnectAfterMs": 300},
     "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App": {"untilTerminated": true}
   }

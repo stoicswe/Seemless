@@ -10,7 +10,7 @@ struct SeemlessCtl: AsyncParsableCommand {
         abstract: "Headless control of the Seemless Windows runtime.",
         version: Seemless.version,
         subcommands: [VMCommand.self, ImageCommand.self, DiskCommand.self, StackCommand.self, AgentCommand.self, ToolsCommand.self,
-                      MockAgentCommand.self, ScreenshotCommand.self, DisplayCommand.self, BenchCommand.self, DriversCommand.self, ZenCommand.self, DeveloperCommand.self, FineWineCommand.self, Paths.self]
+                      MockAgentCommand.self, ScreenshotCommand.self, DisplayCommand.self, BenchCommand.self, DriversCommand.self, ZenCommand.self, DeveloperCommand.self, FineWineCommand.self, GameDiskCommand.self, Paths.self]
     )
 }
 
@@ -362,6 +362,7 @@ struct AgentCommand: AsyncParsableCommand {
                     switch c {
                     case .post(let v): print("post \(Self.line(v))")
                     case .withdraw(let id): print("withdraw \(id)")
+                    case .dismissInGuest(let id): print("dismiss \(id) (AutoPlay for a Seemless drive; the app dismisses these)")
                     }
                 }
                 if center.rejected > rejected { print("refused by host validation (\(center.rejected) so far)") }
@@ -670,10 +671,21 @@ struct ToolsCommand: AsyncParsableCommand {
             print("setup:     \(tools.canInstallWithoutAgent ? "can install into a VM without an agent (`tools install`)" : "\(GuestTools.setupName) or install.cmd missing: rebuild with guest/tools/build.sh")")
             if let r = ToolsInstallRecord.load(vm.files) {
                 print("record:    agent \(r.agentVersion ?? "never seen"); automatic install \(r.autoAttempt ?? "never"); last \(r.lastResult ?? "none") (\(r.updated.formatted()))")
+                if let e = r.lastError { print("error:     \(e)") }
+                if let n = r.updateFailures, let t = r.updateTarget, let next = r.nextUpdateAttempt {
+                    print("retry:     automatic update to \(t) failed \(n)× in a row; next try after \(next.formatted(date: .omitted, time: .standard))")
+                }
             }
             guard VMRemote.attach(vm.files) != nil else { print("installed: (VM '\(vm.name)' is not running)"); return }
             let installed = try await VMManager(layout: vm.layout, stack: try vm.stack()).installedToolsVersion(vm.name)
-            print("installed: \(installed)\(installed == tools.version ? " (up to date)" : " (update with `seemlessctl tools update`)")")
+            let state: String
+            switch ToolsUpdatePolicy.decide(installed: installed, bundled: tools.version ?? "") {
+            case .update: state = " (older: Seemless updates it by itself, or `seemlessctl tools update`)"
+            case .upToDate: state = " (up to date)"
+            case .newerInstalled: state = " (newer than these tools: never downgraded)"
+            case .unknown: state = ""
+            }
+            print("installed: \(installed)\(state)")
         }
     }
 
@@ -888,8 +900,12 @@ struct VMCommand: AsyncParsableCommand {
                                    valueName: "part"))
         var agentLinkSkip: [AgentLinkPart] = []
 
+        @Option(help: ArgumentHelp("Guest tools folder for the automatic update (default: the app bundle's, or build/guest-tools).", valueName: "dir"))
+        var tools: String?
+
         enum AgentLinkPart: String, ExpressibleByArgument, CaseIterable {
-            case all, time, hostinfo
+            /// `tools`: no automatic tools update (docs/06 "Automatic tools updates").
+            case all, time, hostinfo, tools
         }
 
         func validate() throws {
@@ -948,7 +964,23 @@ struct VMCommand: AsyncParsableCommand {
                 }
                 linkTask = Task { await link.run() }
             }
+            // An agent older than the guest tools is updated in place, at
+            // once (docs/06 "Automatic tools updates"). `vm run` never
+            // installs into a VM without an agent: it may be installing Windows.
+            var toolsManager: VMManager?
+            if config.allows(.agent), !agentLinkSkip.contains(.all), !agentLinkSkip.contains(.tools),
+               let guestTools = tools.map({ GuestTools(root: URL(filePath: $0, directoryHint: .isDirectory)) }) ?? GuestTools.locate(),
+               guestTools.hasISO {
+                let manager = VMManager(layout: vm.layout, stack: stack)
+                var source = VMManager.ToolsSource(tools: guestTools, drivers: { nil }) { _, line in
+                    print("[\(Date().formatted(date: .omitted, time: .standard))] tools: \(line)")
+                }
+                source.installWithoutAgent = false
+                await manager.startToolsAutomation(vm.name, config: config, source: source)
+                toolsManager = manager
+            }
             await process.waitForExitIndefinitely()
+            await toolsManager?.stopToolsAutomation(vm.name)
             linkTask?.cancel()
             stopper.cancel()
             watcher.cancel()

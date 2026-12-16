@@ -69,7 +69,13 @@ pub enum Action {
 #[derive(Debug, Default)]
 struct AtlasState {
     lease: Lease,
+    /// The host holds the lease.
     on: bool,
+    /// A full-screen window is in front (WP7.1): the overlay stays down
+    /// although the lease is held.
+    game: bool,
+    /// The overlay is up (`Show` sent, no `Hide` since): `on && !game`.
+    up: bool,
     targets: Vec<Target>,
 }
 
@@ -118,10 +124,8 @@ impl Core {
         self.host = None;
         self.windows.host_gone();
         self.atlas.lease.end();
-        let mut out = Vec::new();
-        if std::mem::take(&mut self.atlas.on) {
-            out.push(Action::Atlas(capture::Command::Hide));
-        }
+        self.atlas.on = false;
+        let mut out = self.sync_atlas();
         out.extend(self.notifications.reset().map(Action::Toasts));
         let hello = self.hello();
         out.insert(0, Action::Send(self.envelope(0, Body::Hello(hello))));
@@ -136,7 +140,9 @@ impl Core {
         }
         let bodies = self.windows.refresh(desk);
         let mut out: Vec<Action> = bodies.into_iter().map(|b| Action::Send(self.envelope(0, b))).collect();
-        if self.atlas.on {
+        self.atlas.game = self.windows.game_in_front();
+        out.extend(self.sync_atlas());
+        if self.atlas.up {
             let targets = self.targets();
             if targets != self.atlas.targets {
                 self.atlas.targets = targets.clone();
@@ -146,6 +152,22 @@ impl Core {
         out
     }
 
+    /// Puts the overlay up or down to match the lease and game mode.
+    fn sync_atlas(&mut self) -> Vec<Action> {
+        let want = self.atlas.on && !self.atlas.game;
+        if want == self.atlas.up {
+            return Vec::new();
+        }
+        self.atlas.up = want;
+        if want {
+            self.atlas.targets = self.targets();
+            vec![Action::Atlas(capture::Command::Show(self.atlas.targets.clone()))]
+        } else {
+            let why = if self.atlas.on { "game in front: overlay down" } else { "overlay down" };
+            vec![Action::Atlas(capture::Command::Hide), Action::Log(why.into())]
+        }
+    }
+
     fn targets(&self) -> Vec<Target> {
         self.windows.on_screen().into_iter().map(|(id, hwnd)| Target { id, hwnd }).collect()
     }
@@ -153,7 +175,9 @@ impl Core {
     /// Time passed: takes the atlas down when the host stopped renewing it.
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
         if self.atlas.lease.expired(now) && std::mem::take(&mut self.atlas.on) {
-            return vec![Action::Log("atlas lease expired: overlay down".into()), Action::Atlas(capture::Command::Hide)];
+            let mut out = vec![Action::Log("atlas lease expired".into())];
+            out.extend(self.sync_atlas());
+            return out;
         }
         Vec::new()
     }
@@ -172,7 +196,7 @@ impl Core {
     }
 
     fn atlas_frame(&mut self, f: AtlasFrame) -> Vec<Action> {
-        if !self.tracking_windows() || (!self.atlas.on && f.shown) {
+        if !self.tracking_windows() || (!self.atlas.up && f.shown) {
             return Vec::new();
         }
         vec![Action::Send(self.envelope(0, Body::AtlasFrame(f)))]
@@ -301,9 +325,8 @@ impl Core {
                 }
                 // A new host starts without the atlas until it asks.
                 self.atlas.lease.end();
-                if std::mem::take(&mut self.atlas.on) {
-                    out.push(Action::Atlas(capture::Command::Hide));
-                }
+                self.atlas.on = false;
+                out.extend(self.sync_atlas());
                 out.push(Action::Atlas(capture::Command::Resend));
                 // ...and without notifications until it asks.
                 out.extend(self.notifications.reset().map(Action::Toasts));
@@ -345,17 +368,12 @@ impl Core {
                 let mut out = Vec::new();
                 if s.enabled {
                     self.atlas.lease.renew(now);
-                    if !self.atlas.on {
-                        self.atlas.on = true;
-                        self.atlas.targets = self.targets();
-                        out.push(Action::Atlas(capture::Command::Show(self.atlas.targets.clone())));
-                    }
+                    self.atlas.on = true;
                 } else {
                     self.atlas.lease.end();
-                    if std::mem::take(&mut self.atlas.on) {
-                        out.push(Action::Atlas(capture::Command::Hide));
-                    }
+                    self.atlas.on = false;
                 }
+                out.extend(self.sync_atlas());
                 out.push(Action::Send(self.envelope(env.seq, Body::Ack(Ack {}))));
                 out
             }
@@ -608,6 +626,56 @@ mod tests {
         let out = c.handle(Envelope { seq: 8, reply_to: 0, body: Some(Body::Hello(host)) }, &mut d);
         assert!(out.contains(&Action::Atlas(Command::Hide)));
         assert!(!c.atlas_on());
+    }
+
+    #[test]
+    fn a_fullscreen_window_in_front_takes_the_overlay_down() {
+        use capture::Command;
+        use proto::v1::SetAtlas;
+        use windows_model::RawWindow;
+        let t0 = Instant::now();
+        let mut c = Core::new("s", Rules::defaults());
+        let mut d = desk();
+        c.connected();
+        c.handle(Envelope { seq: 1, reply_to: 1, body: Some(Body::Hello(service_hello())) }, &mut d);
+        let host = handshake::hello(Role::Host, "host", &["windows.v1", "atlas.v1"]);
+        c.handle(Envelope { seq: 2, reply_to: 0, body: Some(Body::Hello(host)) }, &mut d);
+        c.windows_changed(&mut d);
+        let out = c.handle_at(Envelope { seq: 3, reply_to: 0, body: Some(Body::SetAtlas(SetAtlas { enabled: true })) }, &mut d, t0);
+        assert!(matches!(out.first(), Some(Action::Atlas(Command::Show(_)))), "{out:?}");
+
+        // A borderless game covers the display and takes the foreground.
+        let game = RawWindow {
+            hwnd: 0x9000,
+            class: "UnityWndClass".into(),
+            style: windows_model::raw::style::VISIBLE | windows_model::raw::style::POPUP,
+            pid: 4242,
+            process: r"C:\Games\Game.exe".into(),
+            rect: d.display.rect,
+            ..Default::default()
+        };
+        d.windows.insert(0, game);
+        d.fg = 0x9000;
+        let out = c.windows_changed(&mut d);
+        assert!(out.contains(&Action::Atlas(Command::Hide)), "{out:?}");
+        assert!(out.iter().any(|a| matches!(a, Action::Send(Envelope { body: Some(Body::FullscreenState(f)), .. }) if f.id != 0)), "{out:?}");
+        assert!(c.atlas_on(), "the lease is still held");
+        // The Mac switches away from Zen: the agent's sink takes the
+        // foreground (no ForegroundChanged); the game is still on top.
+        let out = c.handle_at(Envelope { seq: 10, reply_to: 0, body: Some(Body::Deactivate(proto::v1::Deactivate {})) }, &mut d, t0);
+        assert!(!out.iter().any(|a| matches!(a, Action::Atlas(Command::Show(_)))), "{out:?}");
+        let out = c.windows_changed(&mut d);
+        assert!(!out.iter().any(|a| matches!(a, Action::Atlas(Command::Show(_)))), "still down after Deactivate: {out:?}");
+        // Renewals keep it down; a shown frame from before is not forwarded.
+        let out = c.handle_at(Envelope { seq: 4, reply_to: 0, body: Some(Body::SetAtlas(SetAtlas { enabled: true })) }, &mut d, t0);
+        assert!(!out.iter().any(|a| matches!(a, Action::Atlas(_))), "{out:?}");
+        assert!(c.atlas_event(capture::Event::Frame(AtlasFrame { serial: 9, shown: true, ..Default::default() })).is_empty());
+
+        // The game goes: the overlay comes back without the host asking.
+        d.windows.retain(|w| w.hwnd != 0x9000);
+        d.fg = 0;
+        let out = c.windows_changed(&mut d);
+        assert!(out.iter().any(|a| matches!(a, Action::Atlas(Command::Show(_)))), "{out:?}");
     }
 
     #[test]

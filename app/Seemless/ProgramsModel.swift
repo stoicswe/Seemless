@@ -121,7 +121,7 @@ extension AppModel {
     private static func describe(_ error: Error) -> String {
         switch error {
         case AgentError.remote(.unsupported, _):
-            return "The guest tools are too old to list programs. Update them (VM ▸ Update Guest Tools) to 0.0.13 or later."
+            return "The guest tools in this VM are too old to list programs. Seemless updates them by itself while the VM runs; the list reloads when that’s done (see Info if it fails)."
         case AgentError.timeout, AgentError.disconnected:
             return "The guest agent isn’t answering yet. Windows may still be starting, or nobody is signed in."
         default:

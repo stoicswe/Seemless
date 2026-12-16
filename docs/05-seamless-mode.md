@@ -143,7 +143,7 @@ window:
 |------|--------|-----------|
 | 1 | Atlas (WGC) | Default |
 | 2 | Crop of scanout 0 | WGC fails for a window (some protected/DRM windows capture black; some legacy layered windows), or before the 3D driver is up. Requires the window to be unobscured in the guest, which the "window under cursor is topmost" rule below mostly ensures |
-| 3 | Direct scanout 0 | Game mode: a fullscreen/borderless-fullscreen window on display 1 |
+| 3 | Direct scanout 0 | Game mode: a fullscreen/borderless-fullscreen window on display 1. Built in WP7.1: the whole display, letterboxed into a native macOS full-screen window ("Game mode" below) |
 
 Build tier 2 first (M5a): it needs only window rectangles and exercises the
 whole bridge. Tier 1 lands in M5b.
@@ -161,7 +161,7 @@ MINIMIZEEND/MOVESIZESTART/MOVESIZEEND`) and classifies each:
 | **Owned dialog** | Visible, has an owner that is mirrored | `NSWindow` added as child window of the owner's window (stays above it) |
 | **Transient** | Menus (`#32768`), tooltips, combo dropdowns, IME candidates, drag images, `WS_EX_NOACTIVATE` popups | Non-activating borderless `NSPanel` at pop-up menu level, no shadow override, never key |
 | **Shell** | `Shell_TrayWnd`, `Progman`, `WorkerW`, Start/Search hosts, notification toasts, our own agent windows | Not mirrored. Start menu and tray get dedicated host UI (07) |
-| **Fullscreen** | Covers display 1 exactly, or exclusive fullscreen | Triggers game mode |
+| **Fullscreen** | Unowned, no caption, no thick frame, covers display 1 exactly (a system menu or minimise box is allowed: SDL2 keeps one). Exclusive fullscreen (a display-mode change) is the same window shape at the changed mode; `exclusive` says the mode differs from the registry's | Triggers game mode |
 
 Use `DWMWA_EXTENDED_FRAME_BOUNDS` for the visible rectangle (GetWindowRect
 includes invisible resize borders). Classification rules will need per-app
@@ -186,10 +186,14 @@ top-level window:
    Office's `Net UI Tool Window` and `MsoSplash`).
 3. **Style rules:**
    - `WS_EX_NOACTIVATE` → popup.
+   - **Fullscreen** (WP7.1, agent 0.0.23): an unowned window with no
+     caption and no thick frame that covers display 1 exactly is normal +
+     fullscreen (the game-mode trigger, sent as `FullscreenState`). A
+     system menu or minimise box no longer disqualifies it: SDL2's
+     fullscreen windows are `WS_POPUP | WS_MINIMIZEBOX` and never counted
+     before.
    - An unowned frameless `WS_POPUP` (no caption, frame, system menu,
-     minimise box or `WS_EX_APPWINDOW`) is one of three things:
-     - **normal + fullscreen** if it covers display 1 exactly (the game-mode
-       trigger, sent as `FullscreenState`);
+     minimise box or `WS_EX_APPWINDOW`) that isn't fullscreen is:
      - **splash** if it is its process's only window;
      - **popup** otherwise (custom menus such as Steam's).
    - `WS_EX_TOOLWINDOW`: a tool window with a caption, else a popup.
@@ -622,7 +626,20 @@ Protocol and the guest side: docs/06 "Session agent: notifications".
   click on one then does nothing (the host bundle starts without launch
   arguments and quits). Toasts of senders without an AUMID get no icon;
   system senders (AutoPlay, Windows Security) have no program icon either,
-  so they show the toast's logo or none. A console program inside Windows
+  so they show the toast's logo or none.
+- **AutoPlay for Seemless's own drives** (2026-12-15). Windows raises
+  "SLFILE (D:) — Choose what to do with removable drive." for every USB
+  disk, Seemless's launch drives (`SLRUN`, `SLFILE`) and game disks
+  (`SLGAME`) included; they piled up in the guest's notification centre.
+  The bridge recognises them (`Windows.SystemToast.AutoPlay`, title
+  `<label> (<letter>:)`, `GuestNotifications.isSeemlessDriveAutoPlay`),
+  posts nothing and dismisses them in Windows, old ones too. Other drives'
+  toasts pass. Windows 11 offers no per-volume switch that works: the
+  `CancelAutoplay\\Files` list, an `IQueryCancelAutoPlay` in the ROT
+  (HKCU and HKLM registration) and a USB disk reported fixed all still
+  raised the toast on wp42. With the VM's notifications turned off the
+  bridge doesn't watch, so the toasts stay in Windows (Zen never shows
+  them: they are not program windows). A console program inside Windows
   Terminal (PowerShell) has no window of its own: a click opens a new one.
 - **Checked** (STATUS, 2026-12-14): guest and CLI live on 'Windows 11'
   (toasts arrive within about a second, activate and dismiss work). The
@@ -673,14 +690,84 @@ Zen with WacOS after it is tested in desktop mode (roadmap WP5.8): the
 window model would have to drop WacOS's bar and Dock windows and keep its
 title bars off mirrored windows.
 
+## Game mode (WP7.1, agent 0.0.23, 2026-12-15)
+
+Owner: a full-screen Windows game shown in Zen goes full screen like a
+native macOS game, and leaves full screen when the game leaves it or quits.
+Logic: kit `ZenGameMode` and `ZenLetterbox`
+(`kit/Sources/SeemlessKit/Zen/ZenGameMode.swift`, tests in
+`ZenGameModeTests`); the app wires them in `ZenSession` and `ZenWindow`.
+
+**Trigger.** The agent reports `FullscreenState { id, exclusive }` for the
+fullscreen-class window (classification above; `id = 0` when there is
+none). When that window has been foreground for 500 ms, its Mac window
+enters game mode. A fullscreen window behind another one does not.
+
+- `exclusive` is true when the current display mode differs from the
+  registry's (`EnumDisplaySettingsW`, current vs registry size): a game
+  changed the display mode. Before 0.0.23 it was always false.
+- The agent re-sends `FullscreenState` after every snapshot and whenever
+  `exclusive` changes, so a client that connects late still hears of it.
+- Per-app hosts: the main app's relay keeps the latest foreground,
+  fullscreen and cursor state and replays it to a host that connects after
+  the snapshot (`RelayGuestState`). A host always connects after its
+  window appears, so without this the game's host never entered game mode.
+
+**Presentation (tier 3).** The game's Mac window enters native macOS full
+screen (its own Space; `fullScreenPrimary`, square corners, black
+background) and draws the whole guest display letterboxed into the screen
+with the aspect ratio kept (`ZenLetterbox.picture`). Clicks map back through
+the letterbox (`guestPoint(fromView:)`, clamped to the picture). Hover hit
+tests stop and the whole window passes input to the guest, still through
+`RealInputGate` and the `seemless-input` monitor (relative mouse is WP7.2).
+
+- **Upscaling.** When the guest picture is smaller than the letterbox in
+  screen pixels by more than 10 % (`ZenLetterbox.upscaleThreshold`), it is
+  upscaled with MetalFX's spatial scaler (perceptual) to the letterbox's
+  pixel size, then drawn 1:1; otherwise it is drawn directly (bilinear).
+  Example: an 800×600 guest on a 1512×982 pt Retina screen is upscaled to
+  2619×1964 px. Machines without MetalFX draw directly.
+- **Guest resolution.** On entry, for a borderless (not exclusive) game,
+  Seemless asks the guest for the Mac screen's size at the VM's scaling
+  (`ZenLetterbox.guestDisplaySize`), and restores the previous size on
+  leaving. It never fights a game: an exclusive game keeps its own mode; a
+  window that loses fullscreen after our resize (the game didn't follow)
+  is left within 3 s and never resized again in that run (`keepsDisplay`);
+  a guest that ignored the last size request is not asked again.
+- **The atlas overlay goes down while a game is in front** (agent 0.0.23).
+  A display-sized window doesn't fit in the atlas, so the topmost overlay
+  covered it in black: before 0.0.23 a full-screen game "never showed up"
+  (owner, 2026-12-15). The agent hides the overlay while the fullscreen
+  window is foreground or the front-most window (the Mac's `Deactivate`
+  moves the guest focus to the agent's sink without a `ForegroundChanged`),
+  leaves it out of the atlas targets, and shows the overlay again when the
+  game leaves. Zen draws scanout 0 meanwhile.
+
+**Leaving.** Game mode ends when the window closes, loses fullscreen or the
+game quits; the Mac window leaves full screen and goes back to its frame.
+Switching to another Mac app or guest window does not end it (the game
+keeps its Space). The user can leave with the usual controls (⌃⌘F, the
+green button, Window ▸ Exit Full Screen); that is respected until
+the game leaves fullscreen, and View ▸ Enter Full Screen enters again.
+During the full-screen animation no `SetWindowRect` is sent: the animation
+is a live resize, and a work-area-sized rect sent back to the game ended
+game mode at once in the first runs.
+
+**Known limits.** macOS only switches the user to the new Space when the
+host app may activate itself; a per-app host started in the background
+(by FineWine's runner, say) enters full screen on its Space without moving
+the user there. With per-app hosts, the main app's relay doesn't see a
+user leaving full screen in a host, so the guest keeps the screen-sized
+display until the game leaves fullscreen.
+
 ## Mode transitions
 
 | From → To | Trigger |
 |-----------|---------|
-| Seamless → Game | Agent reports a fullscreen-class window on display 1 that is foreground for more than 500 ms, or the user presses the game-mode shortcut |
-| Game → Seamless | That window closes, loses fullscreen, or the user presses the release shortcut |
+| Seamless → Game | Agent reports a fullscreen-class window on display 1 that is foreground for more than 500 ms (built in WP7.1, `ZenGameMode`), or the user enters full screen on that window (View ▸ Enter Full Screen, ⌃⌘F, the green button) |
+| Game → Seamless | That window closes, loses fullscreen (after a 3 s grace while a resize we asked for settles), the game quits, or the user leaves full screen with the usual macOS controls (respected until the game leaves fullscreen) |
 | Seamless ↔ Desktop | User toggle. Desktop mode shows scanout 0 in one window; the agent stops captures to save GPU |
-| Zen → Desktop | The guest closed its last app window (owner, 2026-11-24: "Closing all the running programs that have windows in Zen mode should cause the VM to show the full windows desktop view"). Open app windows went from some to none and stayed none for 1 s (an app that swaps a splash screen for its main window, or closes one window and opens the next, does not flip; 300 ms until 2026-12-13, when Run → Notepad flipped). Minimised windows still count as open. Entering Zen with no program open shows the desktop the same way (owner, 2026-12-13; `ZenLastWindowWatch.firstSnapshot`). It never fires when the agent is lost or restarts, when QMP closes, or on Exit Zen. Zen ends with no alert, closes its input connection, then the desktop window opens (the Show Display path). Logic: `ZenLastWindowWatch` and `ZenWindowModel.hasOpenAppWindows` |
+| Zen → Desktop | The guest closed its last app window (owner, 2026-11-24: "Closing all the running programs that have windows in Zen mode should cause the VM to show the full windows desktop view"). Open app windows went from some to none and stayed none for 1 s (an app that swaps a splash screen for its main window, or closes one window and opens the next, does not flip; 300 ms until 2026-12-13, when Run → Notepad flipped). Minimised windows still count as open. Entering Zen with no program open shows the desktop the same way (owner, 2026-12-13; `ZenLastWindowWatch.firstSnapshot`). It never fires when the agent is lost or restarts, when QMP closes, or on Exit Zen. **Runner work never opens the desktop window** (owner's first real Play, 2026-12-15): while FineWine's runner started the VM, entered Zen for it or runs a program in it, Zen stays on with no window (`RunnerZenHold`). Before, Zen gave way after 1 s between runner requests (`run-file` copying, `channel`, `play` mounting), the runner's next poll entered Zen again, and the desktop window flashed every ~2 s while the request waited. Show Display or Exit Zen ends the hold for Zen the runner entered; the VM stopping ends it. A desktop window that finishes opening while Zen is on or starting closes again (Zen keeps the screen and the input connection) Zen ends with no alert, closes its input connection, then the desktop window opens (the Show Display path). Logic: `ZenLastWindowWatch` and `ZenWindowModel.hasOpenAppWindows` |
 | Desktop → Zen (Zen stays on) | Owner, 2026-12-13: Zen, once entered, stays on until the user leaves it. After a Zen → Desktop handover, `ZenReturnWatcher` holds the agent channel and follows the window list. When a program window has stayed open for 500 ms (`ZenReturnWatch`; a splash that closes at once does not count), Zen comes back with that window in front. Exit Zen, Show Display and closing the desktop window turn this off. Within Zen, closing the focused program focuses the front-most remaining open Zen window, not the Seemless main window. Verified on wp42: Notepad in Zen → Alt+F4 → desktop window → Win+R, `notepad` → back in Zen with Notepad in front |
 | Any → "Agent lost" | No heartbeat for 3 s: host falls back to desktop mode with a banner, so the user is never left with no way to see Windows. **Z1 (2026-11-24):** with no desktop mode window yet, Zen ends with an alert "The Windows agent stopped responding." It also ends, silently, when QMP closes (the VM stopped) |
 

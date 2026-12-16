@@ -226,6 +226,16 @@ final class AppHostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         fileItem.submenu = file
         main.addItem(fileItem)
 
+        // Game mode (WP7.1): the usual way out of (and back into) full
+        // screen. NSWindow enables it only for a game's window and names it
+        // Enter/Exit Full Screen itself.
+        let viewItem = NSMenuItem()
+        let view = NSMenu(title: "View")
+        let full = view.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        full.keyEquivalentModifierMask = [.command, .control]
+        viewItem.submenu = view
+        main.addItem(viewItem)
+
         let windowItem = NSMenuItem()
         windowMenu.delegate = self
         windowItem.submenu = windowMenu

@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use windows_model::{Display, RawWindow, Rect, WinEvent, WindowSource};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, ScreenToClient, DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS};
 use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -218,13 +218,31 @@ unsafe extern "system" fn collect(h: HWND, out: LPARAM) -> BOOL {
     1
 }
 
+/// True when display 1's current mode differs in size from the one Windows
+/// stores for it: a program changed the mode for itself
+/// (`ChangeDisplaySettings` with `CDS_FULLSCREEN`, which DXGI's exclusive
+/// full screen also uses), and Windows puts the stored one back when the
+/// program leaves or ends (WP7.1, `FullscreenState.exclusive`).
+fn temporary_display_mode() -> bool {
+    fn mode(which: u32) -> Option<(u32, u32)> {
+        let mut m: DEVMODEW = unsafe { zeroed() };
+        m.dmSize = size_of::<DEVMODEW>() as u16;
+        let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), which, &mut m) } != 0;
+        (ok && m.dmPelsWidth > 0 && m.dmPelsHeight > 0).then_some((m.dmPelsWidth, m.dmPelsHeight))
+    }
+    match (mode(ENUM_CURRENT_SETTINGS), mode(ENUM_REGISTRY_SETTINGS)) {
+        (Some(now), Some(stored)) => now != stored,
+        _ => false,
+    }
+}
+
 impl WindowSource for Win32Desktop {
     fn display(&self) -> Display {
         let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let rect = Rect::new(0, 0, w, h);
         let mut wa: RECT = unsafe { zeroed() };
         let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut wa as *mut RECT).cast(), 0) } != 0;
-        Display { rect, work_area: if ok { rect_of(wa) } else { rect } }
+        Display { rect, work_area: if ok { rect_of(wa) } else { rect }, temporary_mode: temporary_display_mode() }
     }
 
     fn windows(&mut self) -> Vec<RawWindow> {

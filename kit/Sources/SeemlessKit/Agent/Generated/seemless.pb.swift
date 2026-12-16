@@ -898,7 +898,7 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     set {_uniqueStorage()._body = .terminateProcess(newValue)}
   }
 
-  /// Byte channels (channel.v1): 145-149. The service makes a hot-added
+  /// Byte channels (channel.v1): 145. The service makes a hot-added
   /// virtio-serial port usable by the signed-in user's programs (runner
   /// contract §2A.9; docs/06 "Service: byte channels").
   public var prepareChannel: Seemless_V1_PrepareChannel {
@@ -907,6 +907,39 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
       return Seemless_V1_PrepareChannel()
     }
     set {_uniqueStorage()._body = .prepareChannel(newValue)}
+  }
+
+  /// Game disks (gamedisk.v1, agent 0.0.21; runner contract §2A.11): 146-149.
+  public var mountGameDisk: Seemless_V1_MountGameDisk {
+    get {
+      if case .mountGameDisk(let v)? = _storage._body {return v}
+      return Seemless_V1_MountGameDisk()
+    }
+    set {_uniqueStorage()._body = .mountGameDisk(newValue)}
+  }
+
+  public var unmountGameDisk: Seemless_V1_UnmountGameDisk {
+    get {
+      if case .unmountGameDisk(let v)? = _storage._body {return v}
+      return Seemless_V1_UnmountGameDisk()
+    }
+    set {_uniqueStorage()._body = .unmountGameDisk(newValue)}
+  }
+
+  public var installDependency: Seemless_V1_InstallDependency {
+    get {
+      if case .installDependency(let v)? = _storage._body {return v}
+      return Seemless_V1_InstallDependency()
+    }
+    set {_uniqueStorage()._body = .installDependency(newValue)}
+  }
+
+  public var dependencyResult: Seemless_V1_DependencyResult {
+    get {
+      if case .dependencyResult(let v)? = _storage._body {return v}
+      return Seemless_V1_DependencyResult()
+    }
+    set {_uniqueStorage()._body = .dependencyResult(newValue)}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -980,10 +1013,15 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     case processOutput(Seemless_V1_ProcessOutput)
     case processExited(Seemless_V1_ProcessExited)
     case terminateProcess(Seemless_V1_TerminateProcess)
-    /// Byte channels (channel.v1): 145-149. The service makes a hot-added
+    /// Byte channels (channel.v1): 145. The service makes a hot-added
     /// virtio-serial port usable by the signed-in user's programs (runner
     /// contract §2A.9; docs/06 "Service: byte channels").
     case prepareChannel(Seemless_V1_PrepareChannel)
+    /// Game disks (gamedisk.v1, agent 0.0.21; runner contract §2A.11): 146-149.
+    case mountGameDisk(Seemless_V1_MountGameDisk)
+    case unmountGameDisk(Seemless_V1_UnmountGameDisk)
+    case installDependency(Seemless_V1_InstallDependency)
+    case dependencyResult(Seemless_V1_DependencyResult)
 
   }
 
@@ -2759,6 +2797,78 @@ public nonisolated struct Seemless_V1_PrepareChannel: Sendable {
   public init() {}
 }
 
+/// Host → service, after the host hot-plugged a game disk (an exFAT volume
+/// with VolumeSerialNumber `serial`). The service waits (bounded) for Windows
+/// to mount the volume, then makes `mount_at` an NTFS mount point of it and
+/// records the path; the volume's drive letter is removed. `mount_at`: an
+/// absolute folder on C: outside Windows' own folders that doesn't exist or is
+/// empty, with no reparse point on the way (docs/06 "Service: game disks").
+/// Reply: Ack, or Error (INVALID for a refused path, INTERNAL otherwise).
+public nonisolated struct Seemless_V1_MountGameDisk: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var serial: UInt32 = 0
+
+  public var mountAt: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Host → service, before the host unplugs the disk: flush and dismount the
+/// volume (forced if a program still holds files: logged), remove the mount
+/// point and its empty folder, forget the record. Ack also when the volume is
+/// already gone. Every recorded mount point is removed again at service start.
+public nonisolated struct Seemless_V1_UnmountGameDisk: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var serial: UInt32 = 0
+
+  public var mountAt: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Host → service: run one of a mounted game's dependency installers (Steam's
+/// installscript.vdf "Run Process", e.g. _CommonRedist\vcredist) as SYSTEM,
+/// hidden, and wait (bounded, 20 min). `path` must be an .exe or .msi below a
+/// game disk mount folder the service recorded; `command_line` is passed to
+/// it as is (an .msi runs as `msiexec /i "<path>" <command_line>`). Reply:
+/// DependencyResult, or Error (INVALID for a refused path, INTERNAL when it
+/// couldn't start or timed out).
+public nonisolated struct Seemless_V1_InstallDependency: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var path: String = String()
+
+  public var commandLine: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Seemless_V1_DependencyResult: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var exitCode: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 /// Lazy: formats are announced, data is fetched on paste.
 public nonisolated struct Seemless_V1_ClipboardOffer: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -2922,7 +3032,7 @@ nonisolated extension Seemless_V1_DataFormat: SwiftProtobuf._ProtoNameProviding 
 
 nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Envelope"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}reply_to\0\u{2}\u{8}hello\0\u{1}ping\0\u{1}pong\0\u{1}error\0\u{1}ack\0\u{4}\u{6}session_state\0\u{3}set_host_info\0\u{3}time_sync\0\u{1}shutdown\0\u{3}get_guest_info\0\u{3}guest_info\0\u{3}update_tools\0\u{4}\u{e}window_snapshot\0\u{3}window_added\0\u{3}window_updated\0\u{3}window_removed\0\u{3}atlas_frame\0\u{3}foreground_changed\0\u{3}pointer_focus\0\u{1}activate\0\u{1}activated\0\u{1}deactivate\0\u{3}set_window_rect\0\u{3}window_command\0\u{3}hit_test\0\u{3}hit_test_result\0\u{3}cursor_state\0\u{3}fullscreen_state\0\u{3}cursor_shape\0\u{3}set_atlas\0\u{4}\u{d}list_apps\0\u{3}app_list\0\u{3}apps_changed\0\u{3}get_icon\0\u{3}bulk_offer\0\u{1}launch\0\u{3}open_on_host\0\u{1}notification\0\u{3}tray_items\0\u{3}tray_invoke\0\u{3}run_command\0\u{3}run_command_result\0\u{3}icon_image\0\u{4}\u{12}clipboard_offer\0\u{3}clipboard_request\0\u{3}drag_enter\0\u{3}drag_move\0\u{3}drag_leave\0\u{1}drop\0\u{3}drag_start\0\u{4}\u{e}watch_notifications\0\u{3}notification_list\0\u{3}notification_removed\0\u{3}activate_notification\0\u{3}dismiss_notification\0\u{4}\u{10}launch_process\0\u{3}process_started\0\u{3}process_output\0\u{3}process_exited\0\u{3}terminate_process\0\u{3}prepare_channel\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}reply_to\0\u{2}\u{8}hello\0\u{1}ping\0\u{1}pong\0\u{1}error\0\u{1}ack\0\u{4}\u{6}session_state\0\u{3}set_host_info\0\u{3}time_sync\0\u{1}shutdown\0\u{3}get_guest_info\0\u{3}guest_info\0\u{3}update_tools\0\u{4}\u{e}window_snapshot\0\u{3}window_added\0\u{3}window_updated\0\u{3}window_removed\0\u{3}atlas_frame\0\u{3}foreground_changed\0\u{3}pointer_focus\0\u{1}activate\0\u{1}activated\0\u{1}deactivate\0\u{3}set_window_rect\0\u{3}window_command\0\u{3}hit_test\0\u{3}hit_test_result\0\u{3}cursor_state\0\u{3}fullscreen_state\0\u{3}cursor_shape\0\u{3}set_atlas\0\u{4}\u{d}list_apps\0\u{3}app_list\0\u{3}apps_changed\0\u{3}get_icon\0\u{3}bulk_offer\0\u{1}launch\0\u{3}open_on_host\0\u{1}notification\0\u{3}tray_items\0\u{3}tray_invoke\0\u{3}run_command\0\u{3}run_command_result\0\u{3}icon_image\0\u{4}\u{12}clipboard_offer\0\u{3}clipboard_request\0\u{3}drag_enter\0\u{3}drag_move\0\u{3}drag_leave\0\u{1}drop\0\u{3}drag_start\0\u{4}\u{e}watch_notifications\0\u{3}notification_list\0\u{3}notification_removed\0\u{3}activate_notification\0\u{3}dismiss_notification\0\u{4}\u{10}launch_process\0\u{3}process_started\0\u{3}process_output\0\u{3}process_exited\0\u{3}terminate_process\0\u{3}prepare_channel\0\u{3}mount_game_disk\0\u{3}unmount_game_disk\0\u{3}install_dependency\0\u{3}dependency_result\0")
 
   fileprivate class _StorageClass {
     var _seq: UInt64 = 0
@@ -3754,6 +3864,58 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
             _storage._body = .prepareChannel(v)
           }
         }()
+        case 146: try {
+          var v: Seemless_V1_MountGameDisk?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .mountGameDisk(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .mountGameDisk(v)
+          }
+        }()
+        case 147: try {
+          var v: Seemless_V1_UnmountGameDisk?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .unmountGameDisk(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .unmountGameDisk(v)
+          }
+        }()
+        case 148: try {
+          var v: Seemless_V1_InstallDependency?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .installDependency(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .installDependency(v)
+          }
+        }()
+        case 149: try {
+          var v: Seemless_V1_DependencyResult?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .dependencyResult(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .dependencyResult(v)
+          }
+        }()
         default: break
         }
       }
@@ -4016,6 +4178,22 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
       case .prepareChannel?: try {
         guard case .prepareChannel(let v)? = _storage._body else { preconditionFailure() }
         try visitor.visitSingularMessageField(value: v, fieldNumber: 145)
+      }()
+      case .mountGameDisk?: try {
+        guard case .mountGameDisk(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 146)
+      }()
+      case .unmountGameDisk?: try {
+        guard case .unmountGameDisk(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 147)
+      }()
+      case .installDependency?: try {
+        guard case .installDependency(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 148)
+      }()
+      case .dependencyResult?: try {
+        guard case .dependencyResult(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 149)
       }()
       case nil: break
       }
@@ -6599,6 +6777,141 @@ nonisolated extension Seemless_V1_PrepareChannel: SwiftProtobuf.Message, SwiftPr
 
   public static func ==(lhs: Seemless_V1_PrepareChannel, rhs: Seemless_V1_PrepareChannel) -> Bool {
     if lhs.name != rhs.name {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_MountGameDisk: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".MountGameDisk"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}serial\0\u{3}mount_at\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.serial) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.mountAt) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.serial != 0 {
+      try visitor.visitSingularUInt32Field(value: self.serial, fieldNumber: 1)
+    }
+    if !self.mountAt.isEmpty {
+      try visitor.visitSingularStringField(value: self.mountAt, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_MountGameDisk, rhs: Seemless_V1_MountGameDisk) -> Bool {
+    if lhs.serial != rhs.serial {return false}
+    if lhs.mountAt != rhs.mountAt {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_UnmountGameDisk: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".UnmountGameDisk"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}serial\0\u{3}mount_at\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.serial) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.mountAt) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.serial != 0 {
+      try visitor.visitSingularUInt32Field(value: self.serial, fieldNumber: 1)
+    }
+    if !self.mountAt.isEmpty {
+      try visitor.visitSingularStringField(value: self.mountAt, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_UnmountGameDisk, rhs: Seemless_V1_UnmountGameDisk) -> Bool {
+    if lhs.serial != rhs.serial {return false}
+    if lhs.mountAt != rhs.mountAt {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_InstallDependency: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".InstallDependency"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}path\0\u{3}command_line\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.path) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.commandLine) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.path.isEmpty {
+      try visitor.visitSingularStringField(value: self.path, fieldNumber: 1)
+    }
+    if !self.commandLine.isEmpty {
+      try visitor.visitSingularStringField(value: self.commandLine, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_InstallDependency, rhs: Seemless_V1_InstallDependency) -> Bool {
+    if lhs.path != rhs.path {return false}
+    if lhs.commandLine != rhs.commandLine {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Seemless_V1_DependencyResult: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DependencyResult"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}exit_code\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.exitCode) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.exitCode != 0 {
+      try visitor.visitSingularUInt32Field(value: self.exitCode, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_DependencyResult, rhs: Seemless_V1_DependencyResult) -> Bool {
+    if lhs.exitCode != rhs.exitCode {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

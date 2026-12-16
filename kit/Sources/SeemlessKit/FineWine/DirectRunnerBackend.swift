@@ -13,24 +13,35 @@ public actor DirectRunnerBackend: RunnerBackend {
     /// With a mock agent: each VM's channels echo (no QEMU behind them).
     private var echoHosts: [String: EchoChannelHost] = [:]
 
-    public init(layout: StorageLayout, socket: URL? = nil) {
+    /// Brings the VM's guest tools up to date over the connection this
+    /// backend holds (`VMManager.ensureToolsCurrent`); nil: no updates
+    /// (tests, a mock agent).
+    public typealias ToolsUpdater = @Sendable (_ vm: String, _ progress: @escaping @Sendable (String) -> Void) async throws -> Void
+    private let updateTools: ToolsUpdater?
+
+    public init(layout: StorageLayout, socket: URL? = nil, updateTools: ToolsUpdater? = nil) {
         self.layout = layout
         self.socketOverride = socket
+        self.updateTools = updateTools
     }
 
     public static let capabilities = [AgentHandshake.Capability.core, AgentHandshake.Capability.apps, AgentHandshake.Capability.process,
-                                      AgentHandshake.Capability.channel]
+                                      AgentHandshake.Capability.channel, AgentHandshake.Capability.gameDisk,
+                                      AgentHandshake.Capability.system]
 
     public func agent(for vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> RunnerAgent {
-        if let a = agents[vm], await a.client.negotiated != nil, await a.client.isConnected { return a }
+        if let a = agents[vm], await a.client.negotiated != nil, await a.client.isConnected {
+            progress(RunnerVMProgress.ready.text)
+            return a
+        }
         agents[vm] = nil
-        if let t = connecting[vm] { return try await t.value }
+        if let t = connecting[vm] { let a = try await t.value; progress(RunnerVMProgress.ready.text); return a }
         let socket: URL
         if let socketOverride {
             socket = socketOverride
         } else {
             guard let remote = VMRemote.attach(VMFiles(directory: layout.vm(named: vm))) else {
-                throw RunnerBrokerError(.vm, "VM '\(vm)' is not running (this broker does not start VMs; Seemless does)")
+                throw RunnerBrokerError(.vm, "\"\(vm)\" is not running (this broker does not start VMs; Seemless does)")
             }
             socket = remote.record.run.agentSocket
         }
@@ -38,14 +49,29 @@ public actor DirectRunnerBackend: RunnerBackend {
             progress("connecting to the Windows agent of '\(vm)'")
             let client: AgentClient
             do {
-                client = try await AgentClient.connect(socket: socket, options: AgentClient.Options(capabilities: Self.capabilities),
+                client = try await AgentClient.connect(socket: socket, options: AgentClient.Options(capabilities: Self.capabilities).holding(),
                                                        connectTimeout: .seconds(5))
             } catch {
                 throw RunnerBrokerError(.vm, "no Windows agent in '\(vm)': \(error)")
             }
+            // Older tools than the bundled ones: update first, over this
+            // connection, then go on (owner, 2026-12-15).
+            if let updateTools = self.updateTools, socketOverride == nil {
+                do { try await updateTools(vm, progress) } catch {
+                    await client.close()
+                    throw RunnerBrokerError(.vm, "updating the Seemless tools in '\(vm)' failed: \(error)")
+                }
+            }
+            // process.v1 comes from the session agent, which may connect a
+            // little after the service (sign-in, or right after an update).
+            let deadline = ContinuousClock.now + (self.updateTools == nil ? .zero : .seconds(60))
+            while await client.negotiated?.capabilities.contains(AgentHandshake.Capability.process) != true,
+                  await client.isConnected, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .seconds(1))
+            }
             guard let n = await client.negotiated, n.capabilities.contains(AgentHandshake.Capability.process) else {
                 await client.close()
-                throw RunnerBrokerError(.vm, "the Windows agent in '\(vm)' is too old for programs from FineWine (needs process.v1; run seemlessctl tools update)")
+                throw RunnerBrokerError(.vm, "the Windows agent in '\(vm)' can't run programs for FineWine (needs process.v1): Windows isn't signed in, or the tools couldn't be updated")
             }
             let processes = GuestProcesses(client: client)
             Task {
@@ -65,6 +91,7 @@ public actor DirectRunnerBackend: RunnerBackend {
         defer { connecting[vm] = nil }
         let a = try await task.value
         agents[vm] = a
+        progress(RunnerVMProgress.ready.text)       // §2A.12
         return a
     }
 
@@ -83,7 +110,7 @@ public actor DirectRunnerBackend: RunnerBackend {
         }
         let agent = try await self.agent(for: vm, progress: progress)
         guard let remote = VMRemote.attach(files) else {
-            throw RunnerBrokerError(.vm, "VM '\(vm)' is not running (this broker does not start VMs; Seemless does)")
+            throw RunnerBrokerError(.vm, "\"\(vm)\" is not running (this broker does not start VMs; Seemless does)")
         }
         progress("copying \(file.lastPathComponent) to \(vm)")
         let directory = files.directory.appending(path: "launch", directoryHint: .isDirectory)
@@ -121,10 +148,11 @@ public actor DirectRunnerBackend: RunnerBackend {
         if socketOverride != nil {
             let host = echoHosts[vm] ?? EchoChannelHost()
             echoHosts[vm] = host
+            progress(RunnerVMProgress.ready.text)     // the mock agent is always up
             return try await GuestChannels.open(name: name, vmDirectory: files.directory, config: config, host: host)
         }
         guard let remote = VMRemote.attach(files) else {
-            throw RunnerBrokerError(.vm, "VM '\(vm)' is not running (this broker does not start VMs; Seemless does)")
+            throw RunnerBrokerError(.vm, "\"\(vm)\" is not running (this broker does not start VMs; Seemless does)")
         }
         if let why = GuestChannels.checkName(name) { throw GuestChannels.Failure.badName(why) }
         if let why = GuestChannels.quarantineReason(config) { throw GuestChannels.Failure.quarantined(why) }
@@ -142,6 +170,33 @@ public actor DirectRunnerBackend: RunnerBackend {
         progress("making channel \(name) usable in Windows")
         try await GuestChannels.prepareInGuest(agent.client, name: name)
         return channel
+    }
+
+    public func plugGame(folder: URL, mountAt: String, vm: String, agent: RunnerAgent, deps: Bool,
+                         progress: @escaping @Sendable (String) -> Void) async throws -> GameDiskSession {
+        let files = VMFiles(directory: layout.vm(named: vm))
+        guard let data = FileManager.default.contents(atPath: files.config.path(percentEncoded: false)),
+              let config = try? JSONDecoder().decode(VMConfig.self, from: data) else {
+            throw RunnerBrokerError(.vm, "no VM named '\(vm)'")
+        }
+        if let why = GuestChannels.quarantineReason(config) { throw RunnerBrokerError(.refused, why) }
+        return try await GamePlay.plug(folder: folder, mountAt: mountAt, storage: layout.root, agent: agent, qmp: qmp(vm),
+                                       dependencies: deps ? files.directory : nil, progress: progress)
+    }
+
+    public func unplugGame(_ session: GameDiskSession, vm: String, agent: RunnerAgent?) async -> GameDiskSession.Outcome {
+        await GamePlay.unplug(session, agent: agent?.client, qmp: qmp(vm))
+    }
+
+    /// A fresh QMP connection per use; nil with a mock agent.
+    private func qmp(_ vm: String) -> GamePlay.QMP? {
+        guard socketOverride == nil else { return nil }
+        let files = VMFiles(directory: layout.vm(named: vm))
+        return { body in
+            guard let remote = VMRemote.attach(files) else { throw RunnerBrokerError(.vm, "VM '\(vm)' is not running") }
+            let q = try await remote.connect()
+            do { try await body(q); await q.close() } catch { await q.close(); throw error }
+        }
     }
 
     public func close() async {

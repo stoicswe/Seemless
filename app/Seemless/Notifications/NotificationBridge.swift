@@ -167,6 +167,13 @@ final class NotificationBridge {
             case .withdraw(let id):
                 poster.withdraw(vm: vm, id: id)
                 await withdrawFromHost(vm, id)
+            case .dismissInGuest(let id):
+                // AutoPlay for one of Seemless's own drives: gone in Windows too.
+                if let client, await client.isConnected {
+                    do { try await GuestNotifications.dismiss(client, id: id) } catch {
+                        NSLog("Seemless %@: can't dismiss AutoPlay toast %llu: %@", vm, id, String(describing: error))
+                    }
+                }
             }
         }
     }

@@ -31,6 +31,9 @@ public enum AgentHandshake {
         /// PrepareChannel: the service lets the user's programs open a
         /// hot-added byte channel port (runner contract §2A.9; agent 0.0.20).
         public static let channel = "channel.v1"
+        /// MountGameDisk, UnmountGameDisk: the service shows a game disk at a
+        /// folder and dismounts it (runner contract §2A.11; agent 0.0.21).
+        public static let gameDisk = "gamedisk.v1"
     }
 
     public struct Negotiated: Sendable, Equatable {

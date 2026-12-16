@@ -11,6 +11,7 @@ pub mod runtimes;
 pub mod sounds;
 pub mod router;
 pub mod serve;
+pub mod shutdown;
 
 #[cfg(windows)]
 pub mod win;

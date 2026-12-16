@@ -1,5 +1,6 @@
 import AppKit
 import Metal
+import MetalFX
 import QuartzCore
 import SeemlessKit
 
@@ -59,10 +60,76 @@ final class ZenWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
+    // MARK: Game mode (WP7.1, docs/05 "Game mode")
+
+    /// The window shows a full-screen game: macOS full screen, the whole
+    /// guest display letterboxed (`ZenLetterbox`), input mapped through it.
+    private(set) var gameMode = false
+    /// Zen itself is taking the window into or out of full screen, so the
+    /// delegate doesn't read it as the user's action.
+    private(set) var zenTogglingFullScreen = false
+    var isFullScreen: Bool { styleMask.contains(.fullScreen) }
+    private var radiusBeforeGame: CGFloat = 0
+    /// The user took this full-screen game out of full screen: it may go
+    /// back in (Control-Command-F) while the game stays full screen.
+    var gameCandidate = false {
+        didSet { if !gameMode, gameCandidate != oldValue { collectionBehavior = Self.behavior(fullScreen: gameCandidate) } }
+    }
+    static func behavior(fullScreen: Bool) -> NSWindow.CollectionBehavior {
+        [.managed, .participatesInCycle, fullScreen ? .fullScreenPrimary : .fullScreenNone]
+    }
+
+    /// Shows the window as a full-screen game. `goFullScreen`: Zen enters
+    /// macOS full screen itself (false when the user just did).
+    func enterGameMode(goFullScreen: Bool) {
+        if !gameMode {
+            gameMode = true
+            collectionBehavior = Self.behavior(fullScreen: true)
+            maxSize = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            if level != .normal { level = .normal }
+            if let c = contentView as? ZenRoundedContainer { radiusBeforeGame = c.radius; c.radius = 0 }
+            backgroundColor = .black
+            view.gameMode = true
+        }
+        guard goFullScreen, !isFullScreen else { return }
+        if isMiniaturized { deminiaturize(nil) }
+        if !isVisible { orderFront(nil) }
+        zenTogglingFullScreen = true
+        toggleFullScreen(nil)
+    }
+
+    /// Back to an ordinary Zen window (`geometry` re-applies the guest
+    /// frame). Leaves macOS full screen if Zen or the user hasn't already.
+    func leaveGameMode(geometry: ZenGeometry) {
+        guard gameMode else { return }
+        if isFullScreen {
+            zenTogglingFullScreen = true
+            toggleFullScreen(nil)              // `fullScreenDidEnd` finishes the job
+            return
+        }
+        finishLeavingGameMode(geometry: geometry)
+    }
+
+    /// The full-screen transition finished (either way).
+    func fullScreenDidEnd() { zenTogglingFullScreen = false }
+
+    func finishLeavingGameMode(geometry: ZenGeometry) {
+        guard gameMode, !isFullScreen else { return }
+        gameMode = false
+        view.gameMode = false
+        collectionBehavior = Self.behavior(fullScreen: gameCandidate)
+        if let c = contentView as? ZenRoundedContainer { c.radius = radiusBeforeGame }
+        backgroundColor = .clear
+        apply(info, geometry: geometry)
+    }
+
     func apply(_ info: ZenWindowInfo, geometry: ZenGeometry) {
         self.info = info
         title = info.title                     // Mission Control, Window menu, Dock
-        if !inLiveResize, !view.isDragging { followGuestFrame(geometry) }
+        // In game mode the window is the screen: the guest frame and its
+        // limits don't apply (the view draws the whole display).
+        view.guestDisplaySize = (geometry.guestWidth, geometry.guestHeight)
+        guard !gameMode, !isFullScreen else { return }
         view.contentSize = CGSize(width: CGFloat(info.rect.width) * geometry.pointsPerPixel,
                                   height: CGFloat(info.rect.height) * geometry.pointsPerPixel)
         view.textureRect = geometry.textureRect(for: info.rect)
@@ -99,6 +166,11 @@ final class ZenWindow: NSWindow {
 
 /// Rounds and clips its content to macOS window corners.
 final class ZenRoundedContainer: NSView {
+    var radius: CGFloat {
+        get { layer?.cornerRadius ?? 0 }
+        set { layer?.cornerRadius = newValue; window?.invalidateShadow() }
+    }
+
     init(radius: CGFloat) {
         super.init(frame: .zero)
         wantsLayer = true
@@ -199,6 +271,58 @@ final class ZenRenderer {
         compare = c
     }
 
+    // MARK: Game mode upscaling (owner, 2026-12-15: MetalFX when the game
+    // renders below the screen's resolution)
+
+    /// Spatial scaler and its textures for one input/output size.
+    final class Upscaler {
+        let scaler: MTLFXSpatialScaler
+        /// The frame copied here first: an IOSurface texture is shader-read
+        /// only, and MetalFX asks for its own usage.
+        let input: MTLTexture
+        let output: MTLTexture
+        init(scaler: MTLFXSpatialScaler, input: MTLTexture, output: MTLTexture) {
+            self.scaler = scaler
+            self.input = input
+            self.output = output
+        }
+    }
+    private var upscaler: (key: [Int], value: Upscaler?)?
+    /// False when this Mac has no MetalFX spatial scaling: game mode samples
+    /// directly (linear) instead.
+    lazy var metalFXAvailable = MTLFXSpatialScalerDescriptor.supportsDevice(device)
+
+    /// The scaler for `input` → `width`×`height` (created once per size).
+    func upscaler(for input: MTLTexture, width: Int, height: Int) -> Upscaler? {
+        guard metalFXAvailable else { return nil }
+        let key = [input.width, input.height, Int(input.pixelFormat.rawValue), width, height]
+        if let u = upscaler, u.key == key { return u.value }
+        let d = MTLFXSpatialScalerDescriptor()
+        d.inputWidth = input.width
+        d.inputHeight = input.height
+        d.outputWidth = width
+        d.outputHeight = height
+        d.colorTextureFormat = input.pixelFormat
+        d.outputTextureFormat = .bgra8Unorm
+        d.colorProcessingMode = .perceptual       // the guest's frames are sRGB-encoded 8-bit
+        var made: Upscaler?
+        if let scaler = d.makeSpatialScaler(device: device) {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: input.pixelFormat, width: input.width,
+                                                              height: input.height, mipmapped: false)
+            td.usage = scaler.colorTextureUsage.union(.shaderRead)
+            td.storageMode = .private
+            let od = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+            od.usage = scaler.outputTextureUsage.union(.shaderRead)
+            od.storageMode = .private
+            if let i = device.makeTexture(descriptor: td), let o = device.makeTexture(descriptor: od) {
+                made = Upscaler(scaler: scaler, input: i, output: o)
+            }
+        }
+        if made == nil { NSLog("Zen: MetalFX upscaler %dx%d → %dx%d not available: drawing directly", input.width, input.height, width, height) }
+        upscaler = (key, made)
+        return made
+    }
+
     /// The latest scanout frame as a texture (cached per IOSurface of the ring).
     func currentTexture() -> (MTLTexture, UInt64)? {
         guard let frame = display.latestFrame() else { return nil }
@@ -282,6 +406,19 @@ final class ZenCropView: NSView {
         return dark ? MTLClearColor(red: 0.125, green: 0.125, blue: 0.125, alpha: 1)
                     : MTLClearColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1)
     }
+    /// Game mode (WP7.1): the whole display, letterboxed on black, upscaled
+    /// with MetalFX when the game renders below the screen's resolution.
+    var gameMode = false {
+        didSet { if gameMode != oldValue { lastSerial = 0; shown = nil; shownRect = nil; render() } }
+    }
+    /// The guest display in pixels (the letterbox's input).
+    var guestDisplaySize: (width: Int, height: Int) = (0, 0)
+    /// The scaling last used, for diagnostics.
+    private(set) var gameScaling: ZenLetterbox.Scaling?
+    /// The letterbox for the current view size.
+    var letterbox: ZenLetterbox {
+        ZenLetterbox(guestWidth: guestDisplaySize.width, guestHeight: guestDisplaySize.height, view: bounds.size)
+    }
     /// True while macOS drags the window (started from the Windows title bar).
     private(set) var isDragging = false
     var cornerRadius: CGFloat = 0 {
@@ -358,6 +495,7 @@ final class ZenCropView: NSView {
         guard window != nil, let (texture, serial) = renderer.currentTexture(),
               let rect = currentCrop(), rect.width > 0, rect.height > 0 else { return .nothing }
         if serial == lastSerial && rect == lastCrop { return .nothing }
+        if gameMode { return .draw }           // a game changes every frame: no check pass
         if rect == lastCrop, lastSerial != 0, let shown, let pr = Self.pixelRect(rect, in: texture), pr == shownRect,
            shown.pixelFormat == texture.pixelFormat {
             return .check(texture, serial, pr)
@@ -417,6 +555,7 @@ final class ZenCropView: NSView {
         guard let window, let (texture, serial) = renderer.currentTexture() else { return false }
         guard let rect = currentCrop() else { return false }
         guard serial != lastSerial || rect != lastCrop, rect.width > 0, rect.height > 0 else { return false }
+        if gameMode { return encodeGame(texture, serial: serial, crop: rect, into: cb, window: window) }
         let fit = ZenGeometry.fit(crop: rect, content: contentSize, view: bounds.size)
         guard fit.size.width > 0, fit.size.height > 0, let drawable = metalLayer.nextDrawable() else { return false }
         lastSerial = serial
@@ -442,6 +581,57 @@ final class ZenCropView: NSView {
         enc.endEncoding()
         cb.present(drawable)
         keepShown(texture, rect, into: cb)
+        return true
+    }
+
+    /// Game mode's draw: the display into the letterbox, through MetalFX
+    /// when that upscales (`ZenLetterbox.scaling`).
+    private func encodeGame(_ texture: MTLTexture, serial: UInt64, crop rect: Crop, into cb: MTLCommandBuffer,
+                            window: NSWindow) -> Bool {
+        let scale = window.backingScaleFactor
+        let box = ZenLetterbox(guestWidth: texture.width, guestHeight: texture.height, view: bounds.size)
+        let picture = box.picture
+        guard picture.width > 0, picture.height > 0, let drawable = metalLayer.nextDrawable() else { return false }
+        lastSerial = serial
+        lastCrop = rect
+        framesDrawn += 1
+        var source = texture
+        let scaling = box.scaling(backingScale: scale)
+        var used = ZenLetterbox.Scaling.direct
+        if case .metalFX(let w, let h) = scaling, let up = renderer.upscaler(for: texture, width: w, height: h),
+           let blit = cb.makeBlitCommandEncoder() {
+            blit.copy(from: texture, to: up.input)
+            blit.endEncoding()
+            up.scaler.colorTexture = up.input
+            up.scaler.outputTexture = up.output
+            up.scaler.inputContentWidth = texture.width
+            up.scaler.inputContentHeight = texture.height
+            up.scaler.encode(commandBuffer: cb)
+            source = up.output
+            used = scaling
+        }
+        if gameScaling != used {
+            gameScaling = used
+            NSLog("Zen: game picture %dx%d → %.0fx%.0f px: %@", texture.width, texture.height,
+                  picture.width * scale, picture.height * scale, String(describing: used))
+        }
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = drawable.texture
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        rp.colorAttachments[0].storeAction = .store
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return false }
+        let dw = Double(drawable.texture.width), dh = Double(drawable.texture.height)
+        let x = min(Double(picture.minX * scale), dw), y = min(Double(picture.minY * scale), dh)
+        enc.setViewport(MTLViewport(originX: x, originY: y, width: min(Double(picture.width * scale), dw - x),
+                                    height: min(Double(picture.height * scale), dh - y), znear: 0, zfar: 1))
+        enc.setRenderPipelineState(renderer.pipeline)
+        enc.setFragmentTexture(source, index: 0)
+        var c = SIMD4<Float>(0, 0, 1, 1)
+        enc.setFragmentBytes(&c, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        enc.endEncoding()
+        cb.present(drawable)
         return true
     }
 
@@ -473,7 +663,7 @@ final class ZenCropView: NSView {
         // A single click-and-drag on the Windows title bar moves the Mac
         // window natively (no lag, Mac snapping and tiling); the guest window
         // stays put. Double-clicks still go to Windows, which maximises or restores.
-        if e.clickCount == 1, input?.hitArea(atMac: p, in: w) == .caption {
+        if e.clickCount == 1, !gameMode, input?.hitArea(atMac: p, in: w) == .caption {
             isDragging = true
             w.performDrag(with: e)  // returns when the drag ends
             isDragging = false

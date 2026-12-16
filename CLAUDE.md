@@ -88,7 +88,11 @@ and shows each Windows window as a native Mac window. The plan lives in
   `vm firmware reset-vars|reset-tpm`, `tools install --name <vm>` (tools CD +
   drivers into a VM with or without an agent; the app does it by itself at
   start once per tools version, docs/06 "Installing tools without an
-  agent"), `vm screendump --out x.png` (see the
+  agent"); agents older than the guest tools are updated in place by
+  themselves (app, `vm run --tools <dir>`, FineWine's runner/broker; never
+  downgraded; backoff on failure; `tools info` shows the record and error;
+  `vm run --agent-link-skip tools` turns it off; docs/06 "Automatic tools
+  updates"), `vm screendump --out x.png` (see the
   guest screen yourself), `vm run --firmware-setup|--cd-prompt`,
   `vm open <installer.exe|.msi>` (Open in Seemless; VM must be running).
 - App (WP3.0): `scripts/build-app.sh [--open]` → `build/app/Seemless.app`.
@@ -104,7 +108,8 @@ and shows each Windows window as a native Mac window. The plan lives in
   log), and checks use typed launch arguments (`AppLaunchArguments`, table
   in `docs/testing/desktop-mode.md`), e.g.
   `scripts/build-app.sh --open -- --root <dir> --open new-vm` (or
-  `open -n build/app/Seemless.app --args …`). `--root <dir>` is a throwaway
+  `open -n build/app/Seemless.app --args …`; debug builds: `--quit-after <s>`
+  quits as ⌘Q does and answers the quit alert). `--root <dir>` is a throwaway
   root; `--open new-vm` (`new-vm-automatic`, `new-vm-about`) opens the New VM
   sheet for screenshots. `scripts/check.sh` fails on any environment read in
   `app/` or `SEEMLESS_*` read in `kit/`. Screenshot its window with
@@ -169,12 +174,23 @@ and shows each Windows window as a native Mac window. The plan lives in
   `swift test --package-path kit --filter FineWineRunnerContractTests`
   (fixtures in `kit/Tests/SeemlessKitTests/Fixtures/finewine-runner-v1/`;
   mock agent script `proto/mock/process.json`).
+  `run-file` (WP6.9d, §2A.10): the Mac file goes on a read-only USB drive
+  labelled `SLFILE` (never `SLRUN`) and runs unelevated like `launch`.
   Byte channels (WP6.9c, §2A.9, agent 0.0.20): runner `channel --prefix
   --target --name <[a-z0-9-]>` hot-adds port `app.seemless.chan.<name>`
   (QMP, kit `GuestChannels`), socket in `/tmp/seemless-<uid>/chan/`, at
   most 4 per VM, gone when QEMU stops; the service's `PrepareChannel` lets
   unelevated programs open it (call it before every use: a Windows restart
   resets the ACL). Tests: `--filter GuestChannels`.
+  `play` (WP6.9e, §2A.11, agent 0.0.21): `--folder <Mac game folder>
+  --mount-at 'C:\…\<appid>' --path '{game}\x.exe'`; the folder is an exFAT
+  disk (`kit/Sources/SeemlessKit/GameDisk/`) mounted at that folder, writes
+  applied after a clean unmount or kept pending (`seemlessctl game-disk
+  pending|apply|discard [--root]`; `game-disk serve|commit` for
+  experiments); `--deps auto` (default) installs the game's Steam
+  `installscript.vdf` redistributables via the service, recorded in
+  `vms/<name>/game-dependencies.json`. Tests: `--filter
+  "ExFATVolume|GameDiskCommit|GamePlayRule|GameDependency"`.
 - Real peripherals only (owner, non-optional; `docs/spikes/real-input-only.md`):
   guest input passes kit `RealInputGate` (HID-system events from real
   devices; no posted CGEvents, no virtual HID, no machine-regular clicking)
@@ -273,6 +289,13 @@ and shows each Windows window as a native Mac window. The plan lives in
   QMP, reads results after power-off) or `--target host [--library <dylib>]` (no VM).
   `bench compare before.json after.json` (exit 1 if worse), `bench show x.json`.
   Baselines in `docs/bench/`.
+- Game mode (WP7.1, docs/05 "Game mode"; kit `ZenGameMode`, tests `--filter
+  "ZenGameMode|RelayGuestState"`): a fullscreen-class guest window in front
+  for 500 ms puts its Zen window in native full screen (letterbox, MetalFX).
+  Test program: `guest/tools/fullscreentest/build.sh` →
+  `build/guest-tests/fullscreentest.exe borderless|sdl|exclusive WxH
+  [--seconds N] [--windowed-after N] [--no-follow]`; results in
+  `docs/testing/seamless.md` "Game mode".
 - Zen bench (`docs/testing/zen-bench.md`): `guest/tools/zenbench/build.sh`, then, with
   the VM running exported and Seemless quit, `seemlessctl bench zen --root <r> --name <vm>
   [--scenarios 1,2,4,4:1] [--app <Seemless.app>] --out x.json`. It starts the app with

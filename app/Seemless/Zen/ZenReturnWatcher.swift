@@ -29,7 +29,7 @@ final class ZenReturnWatcher {
         let agent = try await AgentClient.connect(
             socket: agentSocket,
             options: AgentClient.Options(capabilities: [AgentHandshake.Capability.core, AgentHandshake.Capability.windows,
-                                                        AgentHandshake.Capability.notifications]),
+                                                        AgentHandshake.Capability.notifications]).holding(),
             connectTimeout: .seconds(3))
         return ZenReturnWatcher(vm: vm, agent: agent)
     }

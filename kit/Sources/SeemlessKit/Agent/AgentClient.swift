@@ -54,6 +54,17 @@ public actor AgentClient {
         public var requestTimeout: Duration
         public var heartbeatInterval: Duration
         public var missedPings: Int
+        /// This connection stays open (Zen, the runner): while it does, it
+        /// is the one client of the agent channel, and tools updates go
+        /// over it (`AgentPresence.holder`).
+        public var holdsChannel = false
+
+        /// These options with `holdsChannel` set.
+        public func holding() -> Options {
+            var o = self
+            o.holdsChannel = true
+            return o
+        }
 
         public init(build: String = "seemless-host \(Seemless.version)",
                     capabilities: [String] = [AgentHandshake.Capability.core],
@@ -96,7 +107,17 @@ public actor AgentClient {
     public nonisolated let states: AsyncStream<State>
     private let stateSink: AsyncStream<State>.Continuation
 
-    private init(fd: Int32, options: Options) {
+    /// The socket this client connected to (`AgentPresence` keys by it).
+    public nonisolated let socketPath: String
+    /// While set and in the future, missed pongs do not make the client
+    /// `.unresponsive`: the guest agent is restarting on purpose (a tools
+    /// update) and will send a fresh Hello (`expectRestart`).
+    private var restartExpectedUntil: ContinuousClock.Instant?
+    /// Fresh Hellos (`peerRestarted`) seen on this connection.
+    public private(set) var restarts = 0
+
+    private init(fd: Int32, options: Options, socketPath: String = "") {
+        self.socketPath = socketPath
         self.fd = fd
         self.handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         self.options = options
@@ -110,13 +131,14 @@ public actor AgentClient {
     public static func connect(socket: URL, options: Options = Options(),
                                connectTimeout: Duration = .seconds(10)) async throws -> AgentClient {
         let fd = try await UnixSocket.connect(path: socket.path(percentEncoded: false), timeout: connectTimeout)
-        let client = AgentClient(fd: fd, options: options)
+        let client = AgentClient(fd: fd, options: options, socketPath: socket.standardizedFileURL.path(percentEncoded: false))
         do {
             try await client.start()
         } catch {
             await client.close()
             throw error
         }
+        if let n = await client.negotiated { await AgentPresence.shared.saw(client, build: n.peerBuild, holds: options.holdsChannel) }
         return client
     }
 
@@ -136,6 +158,17 @@ public actor AgentClient {
     }
 
     public var isConnected: Bool { closedReason == nil }
+
+    /// The guest agent is about to restart on purpose (a tools update): for
+    /// up to `within`, or until its fresh Hello, missed pongs are not
+    /// reported as `.unresponsive`, so a Zen session survives the restart.
+    /// After the fresh Hello of an expected restart, missed pongs stay
+    /// excused this long (not past the original deadline).
+    public static let restartTail: Duration = .seconds(15)
+
+    public func expectRestart(within: Duration) {
+        restartExpectedUntil = .now + within
+    }
 
     // MARK: Sending
 
@@ -321,7 +354,14 @@ public actor AgentClient {
             pending.removeAll()
             outstandingPing = nil
             missed = 0
+            // A tools update can bring the agent back in steps (the service,
+            // then the session agent; owner's 0.0.20 → 0.0.21 update,
+            // 2026-12-15): a short tail of the expectation stays.
+            if let until = restartExpectedUntil { restartExpectedUntil = min(until, .now + Self.restartTail) }
+            restarts += 1
             stateSink.yield(.peerRestarted(result))
+            let build = result.peerBuild, holds = options.holdsChannel
+            Task { await AgentPresence.shared.saw(self, build: build, holds: holds) }
         }
     }
 
@@ -371,7 +411,8 @@ public actor AgentClient {
         guard closedReason == nil else { return false }
         if outstandingPing != nil {
             missed += 1
-            if missed >= options.missedPings && !unresponsive {
+            let restarting = restartExpectedUntil.map { ContinuousClock.now < $0 } ?? false
+            if missed >= options.missedPings && !unresponsive && !restarting {
                 unresponsive = true
                 stateSink.yield(.unresponsive)
             }
@@ -396,6 +437,7 @@ public actor AgentClient {
         pending.removeAll()
         stateSink.yield(.closed(reason))
         stateSink.finish()
+        Task { await AgentPresence.shared.gone(self) }
         eventSink.finish()
     }
 }

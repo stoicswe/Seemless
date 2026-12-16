@@ -427,3 +427,34 @@ middle of every listed slot, in every display frame.
 | Without the withdrawal (throwaway build) | No wrong colours either (1539 frames): this cycle moves slots only once, so the risk isn't reproduced here |
 | Acceptance again, both Zen paths | ✅ default: ~72 frames/s per window from its slot; `SEEMLESS_ZEN_HOSTS=1`: one host, two windows, display grown |
 | A Mac window between them | Not done: no screen permission, and shell scripting of TextEdit/System Events was refused. Left to the owner |
+
+## Game mode (WP7.1) — 2026-12-15, wp42 + p2 test VM, agent 0.0.23
+
+Test program: `guest/tools/fullscreentest/build.sh` →
+`build/guest-tests/fullscreentest.exe` (LLVM-MinGW). Modes: `borderless`
+(WS_POPUP covering the display), `sdl` (WS_POPUP | WS_MINIMIZEBOX, like
+SDL2), `exclusive WxH` (ChangeDisplaySettings, exit 3 if the mode is
+refused); options `--seconds N`, `--windowed-after N` (gives a caption
+and leaves fullscreen), `--no-follow` (ignores display resizes). Started
+unelevated through FineWine's runner (`run-file`) against the dev app
+(`build/app/Seemless.app`, `--root <test root>`), with `developer
+--zen-stats on`; the app's stderr carries the game-mode log lines.
+
+| Check | VM | Result |
+|-------|----|--------|
+| Borderless, single-process Zen | wp42 (basic display, 800×600, ignores resizes) | ✅ game mode 0.5 s after it came to front, `metalFX(2531×1898)` from 800×600, held 25 s, left on quit |
+| SDL style (minimise box) | wp42 | ✅ classified fullscreen (failed before 0.0.23); overlay stayed down all 25 s |
+| `--windowed-after` | wp42 | ✅ game mode ended when the window took a caption |
+| Exclusive 640×480 | wp42 | Exit 3: the basic display driver has no such mode (expected) |
+| Exclusive 1024×768 | p2 (viogpu3d) | ✅ mode changed, `exclusive true`, game mode with no resize request, host window full screen, left on quit |
+| Borderless, `--no-follow` | p2 | ✅ game mode held; p2 stays at 1280×720 and ignores size requests, so the resize-and-follow path is covered by unit tests only (`ZenGameModeTests`) |
+| Per-app hosts on | wp42 | ✅ (after `RelayGuestState`): the game's host window 1512×949 at (0,33) (full screen below the notch, CGWindowList) for the whole run, closed on quit |
+| Atlas overlay with a game in front | wp42 | ✅ down for the whole run, also after the Mac took focus (`Deactivate`); before 0.0.23 the game was covered in black |
+| User leaves with ⌃⌘F / green button | — | Not run: needs real input; left to the owner |
+
+Not seen by eye (no Screen Recording on this Mac): the letterboxed
+picture and MetalFX output, and the Space switch. CGWindowList reported
+the host window `onscreen false` with per-app hosts: the host was started
+in the background, so macOS didn't switch to its Space (cooperative
+activation). One p2 `run-file` failed with "%1 is not a valid Win32
+application (os error 193)" and passed on retry (follow-up).

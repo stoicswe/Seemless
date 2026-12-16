@@ -95,7 +95,16 @@ Not built: cancel/resume per stage, a shared folder choice, the launcher.
   suspended or stopped it starts in the background; the launcher shows cached
   apps immediately and queues the launch.
 - Closing the last Windows window does not stop the VM; the pause policy does.
-- Quitting `Seemless.app` suspends (or shuts down, per setting) the VM.
+- Quitting `Seemless.app` shuts down the VMs it started (`stopOwned`):
+  Windows is asked through the agent first, over Zen's or the runner's
+  held connection when one holds the one-client agent channel
+  (`AgentLink.requestShutdown` → `AgentPresence.holder`), then the ACPI
+  power button, and the VM is forced off after 90 s
+  (`VMManager.quitGrace`). Before 2026-12-15 quit pressed only the power
+  button and forced the VM off after 30 s: the owner's busy session was
+  cut off mid-shutdown and its next boot stopped before Windows. Quit logs
+  each VM's stop (`Seemless: quit: <vm> stopped: guestShutdown (asked
+  through the agent) after 4 s`). Suspend on quit is not built.
 
 ## Guest window presentation
 
@@ -172,7 +181,7 @@ guest). Privacy rule from 06 applies. Honour
 |---------|-----------|
 | Shared folders | virtiofs (`vhost-user-fs` is Linux-only, so this depends on the QEMU fork's built-in virtiofs/9p support on macOS: spike S7). Fallbacks: QEMU 9p + a Windows 9p client, or host SMB served from a loopback-only user-space SMB server. Guest side maps a drive letter (`Z:`) and redirects known folders optionally |
 | Default share | `~/Seemless` ↔ `Z:\`. Desktop/Documents/Downloads sharing is opt-in per folder |
-| Run a Windows installer from the Mac ("Open in Seemless", built 2026-11-23) | Finder Open With (Seemless is an *alternate* handler for .exe/.msi) or Services > "Open in Seemless" → confirm sheet with VM picker (starts or resumes the VM) → `VMManager.launch` builds a read-only FAT32 USB drive labelled `SLRUN` (installer + `seemless-launch.txt` with a one-time request id) and hot-plugs it over QMP (`blockdev-add` + `device_add usb-storage`); drives older than 2 min are unplugged on the next send and all are cleared at the next start. Guest: `image/guest/SeemlessLauncher.ps1`, a logon task for every user (elevated, registered by `firstboot.cmd`), copies the installer to %TEMP% and starts it once per id; it accepts only a plain `.exe`/`.msi` file name. VMs without the task see the drive in Explorer and can run `Enable automatic installs.cmd` from it. CLI: `seemlessctl vm open <file>`. Replaced by the agent's `Launch` + shared folders in M4/S7 |
+| Run a Windows installer from the Mac ("Open in Seemless", built 2026-11-23) | Finder Open With (Seemless is an *alternate* handler for .exe/.msi) or Services > "Open in Seemless" → confirm sheet with VM picker (starts or resumes the VM) → `VMManager.launch` builds a read-only FAT32 USB drive labelled `SLRUN` (installer + `seemless-launch.txt` with a one-time request id) and hot-plugs it over QMP (`blockdev-add` + `device_add usb-storage`); drives older than 2 min are unplugged on the next send, and their images are deleted when the VM stops. FineWine's `run-file` (runner §2A.10) uses the same drives labelled `SLFILE`, with no request file, so this task never runs them. Guest: `image/guest/SeemlessLauncher.ps1`, a logon task for every user (elevated, registered by `firstboot.cmd`), copies the installer to %TEMP% and starts it once per id; it accepts only a plain `.exe`/`.msi` file name. VMs without the task see the drive in Explorer and can run `Enable automatic installs.cmd` from it. CLI: `seemlessctl vm open <file>`. Replaced by the agent's `Launch` + shared folders in M4/S7 |
 | Open Mac file in Windows app | Stub apps declare document types (from the guest's file associations, queried by the agent). Opening a file under a shared folder → `Launch{app, files:[Z:\...]}`. Files outside any share: offer to add the folder or copy to a staging share |
 | Open Windows link in Mac browser | Optional: register a tiny guest "browser" (`SeemlessOpen.exe`) as default handler for http/https/mailto → `OpenOnHost` |
 | Drag and drop | Mac → Windows: files under shares are passed as paths; others are staged. Windows → Mac in M6 |

@@ -105,10 +105,15 @@ message Envelope {
     ProcessExited process_exited = 143;
     TerminateProcess terminate_process = 144;
 
-    // Byte channels (channel.v1): 145-149. The service makes a hot-added
+    // Byte channels (channel.v1): 145. The service makes a hot-added
     // virtio-serial port usable by the signed-in user's programs (runner
     // contract §2A.9; docs/06 "Service: byte channels").
     PrepareChannel prepare_channel = 145;
+    // Game disks (gamedisk.v1, agent 0.0.21; runner contract §2A.11): 146-149.
+    MountGameDisk mount_game_disk = 146;
+    UnmountGameDisk unmount_game_disk = 147;
+    InstallDependency install_dependency = 148;
+    DependencyResult dependency_result = 149;
   }
 }
 
@@ -780,6 +785,46 @@ message TerminateProcess {
 message PrepareChannel {
   // [a-z0-9-]{1,32}.
   string name = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Game disks (gamedisk.v1)
+
+// Host → service, after the host hot-plugged a game disk (an exFAT volume
+// with VolumeSerialNumber `serial`). The service waits (bounded) for Windows
+// to mount the volume, then makes `mount_at` an NTFS mount point of it and
+// records the path; the volume's drive letter is removed. `mount_at`: an
+// absolute folder on C: outside Windows' own folders that doesn't exist or is
+// empty, with no reparse point on the way (docs/06 "Service: game disks").
+// Reply: Ack, or Error (INVALID for a refused path, INTERNAL otherwise).
+message MountGameDisk {
+  uint32 serial = 1;
+  string mount_at = 2;
+}
+
+// Host → service, before the host unplugs the disk: flush and dismount the
+// volume (forced if a program still holds files: logged), remove the mount
+// point and its empty folder, forget the record. Ack also when the volume is
+// already gone. Every recorded mount point is removed again at service start.
+message UnmountGameDisk {
+  uint32 serial = 1;
+  string mount_at = 2;
+}
+
+// Host → service: run one of a mounted game's dependency installers (Steam's
+// installscript.vdf "Run Process", e.g. _CommonRedist\vcredist) as SYSTEM,
+// hidden, and wait (bounded, 20 min). `path` must be an .exe or .msi below a
+// game disk mount folder the service recorded; `command_line` is passed to
+// it as is (an .msi runs as `msiexec /i "<path>" <command_line>`). Reply:
+// DependencyResult, or Error (INVALID for a refused path, INTERNAL when it
+// couldn't start or timed out).
+message InstallDependency {
+  string path = 1;
+  string command_line = 2;
+}
+
+message DependencyResult {
+  uint32 exit_code = 1;
 }
 
 // ---------------------------------------------------------------------------

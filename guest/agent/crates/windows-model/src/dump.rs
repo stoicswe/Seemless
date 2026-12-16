@@ -236,7 +236,7 @@ mod tests {
             note: None,
             windows_build: None,
             captured_at: None,
-            display: Display { rect: Rect::new(0, 0, 800, 600), work_area: Rect::new(0, 0, 800, 560) },
+            display: Display { rect: Rect::new(0, 0, 800, 600), work_area: Rect::new(0, 0, 800, 560), temporary_mode: false },
             windows: vec![DumpWindow {
                 raw: RawWindow {
                     hwnd: 0x1234,

@@ -17,7 +17,9 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTSINFOEXW, WTS_SESSIONSTATE_LOCK,
 };
 use windows_sys::Win32::System::Shutdown::{
-    InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_OTHER, SHTDN_REASON_MINOR_OTHER,
+    AbortSystemShutdownW, ExitWindowsEx, InitiateShutdownW, InitiateSystemShutdownExW, EWX_FORCE, EWX_POWEROFF, EWX_REBOOT,
+    SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_OTHER, SHTDN_REASON_MINOR_OTHER, SHUTDOWN_FORCE_OTHERS,
+    SHUTDOWN_FORCE_SELF, SHUTDOWN_POWEROFF, SHUTDOWN_RESTART,
 };
 use windows_sys::Win32::System::SystemInformation::SetSystemTime;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -136,7 +138,39 @@ pub fn shutdown(mode: shutdown::Mode) -> Result<(), String> {
                     let msg = wide("Seemless: shutting down at the Mac's request");
                     let reason = SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED;
                     let reboot = i32::from(mode == shutdown::Mode::Restart);
-                    unsafe { InitiateSystemShutdownExW(null(), msg.as_ptr(), 0, 0, reboot, reason) != 0 }
+                    let ok = unsafe { InitiateSystemShutdownExW(null(), msg.as_ptr(), 0, 0, reboot, reason) != 0 };
+                    if !ok {
+                        crate::log(&format!("{} failed ({})", mode.as_str_name(), unsafe { GetLastError() }));
+                    }
+                    // Still running after the grace: a program holds it up
+                    // (crate::shutdown). Force programs closed.
+                    thread::sleep(crate::shutdown::FORCE_AFTER);
+                    crate::log(&format!(
+                        "{} still pending after {} s: forcing programs closed",
+                        mode.as_str_name(),
+                        crate::shutdown::FORCE_AFTER.as_secs()
+                    ));
+                    let restart = mode == shutdown::Mode::Restart;
+                    let got = crate::shutdown::force(|step| {
+                        use crate::shutdown::ForceStep::*;
+                        let ok = match step {
+                            Abort => unsafe { AbortSystemShutdownW(null()) != 0 },
+                            InitiateForced => unsafe { InitiateSystemShutdownExW(null(), msg.as_ptr(), 0, 1, reboot, reason) != 0 },
+                            InitiateShutdownForced => {
+                                let flags = SHUTDOWN_FORCE_OTHERS
+                                    | SHUTDOWN_FORCE_SELF
+                                    | if restart { SHUTDOWN_RESTART } else { SHUTDOWN_POWEROFF };
+                                unsafe { InitiateShutdownW(null(), msg.as_ptr(), 0, flags, reason) == 0 }
+                            }
+                            ExitWindowsForced => {
+                                let flags = EWX_FORCE | if restart { EWX_REBOOT } else { EWX_POWEROFF };
+                                unsafe { ExitWindowsEx(flags, reason) != 0 }
+                            }
+                        };
+                        crate::log(&format!("shutdown: {step:?} {}", if ok { "accepted".to_owned() } else { format!("failed ({})", unsafe { GetLastError() }) }));
+                        ok
+                    });
+                    got.is_some()
                 }
             };
             if !ok {

@@ -169,7 +169,7 @@ struct GuestChannelsTests {
         var bad = req.objectValue!
         bad["name"] = "../x"
         #expect(throws: RunnerBrokerError.self) { try RunnerWire.command(from: .object(bad)).get() }
-        #expect(RunnerContract.helloJSON(version: "1")["features"] == .array(["channel.v1"]))
+        #expect(RunnerContract.helloJSON(version: "1")["features"] == .array(["channel.v1", "play.v1"]))
     }
 }
 
@@ -273,5 +273,28 @@ struct GuestChannelsIntegrationTests {
         #expect(n("a:b|c?.exe") == "a_b_c_.exe")
         #expect(n("..exe") == "installer.exe")
         #expect(n(String(repeating: "x", count: 300) + ".exe").count == 124)
+    }
+}
+
+/// §2A.10: a run-file drive is never one the old elevated launcher would run.
+@Suite struct RunFileDriveTests {
+    @Test func runFileDriveHasItsOwnLabelAndOnlyTheFileAndMarker() async throws {
+        let dir = URL(filePath: NSTemporaryDirectory()).appending(path: "rf-\(UUID().uuidString.prefix(6))", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let exe = dir.appending(path: "con.EXE")
+        try Data("MZ".utf8).write(to: exe)
+        let r = try await GuestLaunch.makeDrive(for: exe, in: dir.appending(path: "launch"), autoRun: false)
+        #expect(r.fileName == "_con.exe")
+        let (names, label) = try await FATImage.withMounted(r.image, readOnly: true) { root in
+            let names = try FileManager.default.contentsOfDirectory(atPath: root.path(percentEncoded: false))
+                .filter { !$0.hasPrefix(".") }.sorted()
+            let label = try root.resourceValues(forKeys: [.volumeNameKey]).volumeName ?? ""
+            return (names, label)
+        }
+        #expect(label == GuestLaunch.runFileVolumeLabel)
+        #expect(label != GuestLaunch.volumeLabel)
+        #expect(names == ["_con.exe", GuestLaunch.markerName(r.id)].sorted())
+        #expect(!names.contains(GuestLaunch.requestFile))
     }
 }

@@ -1,0 +1,160 @@
+{
+  "comment": "FineWine runner contract v1, vm progress lines (docs/spikes/finewine-runner.md §2A.12, additive 2026-12-15). Each transcript: 'progress' is what Seemless reports while it gets the VM ready (in order, repeats included); 'stderr' is the exact 'seemless: vm: ' lines the runner prints for it, in order. A failing transcript has no 'seemless: vm: ready'; its last stderr line is 'final' and the runner exits 'status'. FineWine may use these to test its loading window: show it from the first vm line that is not 'ready', close it at 'ready' or at the final line. Since 2026-12-15 (later): when Windows hasn't started 60 s after the runner started the VM, Seemless shows the VM's screen ('showing the screen of'); at 3 min it restarts the VM once ('restarting'). Both are step 3, printed once each.",
+  "transcripts": [
+    {
+      "name": "cold start: Seemless and the VM not running",
+      "progress": [
+        "vm: starting Seemless",
+        "vm: starting \"Windows 11\"",
+        "vm: waiting for Windows",
+        "vm: ready"
+      ],
+      "stderr": [
+        "seemless: vm: starting Seemless",
+        "seemless: vm: starting \"Windows 11\"",
+        "seemless: vm: waiting for Windows",
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "Seemless running, VM stopped",
+      "progress": [
+        "vm: starting \"Windows 11\"",
+        "vm: waiting for Windows",
+        "vm: ready"
+      ],
+      "stderr": [
+        "seemless: vm: starting \"Windows 11\"",
+        "seemless: vm: waiting for Windows",
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "VM paused",
+      "progress": [
+        "vm: resuming \"Windows 11\"",
+        "vm: waiting for Windows",
+        "vm: ready"
+      ],
+      "stderr": [
+        "seemless: vm: resuming \"Windows 11\"",
+        "seemless: vm: waiting for Windows",
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "VM running with older Seemless Tools",
+      "progress": [
+        "vm: updating Seemless Tools 0.0.20 (75cd9cd94f06) → 0.0.21 (75cd9cd94f06)",
+        "vm: ready"
+      ],
+      "stderr": [
+        "seemless: vm: updating Seemless Tools 0.0.20 → 0.0.21",
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "cold start that also updates the tools",
+      "progress": [
+        "vm: starting \"Windows 11\"",
+        "vm: waiting for Windows",
+        "vm: updating Seemless Tools 0.0.20 → 0.0.21",
+        "vm: ready"
+      ],
+      "stderr": [
+        "seemless: vm: starting \"Windows 11\"",
+        "seemless: vm: waiting for Windows",
+        "seemless: vm: updating Seemless Tools 0.0.20 → 0.0.21",
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "Windows doesn't start: its screen is shown, then the VM restarts once",
+      "progress": [
+        "vm: starting \"Windows 11\"",
+        "vm: waiting for Windows",
+        "vm: Windows hasn't started; showing the screen of \"Windows 11\"",
+        "vm: Windows didn't start; restarting \"Windows 11\"",
+        "vm: waiting for Windows",
+        "vm: Windows hasn't started; showing the screen of \"Windows 11\"",
+        "vm: ready"
+      ],
+      "stderr": [
+        "seemless: vm: starting \"Windows 11\"",
+        "seemless: vm: waiting for Windows",
+        "seemless: vm: Windows hasn't started; showing the screen of \"Windows 11\"",
+        "seemless: vm: Windows didn't start; restarting \"Windows 11\"",
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "VM already running and ready: only ready",
+      "progress": [
+        "vm: ready"
+      ],
+      "stderr": [
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "repeats and a second ready are printed once",
+      "progress": [
+        "vm: waiting for Windows",
+        "vm: waiting for Windows",
+        "vm: ready",
+        "vm: ready",
+        "vm: waiting for Windows"
+      ],
+      "stderr": [
+        "seemless: vm: waiting for Windows",
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "VM already running in another Seemless",
+      "progress": [
+        "vm: starting \"Windows 11\""
+      ],
+      "stderr": [
+        "seemless: vm: starting \"Windows 11\""
+      ],
+      "final": "seemless: failed vm: \"Windows 11\" is already running in another Seemless or seemlessctl",
+      "status": 125
+    },
+    {
+      "name": "disk locked by another program",
+      "progress": [
+        "vm: starting \"Windows 11\""
+      ],
+      "stderr": [
+        "seemless: vm: starting \"Windows 11\""
+      ],
+      "final": "seemless: failed vm: couldn't start \"Windows 11\": its disk is in use by another program",
+      "status": 125
+    },
+    {
+      "name": "Windows never answers",
+      "progress": [
+        "vm: starting \"Windows 11\"",
+        "vm: waiting for Windows"
+      ],
+      "stderr": [
+        "seemless: vm: starting \"Windows 11\"",
+        "seemless: vm: waiting for Windows"
+      ],
+      "final": "seemless: failed vm: Windows in \"Windows 11\" didn't answer within 5 minutes",
+      "status": 125
+    },
+    {
+      "name": "Seemless can't be started",
+      "progress": [
+        "vm: starting Seemless"
+      ],
+      "stderr": [
+        "seemless: vm: starting Seemless"
+      ],
+      "final": "seemless: failed runner: Seemless did not answer within 30 s",
+      "status": 125
+    }
+  ]
+}

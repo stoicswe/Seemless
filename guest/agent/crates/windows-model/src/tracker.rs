@@ -48,18 +48,25 @@ pub struct Tracker {
     /// Back-to-front HWNDs from the last list.
     order: Vec<u64>,
     fullscreen: u64,
+    /// The display mode is a program's own (`Display::temporary_mode`).
+    exclusive: bool,
+    /// The `FullscreenState` the host has (id, exclusive); reset by a
+    /// snapshot, so a new host hears about a game already full screen.
+    reported: (u64, bool),
     icons: HashMap<u64, String>,
 }
 
 impl Tracker {
     pub fn new(rules: Rules) -> Self {
-        Self { rules, next_id: 1, known: HashMap::new(), order: Vec::new(), fullscreen: 0, icons: HashMap::new() }
+        Self { rules, next_id: 1, known: HashMap::new(), order: Vec::new(), fullscreen: 0, exclusive: false, reported: (0, false), icons: HashMap::new() }
     }
 
     /// Full state, back to front; the new baseline for [`Tracker::update`].
     /// Ids of windows already known are kept.
     pub fn snapshot(&mut self, display: &Display, windows: &[RawWindow]) -> WindowSnapshot {
         self.reconcile(display, windows);
+        // The next update sends the current FullscreenState, if any.
+        self.reported = (0, false);
         WindowSnapshot { windows: self.order.iter().map(|h| self.known[h].window.clone()).collect() }
     }
 
@@ -68,7 +75,6 @@ impl Tracker {
     /// `FullscreenState` if the fullscreen window changed (`id` 0 = none).
     pub fn update(&mut self, display: &Display, windows: &[RawWindow]) -> Vec<Body> {
         let before = self.known.clone();
-        let before_fullscreen = self.fullscreen;
         self.reconcile(display, windows);
 
         let mut out = Vec::new();
@@ -117,9 +123,10 @@ impl Tracker {
             }
         }
         out.extend(updated);
-        if self.fullscreen != before_fullscreen {
-            let id = self.known.get(&self.fullscreen).map_or(0, |k| k.id);
-            out.push(Body::FullscreenState(FullscreenState { id, exclusive: false }));
+        let now = self.fullscreen_state();
+        if now != self.reported {
+            self.reported = now;
+            out.push(Body::FullscreenState(FullscreenState { id: now.0, exclusive: now.1 }));
         }
         out
     }
@@ -159,8 +166,31 @@ impl Tracker {
             .iter()
             .filter_map(|h| self.known.get(h).map(|k| (k, *h)))
             .filter(|(k, _)| k.window.state != WindowShowState::Minimized as i32)
+            // A full-screen window is as large as the display: it never fits
+            // the atlas beside others, and game mode shows the display
+            // itself (tier 3, WP7.1).
+            .filter(|(_, h)| *h != self.fullscreen)
             .map(|(k, h)| (k.id, h))
             .collect()
+    }
+
+    /// The id of the front-most reported window that is not minimised.
+    pub fn front_id(&self) -> Option<u64> {
+        self.order
+            .iter()
+            .rev()
+            .filter_map(|h| self.known.get(h))
+            .find(|k| k.window.state != WindowShowState::Minimized as i32)
+            .map(|k| k.id)
+    }
+
+    /// The fullscreen window's id (0: none) and whether the display mode is
+    /// its own, as `FullscreenState` carries them.
+    pub fn fullscreen_state(&self) -> (u64, bool) {
+        match self.known.get(&self.fullscreen) {
+            Some(k) => (k.id, self.exclusive),
+            None => (0, false),
+        }
     }
     /// The id of the window that covers display 1, if any.
     pub fn fullscreen_id(&self) -> Option<u64> {
@@ -226,6 +256,7 @@ impl Tracker {
         }
         // The front-most fullscreen window is the game-mode candidate.
         self.fullscreen = mirrored.iter().find(|(_, m)| m.fullscreen).map_or(0, |(w, _)| w.hwnd);
+        self.exclusive = display.temporary_mode;
         self.order = owners_first(order, &known);
         self.known = known;
     }
@@ -385,7 +416,7 @@ mod tests {
     use super::*;
     use crate::raw::{Rect, style};
 
-    const D: Display = Display { rect: Rect::new(0, 0, 1920, 1080), work_area: Rect::new(0, 0, 1920, 1032) };
+    const D: Display = Display { rect: Rect::new(0, 0, 1920, 1080), work_area: Rect::new(0, 0, 1920, 1032), temporary_mode: false };
     const APP: u32 = style::VISIBLE | style::CAPTION | style::SYSMENU | style::THICKFRAME | style::MINIMIZEBOX;
 
     fn w(hwnd: u64, owner: u64, title: &str) -> RawWindow {
@@ -512,6 +543,39 @@ mod tests {
         assert_eq!(kinds(&t.update(&D, &[game])), ["add 1", "fullscreen 1"]);
         assert_eq!(t.fullscreen_id(), Some(1));
         assert_eq!(kinds(&t.update(&D, &[])), ["remove 1", "fullscreen 0"]);
+    }
+
+    #[test]
+    fn exclusive_mode_snapshot_repeat_and_atlas_targets() {
+        let mut t = Tracker::new(Rules::defaults());
+        let game = RawWindow {
+            hwnd: 0x30,
+            class: "UnityWndClass".into(),
+            style: style::VISIBLE | style::POPUP,
+            pid: 9,
+            process: r"C:\Games\Game.exe".into(),
+            rect: D.rect,
+            ..Default::default()
+        };
+        let other = w(0x10, 0, "Main");
+        t.snapshot(&D, &[game.clone(), other.clone()]);
+        // A host that connects while the game is full screen hears it after its snapshot.
+        let f = t.update(&D, &[game.clone(), other.clone()]);
+        assert!(matches!(&f[..], [Body::FullscreenState(s)] if s.id == 1 && !s.exclusive), "{f:?}");
+        assert!(t.update(&D, &[game.clone(), other.clone()]).is_empty(), "reported once");
+        // The game changes the display mode for itself (exclusive full screen).
+        let mut mode = D;
+        mode.rect = Rect::new(0, 0, 800, 600);
+        mode.temporary_mode = true;
+        let mut small = game.clone();
+        small.rect = mode.rect;
+        let f = t.update(&mode, &[small.clone(), other.clone()]);
+        assert!(f.iter().any(|b| matches!(b, Body::FullscreenState(s) if s.id == 1 && s.exclusive)), "{f:?}");
+        // The atlas never gets the full-screen window.
+        assert_eq!(t.on_screen().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [2]);
+        // Back to the stored mode, game gone.
+        let f = t.update(&D, &[other]);
+        assert!(f.iter().any(|b| matches!(b, Body::FullscreenState(s) if s.id == 0 && !s.exclusive)), "{f:?}");
     }
 
     #[test]

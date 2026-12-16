@@ -396,6 +396,20 @@ impl Windows {
         out
     }
 
+    /// A full-screen window is the foreground window: game mode in the
+    /// guest (WP7.1). The atlas overlay stays down meanwhile, so scanout 0
+    /// shows the game itself (tier 3).
+    ///
+    /// The foreground alone isn't enough: when the Mac switches away from
+    /// Zen, `Deactivate` gives the foreground to the agent's own sink window
+    /// (no `ForegroundChanged`), and the overlay came back up over the game
+    /// (wp42). A full-screen window that is still the front-most reported
+    /// window counts as in front.
+    pub fn game_in_front(&self) -> bool {
+        let (id, _) = self.tracker.fullscreen_state();
+        id != 0 && (self.foreground == Some(id) || self.tracker.front_id() == Some(id))
+    }
+
     /// `(id, hwnd)` of the reported windows on screen, back to front (the
     /// atlas's capture targets, WP5.4).
     pub fn on_screen(&self) -> Vec<(u64, u64)> {

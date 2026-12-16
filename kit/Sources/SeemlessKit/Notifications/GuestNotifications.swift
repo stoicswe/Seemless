@@ -178,6 +178,32 @@ public enum GuestNotifications {
         _ = try await client.request(.activateNotification(.with { $0.id = id }), timeout: .seconds(8))
     }
 
+    /// Volume labels of the drives Seemless plugs into a VM: launch drives
+    /// (`GuestLaunch`) and game disks (`GameDiskSession`).
+    public static let seemlessDriveLabels: Set<String> = [GuestLaunch.volumeLabel, GuestLaunch.runFileVolumeLabel, GameDiskSession.volumeLabel]
+    /// AutoPlay's sender (`AppUserModelID`).
+    public static let autoPlaySender = "Windows.SystemToast.AutoPlay"
+
+    /// True for Windows' "SLFILE (D:) — Choose what to do with removable
+    /// drive." toast: every USB disk raises one, including Seemless's own
+    /// (FineWine's `run-file` and `play`, Open in Seemless). Windows 11 has
+    /// no per-volume way to stop it that works (tested on wp42, 2026-12-15:
+    /// `CancelAutoplay\Files` and an `IQueryCancelAutoPlay` in the ROT are
+    /// both ignored), so Seemless dismisses these and posts nothing. Other
+    /// drives' toasts pass as before. Title: `<label> (<letter>:)`.
+    public static func isSeemlessDriveAutoPlay(_ n: GuestNotification) -> Bool {
+        guard n.appKey.caseInsensitiveCompare(autoPlaySender) == .orderedSame else { return false }
+        var title = Substring(n.title.trimmingCharacters(in: .whitespaces))
+        if title.hasSuffix(":)"), let open = title.lastIndex(of: "(") {
+            let inside = title[title.index(after: open)...].dropLast(2)
+            guard inside.count == 1, inside.first?.isLetter == true, inside.first?.isASCII == true else { return false }
+            title = title[..<open]
+            guard title.hasSuffix(" ") else { return false }
+            title = title.dropLast()
+        }
+        return seemlessDriveLabels.contains(String(title).uppercased())
+    }
+
     /// The user dismissed the toast on the Mac: the guest drops it too.
     public static func dismiss(_ client: AgentClient, id: UInt64) async throws {
         _ = try await client.request(.dismissNotification(.with { $0.id = id }))
@@ -210,6 +236,10 @@ public struct GuestNotificationCenter: Sendable {
     public enum Change: Sendable, Equatable {
         case post(GuestNotification)
         case withdraw(UInt64)
+        /// Windows' AutoPlay toast for one of Seemless's own drives
+        /// (`GuestNotifications.isSeemlessDriveAutoPlay`): never posted, and
+        /// dismissed in the guest so the notification centre doesn't fill up.
+        case dismissInGuest(UInt64)
     }
 
     public struct Limits: Sendable, Equatable {
@@ -262,6 +292,12 @@ public struct GuestNotificationCenter: Sendable {
         let firstLook = !baselined
         baselined = true
         for n in valid.sorted(by: { ($0.created, $0.id) < ($1.created, $1.id) }) where live[n.id] == nil {
+            // Old or new: Seemless's own drives' AutoPlay toasts go.
+            if GuestNotifications.isSeemlessDriveAutoPlay(n) {
+                remember(n.id)
+                out.append(.dismissInGuest(n.id))
+                continue
+            }
             if firstLook && now.timeIntervalSince(n.created) > limits.freshness {
                 live[n.id] = n
                 remember(n.id)
@@ -277,6 +313,10 @@ public struct GuestNotificationCenter: Sendable {
         guard let n = try? GuestNotifications.validate(raw, now: now) else { rejected += 1; return [] }
         guard live[n.id] == nil else { return [] }
         baselined = true
+        if GuestNotifications.isSeemlessDriveAutoPlay(n) {
+            remember(n.id)
+            return [.dismissInGuest(n.id)]
+        }
         return admit(n, now: now)
     }
 

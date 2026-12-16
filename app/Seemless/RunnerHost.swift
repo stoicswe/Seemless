@@ -53,16 +53,22 @@ extension AppModel {
     }
 
     /// Zen keeps going with no window while a runner launch runs in the VM
-    /// (a console program, a launcher between windows) or after the runner
-    /// started the VM (owner: the VM stays running).
+    /// (a console program, a launcher between windows), after the runner
+    /// started the VM (owner: the VM stays running) or entered Zen for it:
+    /// runner work never opens the desktop window by itself (owner,
+    /// 2026-12-15; `RunnerZenHold`).
     func runnerKeepsZen(_ vm: String) -> Bool {
-        runnerStartedVMs.contains(vm) || runnerLaunches.contains { $0.vm == vm }
+        runnerZenHold.keepsZen(vm, runnerProgramRunning: runnerLaunches.contains { $0.vm == vm })
     }
 
     /// Quit: ends runner launches gracefully (their runners report 143).
     func stopRunnerLaunches() async {
         guard let runnerBroker else { return }
-        _ = await runnerBroker.stopAll()
+        let n = await runnerBroker.stopAll()
+        NSLog("Seemless runner: quit: asked %d FineWine program(s) to end", n)
+        // play: game disks are unmounted and their writes handled first.
+        await runnerBroker.waitForPlays()
+        NSLog("Seemless runner: quit: game disks done")
         await runnerBroker.stop()
     }
 
@@ -80,43 +86,108 @@ extension AppModel {
         if !item.config.allows(.agent), developerSettings().agentSocketOverride == nil {
             throw RunnerBrokerError(.vm, "“\(vm)” is quarantined with its guest agent off")
         }
-        if let agent = runnerZenAgent(vm) { return try await checked(agent, vm: vm) }
+        if let agent = runnerZenAgent(vm) { return try await checked(agent, vm: vm, progress: progress) }
+        var startedAt: ContinuousClock.Instant?
         switch item.status.state {
         case .stopped, .crashed:
-            progress("starting \(vm)")
+            progress(RunnerVMProgress.starting(vm: vm).text)
             do {
                 try await manager.start(vm, options: LaunchOptions(display: .exported), resume: true)
             } catch {
-                throw RunnerBrokerError(.vm, "couldn’t start “\(vm)”: \(error)")
+                throw RunnerBrokerError(.vm, RunnerVMFailure.startFailed(vm: vm, error: error))
             }
-            runnerStartedVMs.insert(vm)
+            startedAt = .now
+            runnerZenHold.runnerStarted(vm)
             await refresh()
         case .paused:
-            progress("resuming \(vm)")
+            progress(RunnerVMProgress.resuming(vm: vm).text)
             do { try await manager.resume(vm) } catch {
-                throw RunnerBrokerError(.vm, "couldn’t resume “\(vm)”: \(error)")
+                throw RunnerBrokerError(.vm, "couldn't resume \(RunnerVMProgress.quoted(vm)): \(error)")
             }
         case .stopping:
             throw RunnerBrokerError(.vm, "“\(vm)” is shutting down")
         case .starting, .running:
-            break
+            // Zen needs guest input, which only the process that started the
+            // VM has: fail at once rather than after the 5-minute wait.
+            if await !manager.owns(vm), developerSettings().agentSocketOverride == nil {
+                throw RunnerBrokerError(.vm, RunnerVMFailure.startFailed(vm: vm, error: VMManager.ManagerError.notOwned(vm)))
+            }
         }
-        progress("waiting for Windows and the Seemless agent in \(vm)")
-        let deadline = ContinuousClock.now + Self.runnerZenWait
+        progress(RunnerVMProgress.waitingForWindows.text)
+        var deadline = ContinuousClock.now + Self.runnerZenWait
         var lastFailure = ""
+        var lastTry: ContinuousClock.Instant?
+        var restarted = false
+        // BootProbe: Windows' kernel not started yet (nil: not looked yet).
+        var kernelUp: Bool?
+        var lastProbe: ContinuousClock.Instant?
+        var screenShown = false
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
-            if let agent = runnerZenAgent(vm) { return try await checked(agent, vm: vm) }
-            if !isZenStarting(vm) {
+            if let t = startedAt, kernelUp != true, ContinuousClock.now - t > BootProbe.screenAfter,
+               lastProbe.map({ ContinuousClock.now - $0 >= .seconds(5) }) ?? true {
+                lastProbe = .now
+                kernelUp = await manager.kernelStarted(vm)
+            }
+            let stuck = kernelUp == false
+            // Not started well after a normal boot: something on the screen
+            // may need the user (owner, 2026-12-15: never hide that).
+            if stuck, !screenShown {
+                screenShown = true
+                NSLog("Seemless runner %@: Windows hasn't started after %d s; showing its screen", vm,
+                      Int(BootProbe.screenAfter.components.seconds))
+                progress(RunnerVMProgress.showingScreen(vm: vm).text)
+                showScreenForRunner(vm)
+            }
+            // The user is at that screen (typing a recovery key, say): no
+            // restart, and the wait goes on as long as they are.
+            if stuck, userAtScreen(vm) {
+                deadline = max(deadline, ContinuousClock.now + .seconds(60))
+            }
+            // Still before Windows long after any normal boot: restart once.
+            // Nothing of Windows runs yet, so forcing it off loses nothing.
+            if let t = startedAt, !restarted, stuck, !userAtScreen(vm), ContinuousClock.now - t > BootProbe.firmwareLimit {
+                restarted = true
+                NSLog("Seemless runner %@: Windows didn't start within %d s; restarting the VM", vm,
+                      Int(BootProbe.firmwareLimit.components.seconds))
+                progress(RunnerVMProgress.restarting(vm: vm).text)
+                closeScreenForRunner(vm)
+                _ = try? await manager.stop(vm, graceful: .zero)
+                await refresh()
+                do {
+                    try await manager.start(vm, options: LaunchOptions(display: .exported), resume: true)
+                } catch {
+                    throw RunnerBrokerError(.vm, RunnerVMFailure.startFailed(vm: vm, error: error))
+                }
+                runnerZenHold.runnerStarted(vm)
+                await refresh()
+                startedAt = .now
+                lastTry = nil
+                kernelUp = nil
+                lastProbe = nil
+                screenShown = false
+                deadline = ContinuousClock.now + Self.runnerZenWait
+                continue
+            }
+            // While the screen is shown for the user, entering Zen would
+            // close it again; Zen comes back once Windows has started.
+            if stuck { try await Task.sleep(for: .milliseconds(250)); continue }
+            // Checked often: Zen's agent is caught as soon as it is up.
+            if let agent = runnerZenAgent(vm) { return try await checked(agent, vm: vm, progress: progress) }
+            if !isZenStarting(vm), lastTry.map({ ContinuousClock.now - $0 >= .seconds(2) }) ?? true {
                 if let f = zenFailures[vm], f != lastFailure {
                     lastFailure = f
                     NSLog("Seemless runner %@: Zen not ready yet: %@", vm, f)
                 }
+                // Held before Zen starts: its first, empty window list
+                // must not give way to the desktop window.
+                runnerZenHold.runnerEnteredZen(vm)
+                lastTry = ContinuousClock.now
                 enterZen(vm, quiet: true)
             }
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: .milliseconds(250))
         }
-        throw RunnerBrokerError(.vm, "the Seemless agent in “\(vm)” didn’t answer within 5 minutes"
+        throw RunnerBrokerError(.vm, "Windows in \(RunnerVMProgress.quoted(vm)) didn't answer within 5 minutes"
                                 + (lastFailure.isEmpty ? "" : " (\(lastFailure))"))
     }
 
@@ -132,12 +203,23 @@ extension AppModel {
     /// the service answers alone and sends a fresh Hello once the session
     /// agent connects (after sign-in). Wait for it before calling the agent
     /// too old.
-    private func checked(_ agent: RunnerAgent, vm: String) async throws -> RunnerAgent {
+    private func checked(_ agent: RunnerAgent, vm: String, progress: @escaping @Sendable (String) -> Void = { _ in }) async throws -> RunnerAgent {
+        // Older tools than this app's: update first (over Zen's connection,
+        // which survives the agent's restart), then go on (owner, 2026-12-15).
+        if let manager, let target = guestTools?.version, let build = await agent.client.negotiated?.peerBuild,
+           ToolsUpdatePolicy.decide(installed: GuestTools.version(fromBuild: build), bundled: target) == .update {
+            do { try await manager.ensureToolsCurrent(vm, log: progress) } catch {
+                throw RunnerBrokerError(.vm, "updating the Seemless tools in “\(vm)” failed: \(error)")
+            }
+        }
         let deadline = ContinuousClock.now + .seconds(90)
         while true {
-            if let n = await agent.client.negotiated, n.capabilities.contains(AgentHandshake.Capability.process) { return agent }
+            if let n = await agent.client.negotiated, n.capabilities.contains(AgentHandshake.Capability.process) {
+                progress(RunnerVMProgress.ready.text)       // §2A.12
+                return agent
+            }
             guard ContinuousClock.now < deadline else {
-                throw RunnerBrokerError(.vm, "the Seemless agent in “\(vm)” can't run programs for FineWine: Windows isn't signed in, or the guest tools are older than 0.0.17")
+                throw RunnerBrokerError(.vm, "the Seemless agent in “\(vm)” can't run programs for FineWine: Windows isn't signed in, or its guest tools couldn't be updated (see the VM's Info in Seemless)")
             }
             try await Task.sleep(for: .seconds(1))
         }
@@ -190,6 +272,22 @@ extension AppModel {
         return channel
     }
 
+    /// `play` (§2A.11): the game folder as a disk in the VM, over the app's
+    /// own QMP connection.
+    func runnerPlugGame(folder: URL, mountAt: String, vm: String, agent: RunnerAgent, deps: Bool,
+                        progress: @escaping @Sendable (String) -> Void) async throws -> GameDiskSession {
+        guard let manager else { throw RunnerBrokerError(.runner, "Seemless can't find its host stack") }
+        guard let item = item(vm) else { throw RunnerBrokerError(.vm, "no VM named “\(vm)” in Seemless") }
+        if let why = GuestChannels.quarantineReason(item.config) { throw RunnerBrokerError(.refused, why) }
+        return try await GamePlay.plug(folder: folder, mountAt: mountAt, storage: manager.store.layout.root, agent: agent,
+                                       qmp: manager.qmpAccess(vm), dependencies: deps ? manager.store.files(for: vm).directory : nil,
+                                       progress: progress)
+    }
+
+    func runnerUnplugGame(_ s: GameDiskSession, vm: String, agent: RunnerAgent?) async -> GameDiskSession.Outcome {
+        await GamePlay.unplug(s, agent: agent?.client, qmp: manager?.qmpAccess(vm))
+    }
+
     /// `tool settings`: the VM's Settings sheet in the library window.
     func runnerShowSettings(vm: String) throws {
         guard item(vm) != nil else { throw RunnerBrokerError(.vm, "no VM named “\(vm)” in Seemless") }
@@ -224,5 +322,16 @@ struct AppRunnerBackend: RunnerBackend {
 
     func channel(vm: String, name: String, progress: @escaping @Sendable (String) -> Void) async throws -> GuestChannels.Channel {
         try await app().runnerChannel(vm: vm, name: name, progress: progress)
+    }
+
+    func plugGame(folder: URL, mountAt: String, vm: String, agent: RunnerAgent, deps: Bool,
+                  progress: @escaping @Sendable (String) -> Void) async throws -> GameDiskSession {
+        try await app().runnerPlugGame(folder: folder, mountAt: mountAt, vm: vm, agent: agent, deps: deps, progress: progress)
+    }
+
+    func unplugGame(_ session: GameDiskSession, vm: String, agent: RunnerAgent?) async -> GameDiskSession.Outcome {
+        // Also while Seemless quits (the model may be going away).
+        guard let model else { return await GamePlay.unplug(session, agent: agent?.client, qmp: nil) }
+        return await model.runnerUnplugGame(session, vm: vm, agent: agent)
     }
 }

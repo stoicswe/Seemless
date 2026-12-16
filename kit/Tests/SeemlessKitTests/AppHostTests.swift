@@ -340,6 +340,34 @@ private func png(width: Int, height: Int) -> Data {
     }
 }
 
+@Suite struct RelayGuestStateTests {
+    @Test func lateHostsHearOfAGameAlreadyFullScreen() {
+        let m = model([win(1, app: "game"), win(2, app: "b")])
+        var g = RelayGuestState()
+        #expect(g.replay.isEmpty)
+        g.apply(.fullscreenState(.with { $0.id = 1; $0.exclusive = true }), windows: m.windows)
+        g.apply(.foregroundChanged(.with { $0.id = 1 }), windows: m.windows)
+        g.apply(.cursorShape(.with { $0.kind = .hidden }), windows: m.windows)
+        #expect(g.replay == [.fullscreenState(.with { $0.id = 1; $0.exclusive = true }),
+                             .foregroundChanged(.with { $0.id = 1 }), .cursorShape(.with { $0.kind = .hidden })])
+        // Full screen ended: nothing to replay for it.
+        g.apply(.fullscreenState(.with { $0.id = 0 }), windows: m.windows)
+        #expect(g.fullscreen == nil)
+        // A window the relay doesn't know is never replayed.
+        g.apply(.fullscreenState(.with { $0.id = 99 }), windows: m.windows)
+        #expect(g.fullscreen == nil)
+        // The game's window closes: its state goes with it.
+        g.apply(.fullscreenState(.with { $0.id = 1 }), windows: m.windows)
+        let after = model([win(2, app: "b")])
+        g.apply(.windowRemoved(.with { $0.id = 1 }), windows: after.windows)
+        #expect(g.fullscreen == nil && g.foreground == nil)
+        // A new agent's snapshot clears it; the agent sends it again.
+        g.apply(.foregroundChanged(.with { $0.id = 2 }), windows: after.windows)
+        g.apply(.windowSnapshot(.init()), windows: after.windows)
+        #expect(g.foreground == nil)
+    }
+}
+
 // MARK: - Relays over real sockets
 
 @Suite struct ZenRelayTests {

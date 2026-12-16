@@ -54,6 +54,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSUpdateDynamicServices()
         // Started by FineWine's runner: stay in the background (WP6.9).
         if !AppLaunchArguments.current.runnerBroker { NSApp.activate() }
+        #if DEBUG
+        if let s = AppLaunchArguments.current.quitAfter {
+            NSLog("Seemless: --quit-after %.0f s", s)
+            // A run-loop timer, as an event is: terminating from a main-queue
+            // block would hold the main queue, so the @MainActor shutdown
+            // after the alert could never run.
+            Timer.scheduledTimer(withTimeInterval: s, repeats: false) { _ in NSApp.terminate(nil) }
+        }
+        #endif
     }
 
     /// Finder "Open With > Seemless" on .exe/.msi files.
@@ -96,14 +105,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: "Close Programs and Quit")
         } else {
             alert.messageText = count == 1 ? "A virtual machine is running" : "\(count) virtual machines are running"
-            alert.informativeText = "Seemless will ask Windows to shut down and force it off after 30 seconds. Unsaved work in Windows may be lost."
+            alert.informativeText = "Seemless will ask Windows to shut down and force it off after \(VMManager.quitGrace.components.seconds) seconds. Unsaved work in Windows may be lost."
                 + (launches > 0 ? " FineWine programs running in it end too." : "")
             alert.addButton(withTitle: "Shut Down and Quit")
         }
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        var answer: NSApplication.ModalResponse?
+        #if DEBUG
+        if AppLaunchArguments.current.quitAfter != nil {
+            NSLog("Seemless: quit alert answered by --quit-after: %@", alert.buttons[0].title)
+            answer = .alertFirstButtonReturn
+        }
+        #endif
+        guard (answer ?? alert.runModal()) == .alertFirstButtonReturn else { return .terminateCancel }
         Task { @MainActor in
             await model.shutDownOwned()
+            NSLog("Seemless: quit: programs and VMs stopped")
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -204,8 +221,12 @@ struct DisplayMenu: View {
             }
         }
         .disabled(session == nil)
-        Button(session?.isFullScreen == true ? "Exit Full Screen" : "Enter Full Screen") { model.toggleFullScreen() }
-            .disabled(session == nil)
+        // Also a game's Zen window in game mode (WP7.1, app hosts off).
+        let game = NSApp.keyWindow as? ZenWindow
+        let full = session?.isFullScreen == true || game?.isFullScreen == true
+        Button(full ? "Exit Full Screen" : "Enter Full Screen") { model.toggleFullScreen() }
+            .keyboardShortcut("f", modifiers: [.command, .control])
+            .disabled(session == nil && game?.gameMode != true && game?.gameCandidate != true)
         Divider()
         if let name {
             let prefs = model.displayPreferences(name)

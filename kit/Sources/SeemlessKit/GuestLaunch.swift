@@ -14,6 +14,10 @@ import Foundation
 /// guest does comes back to the Mac this way.
 public enum GuestLaunch {
     public static let volumeLabel = "SLRUN"
+    /// Label of `run-file` drives (§2A.10): not `SLRUN`, so the guest's
+    /// elevated `\Seemless\Launcher` task never looks at them, even if it
+    /// found a request file there.
+    public static let runFileVolumeLabel = "SLFILE"
     public static let requestFile = "seemless-launch.txt"
     public static let allowedExtensions: Set<String> = ["exe", "msi"]
     /// FAT32's largest file.
@@ -98,15 +102,17 @@ public enum GuestLaunch {
         let image = directory.appending(path: "\(id.prefix(8)).img")
         // Room for FAT32 structures; 64 MiB is comfortably above its minimum.
         let sizeMiB = max(64, Int(size >> 20) + 48)
-        try await FATImage.create(at: image, sizeMiB: sizeMiB, label: volumeLabel)
+        try await FATImage.create(at: image, sizeMiB: sizeMiB, label: autoRun ? volumeLabel : runFileVolumeLabel)
         do {
             try await FATImage.withMounted(image, readOnly: false) { root in
                 try FileManager.default.copyItem(at: installer, to: root.appending(path: name))
-                if autoRun {
-                    try Data("\(id)\r\n\(name)\r\n".utf8).write(to: root.appending(path: requestFile))
-                } else {
+                guard autoRun else {
+                    // run-file: the file and a marker only (no request
+                    // file, README or launcher scripts).
                     try Data("\(id)\r\n".utf8).write(to: root.appending(path: markerName(id)))
+                    return
                 }
+                try Data("\(id)\r\n\(name)\r\n".utf8).write(to: root.appending(path: requestFile))
                 try Data("""
                     Sent from the Mac with "Open in Seemless".\r
                     \r

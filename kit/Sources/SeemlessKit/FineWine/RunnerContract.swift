@@ -41,6 +41,58 @@ public enum RunnerContract {
         public var args: [String]
         public var wait: Wait
         public var result: String?
+        /// `play` (§2A.11): the game folder shown in the guest for this launch.
+        public var play: Play? = nil
+    }
+
+    /// `play`'s game disk (§2A.11, `play.v1`).
+    public struct Play: Sendable, Equatable {
+        public enum Deps: String, Sendable { case auto, none }
+        public var folder: String
+        public var mountAt: String
+        public var deps: Deps
+    }
+
+    /// `{game}` → the mount folder, `{{game}}` → a literal `{game}`.
+    public static func substituteGame(_ s: String, mountAt: String) -> String {
+        let marker = "\u{0}"
+        return s.replacingOccurrences(of: "{{game}}", with: marker)
+            .replacingOccurrences(of: "{game}", with: mountAt)
+            .replacingOccurrences(of: marker, with: "{game}")
+    }
+
+    /// `--folder`: an absolute real folder (not a link), not `/`, not the
+    /// home folder itself.
+    public static func checkGameFolder(_ p: String) -> String? {
+        guard p.hasPrefix("/") else { return "must be an absolute path" }
+        let std = URL(fileURLWithPath: p).standardizedFileURL.path(percentEncoded: false)
+        let trimmed = std.count > 1 && std.hasSuffix("/") ? String(std.dropLast()) : std
+        if trimmed == "/" || trimmed == NSHomeDirectory() { return "can't be / or the home folder" }
+        var st = stat()
+        guard lstat(trimmed, &st) == 0 else { return "no such folder" }
+        guard st.st_mode & S_IFMT == S_IFDIR else { return "must be a folder, not a link or a file" }
+        return nil
+    }
+
+    /// `--mount-at`: same rules as the guest service's (router.rs
+    /// `validate_mount_at`); nil when fine.
+    public static func checkMountAt(_ path: String) -> String? {
+        let p = path.hasSuffix("\\") ? String(path.dropLast()) : path
+        if p.utf16.count > 200 { return "longer than 200 characters" }
+        let lower = p.lowercased()
+        guard lower.hasPrefix("c:\\") else { return "must be an absolute path on C:" }
+        let parts = lower.dropFirst(3).split(separator: "\\", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2 else { return "must be at least two folders deep" }
+        for c in parts {
+            if c.isEmpty || c == "." || c == ".." || c.hasSuffix(".") || c.hasSuffix(" ") { return "bad folder name \"\(clip(c))\"" }
+            if c.unicodeScalars.contains(where: { $0.value < 0x20 || "<>:\"/|?*".unicodeScalars.contains($0) }) { return "bad character in \"\(clip(c))\"" }
+        }
+        let first = parts[0]
+        if ["windows", "programdata", "$recycle.bin", "system volume information", "recovery", "boot", "efi"].contains(first)
+            || first.hasPrefix("program files") || (first == "users" && parts.count >= 3 && parts[2] == "appdata") {
+            return "inside a Windows system folder"
+        }
+        return nil
     }
 
     public enum Command: Sendable, Equatable {
@@ -96,7 +148,7 @@ public enum RunnerContract {
         var args: [String] = []
         var force = false
         var i = 1
-        let valued: Set<String> = ["prefix", "target", "app-key", "path", "cwd", "arg", "wait", "result", "file", "tool", "icons", "root", "name"]
+        let valued: Set<String> = ["folder", "mount-at", "deps", "prefix", "target", "app-key", "path", "cwd", "arg", "wait", "result", "file", "tool", "icons", "root", "name"]
         // First pass for --result, so a later usage error can still write it.
         var resultSeen: String?
         do {
@@ -188,6 +240,23 @@ public enum RunnerContract {
             if let cwd, let why = GuestProcessRules.checkPath(cwd, requireExe: false) { throw fail("--cwd: \(why)") }
             command = .launch(Launch(prefix: p, target: t, program: program, cwd: cwd, args: try argsChecked(),
                                      wait: try wait(), result: try result()))
+        case "play":
+            allowsArgs = true
+            let p = try prefix(), t = try target(), folder = try need("folder"), mount = try need("mount-at")
+            if let why = checkGameFolder(folder) { throw fail("--folder: \(why)") }
+            if let why = checkMountAt(mount) { throw fail("--mount-at: \(why)") }
+            let m = mount.hasSuffix("\\") ? String(mount.dropLast()) : mount
+            let deps: Play.Deps
+            switch take("deps") { case nil, "auto": deps = .auto; case "none": deps = .none; default: throw fail("--deps must be auto or none") }
+            guard let rawPath = take("path") else { throw fail("play needs --path") }
+            let path = substituteGame(rawPath, mountAt: m)
+            if let why = GuestProcessRules.checkPath(path, requireExe: true) { throw fail("--path: \(why)") }
+            let cwd = take("cwd").map { substituteGame($0, mountAt: m) }
+            if let cwd, let why = GuestProcessRules.checkPath(cwd, requireExe: false) { throw fail("--cwd: \(why)") }
+            args = args.map { substituteGame($0, mountAt: m) }
+            command = .launch(Launch(prefix: p, target: t, program: .path(path), cwd: cwd, args: try argsChecked(),
+                                     wait: try wait(), result: try result(),
+                                     play: Play(folder: URL(fileURLWithPath: folder).standardizedFileURL.path(percentEncoded: false), mountAt: m, deps: deps)))
         case "run-file":
             allowsArgs = true
             let p = try prefix(), t = try target(), f = try need("file")
@@ -311,7 +380,17 @@ public enum RunnerContract {
     }
 
     /// The `--result` file (§2A.5).
-    public static func resultJSON(_ outcome: Outcome, pid: UInt32?, started: Date?, ended: Date) -> JSONValue {
+    public static func resultJSON(_ outcome: Outcome, pid: UInt32?, started: Date?, ended: Date, writes: (String, String?)? = nil) -> JSONValue {
+        var v = resultJSONBase(outcome, pid: pid, started: started, ended: ended)
+        if let writes, case .object(var o) = v {
+            o["writes"] = .string(writes.0)
+            o["writesReason"] = writes.1.map { .string(oneLine($0)) } ?? .null
+            v = .object(o)
+        }
+        return v
+    }
+
+    static func resultJSONBase(_ outcome: Outcome, pid: UInt32?, started: Date?, ended: Date) -> JSONValue {
         let status: String, code: UInt32?, failure: JSONValue, reason: JSONValue
         switch outcome {
         case .exited(let c): (status, code, failure, reason) = ("exited", c, .null, .null)
@@ -364,7 +443,7 @@ public enum RunnerContract {
     // MARK: Query outputs (§2A.4)
 
     /// Additive features this runner has (§2A.9: `hello` lists them).
-    public static let features = ["channel.v1"]
+    public static let features = ["channel.v1", "play.v1"]
 
     public static func helloJSON(version: String) -> JSONValue {
         ["protocol": .number(Double(protocolVersion)), "runner": .string(runnerName), "version": .string(version),

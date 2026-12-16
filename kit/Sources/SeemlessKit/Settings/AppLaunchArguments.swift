@@ -114,6 +114,12 @@ public struct AppLaunchArguments: Sendable, Equatable {
     /// app opens no library window and does not come forward; the runner
     /// broker (always on) serves the launch.
     public var runnerBroker = false
+    /// `--quit-after <s>` (debug builds of the app only): after that many
+    /// seconds the app quits through `NSApp.terminate` as ⌘Q does and takes
+    /// the quit alert's first button (Shut Down / Close Programs and Quit)
+    /// without showing it. For checking quit with running VMs and FineWine
+    /// programs without a click. Release builds ignore it.
+    public var quitAfter: Double?
 
     /// Unknown or invalid arguments, as messages (the app logs them).
     public var problems: [String] = []
@@ -133,7 +139,7 @@ public struct AppLaunchArguments: Sendable, Equatable {
         "root", "prefix", "image-assets", "guest-drivers", "drivers-url", "virtio-drivers-url", "screenshot-dir",
         "open", "firstrun-iso", "firstrun-profile",
         "display-type", "display-resize", "display-keys", "display-delay", "display-scale",
-        "zen-bench-out", "open-program", "capture-window", "capture-after",
+        "zen-bench-out", "open-program", "capture-window", "capture-after", "quit-after",
     ]
     static let flags: Set<String> = ["firstrun-go", "display-fullscreen", "display-log", "runner-broker"]
 
@@ -189,6 +195,9 @@ public struct AppLaunchArguments: Sendable, Equatable {
         case "capture-window":
             guard !value.isEmpty, !value.contains("\0") else { return "needs a path" }
             captureWindow = URL(filePath: value, directoryHint: .notDirectory, relativeTo: currentDirectory).standardizedFileURL
+        case "quit-after":
+            guard let d = Double(value), (1...3600).contains(d) else { return "seconds, 1–3600" }
+            quitAfter = d
         case "capture-after":
             guard let d = Double(value), (0...120).contains(d) else { return "seconds, 0–120" }
             captureAfter = d

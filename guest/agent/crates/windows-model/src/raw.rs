@@ -69,6 +69,12 @@ impl Rect {
 pub struct Display {
     pub rect: Rect,
     pub work_area: Rect,
+    /// The current display mode is not the one Windows stores for the
+    /// display: a program changed it for itself (`ChangeDisplaySettings`
+    /// with `CDS_FULLSCREEN`, DXGI exclusive full screen; WP7.1). Windows
+    /// puts the stored mode back when the program ends or leaves.
+    #[serde(default)]
+    pub temporary_mode: bool,
 }
 
 /// One top-level window, as the Win32 side reads it. Field sources:

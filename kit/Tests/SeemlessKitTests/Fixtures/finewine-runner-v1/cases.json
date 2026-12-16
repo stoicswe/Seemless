@@ -1,439 +1,618 @@
 {
- "comment": "FineWine runner contract v1 (docs/spikes/finewine-runner.md §2A). Each case runs the runner with argv (after the command, {prefix} and {result} are replaced), a poisoned environment, stdin /dev/null and the prefix as cwd. The VM agent is proto/mock/process.json. signal: send it to the runner once 'started' has been seen (a progress line or the result file's pid). Channel cases (§2A.9, channel.v1): the rig also has a VM 'Quarantined (Files off)', quarantined with its agent on and Files off; with a mock agent every channel is an echo socket. run-file cases (§2A.10): {dir} is the rig's folder with fwsteam.exe, con.EXE, helper.dll, a folder folder.exe and a symlink link.exe; with a mock agent the file runs as E:\\\\<guest name>.",
- "cases": [
-  {
-   "name": "exit code 7",
-   "argv": [
-    "launch",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--path",
-    "C:\\Windows\\System32\\cmd.exe",
-    "--arg",
-    "/c",
-    "--arg",
-    "exit 7",
-    "--result",
-    "{result}"
-   ],
-   "status": 7,
-   "final": "seemless: exit 7 (0x00000007)",
-   "result": {
-    "status": "exited",
-    "exitCode": 7,
-    "exitCodeHex": "0x00000007"
-   },
-   "stdout": "seven"
-  },
-  {
-   "name": "exit code above 255",
-   "argv": [
-    "launch",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--path",
-    "C:\\Tests\\crash.exe",
-    "--result",
-    "{result}"
-   ],
-   "status": 5,
-   "final": "seemless: exit 3221225477 (0xC0000005)",
-   "result": {
-    "status": "exited",
-    "exitCode": 3221225477,
-    "exitCodeHex": "0xC0000005"
-   }
-  },
-  {
-   "name": "stderr without a newline still ends with the final line",
-   "argv": [
-    "launch",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--path",
-    "C:\\Tests\\partial.exe",
-    "--result",
-    "{result}"
-   ],
-   "status": 1,
-   "final": "seemless: exit 1 (0x00000001)",
-   "result": {
-    "status": "exited",
-    "exitCode": 1
-   }
-  },
-  {
-   "name": "guest refused",
-   "argv": [
-    "launch",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--path",
-    "C:\\Tests\\denied.exe",
-    "--result",
-    "{result}"
-   ],
-   "status": 126,
-   "finalPrefix": "seemless: failed refused:",
-   "result": {
-    "status": "failed",
-    "failure": "refused"
-   }
-  },
-  {
-   "name": "agent lost",
-   "argv": [
-    "launch",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--path",
-    "C:\\Tests\\lost.exe",
-    "--result",
-    "{result}"
-   ],
-   "status": 125,
-   "finalPrefix": "seemless: failed vm:",
-   "result": {
-    "status": "failed",
-    "failure": "vm"
-   }
-  },
-  {
-   "name": "unknown target",
-   "argv": [
-    "launch",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "No Such VM",
-    "--path",
-    "C:\\Tests\\ok.exe",
-    "--result",
-    "{result}"
-   ],
-   "status": 125,
-   "finalPrefix": "seemless: failed vm:",
-   "result": {
-    "status": "failed",
-    "failure": "vm"
-   }
-  },
-  {
-   "name": "SIGTERM ends it gracefully",
-   "argv": [
-    "launch",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--path",
-    "C:\\Tests\\forever.exe",
-    "--result",
-    "{result}"
-   ],
-   "signal": "TERM",
-   "status": 143,
-   "final": "seemless: terminated",
-   "result": {
-    "status": "terminated"
-   }
-  },
-  {
-   "name": "graceful end forced after the grace",
-   "argv": [
-    "launch",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--path",
-    "C:\\Tests\\stubborn.exe",
-    "--result",
-    "{result}"
-   ],
-   "signal": "TERM",
-   "status": 137,
-   "final": "seemless: terminated",
-   "result": {
-    "status": "terminated"
-   }
-  },
-  {
-   "name": "relative path is a usage error",
-   "argv": [
-    "launch",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--path",
-    "ok.exe",
-    "--result",
-    "{result}"
-   ],
-   "status": 127,
-   "finalPrefix": "seemless: failed usage:",
-   "result": {
-    "status": "failed",
-    "failure": "usage"
-   }
-  },
-  {
-   "name": "= is not an option form",
-   "argv": [
-    "launch",
-    "--prefix={prefix}"
-   ],
-   "status": 127,
-   "finalPrefix": "seemless: failed usage:"
-  },
-  {
-   "name": "unknown command",
-   "argv": [
-    "frobnicate"
-   ],
-   "status": 127,
-   "finalPrefix": "seemless: failed usage:"
-  },
-  {
-   "name": "hello",
-   "argv": [
-    "hello"
-   ],
-   "status": 0,
-   "json": {
-    "protocol": 1,
-    "runner": "seemless",
-    "features": [
-     "channel.v1"
-    ]
-   }
-  },
-  {
-   "name": "targets",
-   "argv": [
-    "targets"
-   ],
-   "status": 0,
-   "jsonKeys": [
-    "targets"
-   ]
-  },
-  {
-   "name": "running with none",
-   "argv": [
-    "running",
-    "--prefix",
-    "{prefix}"
-   ],
-   "status": 0,
-   "jsonKeys": [
-    "running"
-   ]
-  },
-  {
-   "name": "channel",
-   "argv": [
-    "channel",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--name",
-    "steam"
-   ],
-   "status": 0,
-   "json": {
-    "port": "app.seemless.chan.steam"
-   },
-   "jsonKeys": [
-    "socket"
-   ]
-  },
-  {
-   "name": "channel name must be a-z 0-9 -",
-   "argv": [
-    "channel",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--name",
-    "Steam"
-   ],
-   "status": 127,
-   "finalPrefix": "seemless: failed usage:"
-  },
-  {
-   "name": "channel needs --name",
-   "argv": [
-    "channel",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11"
-   ],
-   "status": 127,
-   "finalPrefix": "seemless: failed usage:"
-  },
-  {
-   "name": "channel refused in quarantine",
-   "argv": [
-    "channel",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Quarantined (Files off)",
-    "--name",
-    "steam"
-   ],
-   "status": 126,
-   "final": "seemless: failed refused: the VM is quarantined with Files off"
-  },
-  {
-   "name": "channel to an unknown target",
-   "argv": [
-    "channel",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "No Such VM",
-    "--name",
-    "steam"
-   ],
-   "status": 125,
-   "finalPrefix": "seemless: failed vm:"
-  },
-  {
-   "name": "run-file",
-   "argv": [
-    "run-file",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--file",
-    "{dir}/fwsteam.exe",
-    "--arg",
-    "--install",
-    "--result",
-    "{result}"
-   ],
-   "status": 5,
-   "final": "seemless: exit 5 (0x00000005)",
-   "stdout": "installed",
-   "result": {
-    "status": "exited",
-    "exitCode": 5
-   }
-  },
-  {
-   "name": "run-file reserved name",
-   "argv": [
-    "run-file",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--file",
-    "{dir}/con.EXE"
-   ],
-   "status": 0,
-   "final": "seemless: exit 0 (0x00000000)"
-  },
-  {
-   "name": "run-file not a program",
-   "argv": [
-    "run-file",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--file",
-    "{dir}/helper.dll"
-   ],
-   "status": 127,
-   "finalPrefix": "seemless: failed usage:"
-  },
-  {
-   "name": "run-file folder",
-   "argv": [
-    "run-file",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--file",
-    "{dir}/folder.exe"
-   ],
-   "status": 127,
-   "finalPrefix": "seemless: failed usage:"
-  },
-  {
-   "name": "run-file symlink",
-   "argv": [
-    "run-file",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--file",
-    "{dir}/link.exe"
-   ],
-   "status": 127,
-   "finalPrefix": "seemless: failed usage:"
-  },
-  {
-   "name": "run-file missing",
-   "argv": [
-    "run-file",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--file",
-    "{dir}/nothing.exe"
-   ],
-   "status": 127,
-   "finalPrefix": "seemless: failed usage:"
-  },
-  {
-   "name": "run-file relative",
-   "argv": [
-    "run-file",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Windows 11",
-    "--file",
-    "fwsteam.exe"
-   ],
-   "status": 127,
-   "finalPrefix": "seemless: failed usage:"
-  },
-  {
-   "name": "run-file refused in quarantine",
-   "argv": [
-    "run-file",
-    "--prefix",
-    "{prefix}",
-    "--target",
-    "Quarantined (Files off)",
-    "--file",
-    "{dir}/fwsteam.exe"
-   ],
-   "status": 126,
-   "final": "seemless: failed refused: the VM is quarantined with Files off"
-  }
- ]
+  "comment": "FineWine runner contract v1 (docs/spikes/finewine-runner.md §2A). Each case runs the runner with argv (after the command, {prefix} and {result} are replaced), a poisoned environment, stdin /dev/null and the prefix as cwd. The VM agent is proto/mock/process.json. signal: send it to the runner once 'started' has been seen (a progress line or the result file's pid). Channel cases (§2A.9, channel.v1): the rig also has a VM 'Quarantined (Files off)', quarantined with its agent on and Files off; with a mock agent every channel is an echo socket. run-file cases (§2A.10): {dir} is the rig's folder with fwsteam.exe, con.EXE, helper.dll, a folder folder.exe and a symlink link.exe; with a mock agent the file runs as E:\\\\<guest name>. play cases (§2A.11, play.v1): {dir}/Game is a folder with Game.exe and {dir}/GameLink a symlink to it; {game} is the --mount-at folder; with a mock agent nothing is plugged, the mock acks the mount and runs C:\\Games\\Test\\Game.exe. vmLines (§2A.12): the exact 'seemless: vm: ' lines on stderr, in order; the rig's VM is already running, so a command that reaches the agent prints only 'seemless: vm: ready', and one that fails before it prints none. The cold-start, paused, tools-update and failure transcripts are in vm-progress.json.",
+  "cases": [
+    {
+      "name": "exit code 7",
+      "argv": [
+        "launch",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--path",
+        "C:\\Windows\\System32\\cmd.exe",
+        "--arg",
+        "/c",
+        "--arg",
+        "exit 7",
+        "--result",
+        "{result}"
+      ],
+      "status": 7,
+      "final": "seemless: exit 7 (0x00000007)",
+      "result": {
+        "status": "exited",
+        "exitCode": 7,
+        "exitCodeHex": "0x00000007"
+      },
+      "stdout": "seven",
+      "vmLines": [
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "exit code above 255",
+      "argv": [
+        "launch",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--path",
+        "C:\\Tests\\crash.exe",
+        "--result",
+        "{result}"
+      ],
+      "status": 5,
+      "final": "seemless: exit 3221225477 (0xC0000005)",
+      "result": {
+        "status": "exited",
+        "exitCode": 3221225477,
+        "exitCodeHex": "0xC0000005"
+      }
+    },
+    {
+      "name": "stderr without a newline still ends with the final line",
+      "argv": [
+        "launch",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--path",
+        "C:\\Tests\\partial.exe",
+        "--result",
+        "{result}"
+      ],
+      "status": 1,
+      "final": "seemless: exit 1 (0x00000001)",
+      "result": {
+        "status": "exited",
+        "exitCode": 1
+      }
+    },
+    {
+      "name": "guest refused",
+      "argv": [
+        "launch",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--path",
+        "C:\\Tests\\denied.exe",
+        "--result",
+        "{result}"
+      ],
+      "status": 126,
+      "finalPrefix": "seemless: failed refused:",
+      "result": {
+        "status": "failed",
+        "failure": "refused"
+      }
+    },
+    {
+      "name": "agent lost",
+      "argv": [
+        "launch",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--path",
+        "C:\\Tests\\lost.exe",
+        "--result",
+        "{result}"
+      ],
+      "status": 125,
+      "finalPrefix": "seemless: failed vm:",
+      "result": {
+        "status": "failed",
+        "failure": "vm"
+      },
+      "vmLines": [
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "unknown target",
+      "argv": [
+        "launch",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "No Such VM",
+        "--path",
+        "C:\\Tests\\ok.exe",
+        "--result",
+        "{result}"
+      ],
+      "status": 125,
+      "finalPrefix": "seemless: failed vm:",
+      "result": {
+        "status": "failed",
+        "failure": "vm"
+      },
+      "vmLines": []
+    },
+    {
+      "name": "SIGTERM ends it gracefully",
+      "argv": [
+        "launch",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--path",
+        "C:\\Tests\\forever.exe",
+        "--result",
+        "{result}"
+      ],
+      "signal": "TERM",
+      "status": 143,
+      "final": "seemless: terminated",
+      "result": {
+        "status": "terminated"
+      },
+      "vmLines": [
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "graceful end forced after the grace",
+      "argv": [
+        "launch",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--path",
+        "C:\\Tests\\stubborn.exe",
+        "--result",
+        "{result}"
+      ],
+      "signal": "TERM",
+      "status": 137,
+      "final": "seemless: terminated",
+      "result": {
+        "status": "terminated"
+      }
+    },
+    {
+      "name": "relative path is a usage error",
+      "argv": [
+        "launch",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--path",
+        "ok.exe",
+        "--result",
+        "{result}"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage:",
+      "result": {
+        "status": "failed",
+        "failure": "usage"
+      },
+      "vmLines": []
+    },
+    {
+      "name": "= is not an option form",
+      "argv": [
+        "launch",
+        "--prefix={prefix}"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage:"
+    },
+    {
+      "name": "unknown command",
+      "argv": [
+        "frobnicate"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage:"
+    },
+    {
+      "name": "hello",
+      "argv": [
+        "hello"
+      ],
+      "status": 0,
+      "json": {
+        "protocol": 1,
+        "runner": "seemless",
+        "features": [
+          "channel.v1",
+          "play.v1"
+        ]
+      }
+    },
+    {
+      "name": "targets",
+      "argv": [
+        "targets"
+      ],
+      "status": 0,
+      "jsonKeys": [
+        "targets"
+      ]
+    },
+    {
+      "name": "running with none",
+      "argv": [
+        "running",
+        "--prefix",
+        "{prefix}"
+      ],
+      "status": 0,
+      "jsonKeys": [
+        "running"
+      ]
+    },
+    {
+      "name": "channel",
+      "argv": [
+        "channel",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--name",
+        "steam"
+      ],
+      "status": 0,
+      "json": {
+        "port": "app.seemless.chan.steam"
+      },
+      "jsonKeys": [
+        "socket"
+      ],
+      "vmLines": [
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "channel name must be a-z 0-9 -",
+      "argv": [
+        "channel",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--name",
+        "Steam"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage:"
+    },
+    {
+      "name": "channel needs --name",
+      "argv": [
+        "channel",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage:"
+    },
+    {
+      "name": "channel refused in quarantine",
+      "argv": [
+        "channel",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Quarantined (Files off)",
+        "--name",
+        "steam"
+      ],
+      "status": 126,
+      "final": "seemless: failed refused: the VM is quarantined with Files off"
+    },
+    {
+      "name": "channel to an unknown target",
+      "argv": [
+        "channel",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "No Such VM",
+        "--name",
+        "steam"
+      ],
+      "status": 125,
+      "finalPrefix": "seemless: failed vm:",
+      "vmLines": []
+    },
+    {
+      "name": "run-file",
+      "argv": [
+        "run-file",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--file",
+        "{dir}/fwsteam.exe",
+        "--arg",
+        "--install",
+        "--result",
+        "{result}"
+      ],
+      "status": 5,
+      "final": "seemless: exit 5 (0x00000005)",
+      "stdout": "installed",
+      "result": {
+        "status": "exited",
+        "exitCode": 5
+      },
+      "vmLines": [
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "run-file reserved name",
+      "argv": [
+        "run-file",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--file",
+        "{dir}/con.EXE"
+      ],
+      "status": 0,
+      "final": "seemless: exit 0 (0x00000000)"
+    },
+    {
+      "name": "run-file not a program",
+      "argv": [
+        "run-file",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--file",
+        "{dir}/helper.dll"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage:"
+    },
+    {
+      "name": "run-file folder",
+      "argv": [
+        "run-file",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--file",
+        "{dir}/folder.exe"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage:"
+    },
+    {
+      "name": "run-file symlink",
+      "argv": [
+        "run-file",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--file",
+        "{dir}/link.exe"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage:"
+    },
+    {
+      "name": "run-file missing",
+      "argv": [
+        "run-file",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--file",
+        "{dir}/nothing.exe"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage:"
+    },
+    {
+      "name": "run-file relative",
+      "argv": [
+        "run-file",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--file",
+        "fwsteam.exe"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage:"
+    },
+    {
+      "name": "run-file refused in quarantine",
+      "argv": [
+        "run-file",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Quarantined (Files off)",
+        "--file",
+        "{dir}/fwsteam.exe"
+      ],
+      "status": 126,
+      "final": "seemless: failed refused: the VM is quarantined with Files off"
+    },
+    {
+      "name": "play",
+      "argv": [
+        "play",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--folder",
+        "{dir}/Game",
+        "--mount-at",
+        "C:\\Games\\Test",
+        "--path",
+        "{game}\\Game.exe",
+        "--cwd",
+        "{game}",
+        "--arg",
+        "{{game}}",
+        "--result",
+        "{result}"
+      ],
+      "status": 9,
+      "final": "seemless: exit 9 (0x00000009)",
+      "stdout": "played",
+      "result": {
+        "status": "exited",
+        "exitCode": 9,
+        "writes": "none",
+        "writesReason": null
+      },
+      "vmLines": [
+        "seemless: vm: ready"
+      ]
+    },
+    {
+      "name": "play mount folder in Windows",
+      "argv": [
+        "play",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--folder",
+        "{dir}/Game",
+        "--mount-at",
+        "C:\\Windows\\Games",
+        "--path",
+        "{game}\\Game.exe"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage: --mount-at"
+    },
+    {
+      "name": "play mount folder not on C:",
+      "argv": [
+        "play",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--folder",
+        "{dir}/Game",
+        "--mount-at",
+        "D:\\Games\\Test",
+        "--path",
+        "{game}\\Game.exe"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage: --mount-at"
+    },
+    {
+      "name": "play folder missing",
+      "argv": [
+        "play",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--folder",
+        "{dir}/Nope",
+        "--mount-at",
+        "C:\\Games\\Test",
+        "--path",
+        "{game}\\Game.exe"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage: --folder"
+    },
+    {
+      "name": "play folder symlink",
+      "argv": [
+        "play",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--folder",
+        "{dir}/GameLink",
+        "--mount-at",
+        "C:\\Games\\Test",
+        "--path",
+        "{game}\\Game.exe"
+      ],
+      "status": 127,
+      "finalPrefix": "seemless: failed usage: --folder"
+    },
+    {
+      "name": "play needs --path",
+      "argv": [
+        "play",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--folder",
+        "{dir}/Game",
+        "--mount-at",
+        "C:\\Games\\Test"
+      ],
+      "status": 127,
+      "final": "seemless: failed usage: play needs --path"
+    },
+    {
+      "name": "play bad --deps",
+      "argv": [
+        "play",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Windows 11",
+        "--folder",
+        "{dir}/Game",
+        "--mount-at",
+        "C:\\Games\\Test",
+        "--deps",
+        "some",
+        "--path",
+        "{game}\\Game.exe"
+      ],
+      "status": 127,
+      "final": "seemless: failed usage: --deps must be auto or none"
+    },
+    {
+      "name": "play refused in quarantine",
+      "argv": [
+        "play",
+        "--prefix",
+        "{prefix}",
+        "--target",
+        "Quarantined (Files off)",
+        "--folder",
+        "{dir}/Game",
+        "--mount-at",
+        "C:\\Games\\Test",
+        "--path",
+        "{game}\\Game.exe"
+      ],
+      "status": 126,
+      "finalPrefix": "seemless: failed refused:"
+    }
+  ]
 }

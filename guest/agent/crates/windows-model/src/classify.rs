@@ -12,9 +12,11 @@
 //!    transient classes, per-app fixes).
 //! 5. Style rules:
 //!    - `WS_EX_NOACTIVATE` without `WS_EX_APPWINDOW` → `popup`.
+//!    - Unowned, no caption and no sizing frame (a system menu or minimise
+//!      box may stay, as SDL's full-screen windows keep), covering display 1
+//!      exactly → `normal` + fullscreen (game mode, WP7.1).
 //!    - Unowned `WS_POPUP` with no caption, frame, system menu, minimise box
 //!      or `WS_EX_APPWINDOW` ("frameless"):
-//!      - covering display 1 exactly → `normal` + fullscreen (game mode);
 //!      - else the only candidate window of its process → `splash` (it has
 //!        no main window yet; tool-window splashes included);
 //!      - else → `popup` (custom menus, e.g. Steam's).
@@ -198,7 +200,14 @@ fn classify_one(w: &RawWindow, display: &Display, rules: &Rules) -> Class {
 
     let frameless = !w.has_caption() && !w.has(style::THICKFRAME) && !w.has(style::SYSMENU) && !w.has(style::MINIMIZEBOX);
     let appwindow = w.has_ex(ex_style::APPWINDOW);
-    let fullscreen_shape = w.owner == 0 && frameless && !w.minimized() && rect == display.rect;
+    // Full screen needs no caption and no sizing frame; a system menu or
+    // minimise box may stay (SDL keeps `WS_POPUP | WS_MINIMIZEBOX` for its
+    // full-screen windows; WP7.1). Tool windows and owned windows don't count.
+    let fullscreen_shape = w.owner == 0
+        && !w.has_caption()
+        && !w.has(style::THICKFRAME)
+        && !w.minimized()
+        && rect == display.rect;
 
     let kind = rule_kind.unwrap_or_else(|| {
         if w.has_ex(ex_style::NOACTIVATE) && !appwindow {
@@ -235,7 +244,7 @@ fn classify_one(w: &RawWindow, display: &Display, rules: &Rules) -> Class {
 mod tests {
     use super::*;
 
-    const DISPLAY: Display = Display { rect: Rect::new(0, 0, 1920, 1080), work_area: Rect::new(0, 0, 1920, 1032) };
+    const DISPLAY: Display = Display { rect: Rect::new(0, 0, 1920, 1080), work_area: Rect::new(0, 0, 1920, 1032), temporary_mode: false };
     const OVERLAPPED: u32 = style::VISIBLE | style::CAPTION | style::SYSMENU | style::THICKFRAME | style::MINIMIZEBOX | style::MAXIMIZEBOX;
 
     fn w(hwnd: u64, class: &str, style: u32) -> RawWindow {
@@ -320,6 +329,25 @@ mod tests {
         let c = classify(&[game], &DISPLAY, &Rules::defaults());
         let m = c[0].mirrored().unwrap();
         assert_eq!((m.kind, m.fullscreen, m.topmost), (Kind::Normal, true, true));
+    }
+
+    #[test]
+    fn sdl_fullscreen_keeps_a_minimise_box_and_still_counts() {
+        // SDL2: STYLE_FULLSCREEN = WS_POPUP | WS_MINIMIZEBOX (WP7.1).
+        let mut game = w(1, "SDL_app", style::VISIBLE | style::POPUP | style::MINIMIZEBOX | style::SYSMENU);
+        game.rect = DISPLAY.rect;
+        let m = classify(&[game.clone()], &DISPLAY, &Rules::defaults())[0].mirrored().unwrap().clone();
+        assert_eq!((m.kind, m.fullscreen), (Kind::Normal, true));
+        // One pixel short of the display, or with a caption: an ordinary window.
+        game.rect.w -= 1;
+        assert!(!classify(&[game.clone()], &DISPLAY, &Rules::defaults())[0].mirrored().unwrap().fullscreen);
+        game.rect = DISPLAY.rect;
+        game.style |= style::CAPTION;
+        assert!(!classify(&[game], &DISPLAY, &Rules::defaults())[0].mirrored().unwrap().fullscreen);
+        // A maximised sizable window is not full screen either.
+        let mut max = w(2, "Main", OVERLAPPED);
+        max.rect = DISPLAY.rect;
+        assert!(!classify(&[max], &DISPLAY, &Rules::defaults())[0].mirrored().unwrap().fullscreen);
     }
 
     #[test]

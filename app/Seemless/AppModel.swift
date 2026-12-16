@@ -48,6 +48,8 @@ final class AppModel {
         var line: String
         var running: Bool
         var failed = false
+        /// Shown by the automatic install or update (not "Install Seemless Tools").
+        var automatic = false
     }
     let host = HostInfo.current
     /// First run (WP3.4): the welcome flow fills the window while it is set.
@@ -99,10 +101,11 @@ final class AppModel {
     private var desktopStarting: Set<String> = []
     /// FineWine's runner (WP6.9, RunnerHost.swift): the broker the
     /// `seemless-finewine-runner` helper talks to, its launches, and the VMs
-    /// it started (Zen stays open for them with no window).
+    /// it started or entered Zen for (Zen stays open for them with no
+    /// window instead of showing the desktop: `RunnerZenHold`).
     @ObservationIgnored var runnerBroker: RunnerBroker?
     private(set) var runnerLaunches: [RunnerBroker.LaunchInfo] = []
-    @ObservationIgnored var runnerStartedVMs: Set<String> = []
+    @ObservationIgnored var runnerZenHold = RunnerZenHold()
     /// Why the last quiet Zen entry (`enterZen(_:quiet:)`) failed, per VM.
     @ObservationIgnored var zenFailures: [String: String] = [:]
     /// Set to a VM's name to open its Settings sheet (the runner's
@@ -166,14 +169,24 @@ final class AppModel {
             environment = .stackMissing(stack?.missingFiles() ?? ["build/prefix (run scripts/build-deps.sh all)"])
         }
         // A VM whose agent does not answer after start gets the tools CD
-        // once per tools version (docs/06 "Installing tools without an agent").
+        // once per tools version (docs/06 "Installing tools without an
+        // agent"); an agent older than these tools is updated in place at
+        // once (docs/06 "Automatic tools updates").
         if case .ready(let manager) = environment, let tools = guestTools, tools.canInstallWithoutAgent {
-            let source = VMManager.ToolsSource(tools: tools, drivers: { [weak self] in
+            var source = VMManager.ToolsSource(tools: tools, drivers: { [weak self] in
                 await self?.driversForTools()
             }, log: { [weak self] vm, line in
                 NSLog("Seemless tools [%@]: %@", vm, line)
-                Task { @MainActor in self?.noteTools(vm, line) }
+                Task { @MainActor in self?.noteToolsDetail(vm, line) }
             })
+            source.event = { [weak self] vm, event in
+                Task { @MainActor in self?.noteToolsEvent(vm, event) }
+            }
+            // A restart of the agent would end the tracking of programs
+            // FineWine started (their exit codes): wait for them.
+            source.isBusy = { [weak self] vm in
+                await MainActor.run { self?.runnerLaunches.contains { $0.vm == vm } ?? false }
+            }
             Task { await manager.setToolsSource(source) }
         } else {
             NSLog("Seemless tools: no guest tools that can install without an agent (Contents/Resources/guest-tools or build/guest-tools)")
@@ -242,6 +255,7 @@ final class AppModel {
             next.append(Item(config: config, status: status, networkConnected: link))
         }
         if next != items { items = next }
+        for item in next where !item.status.isActive { runnerZenHold.vmStopped(item.id) }
         if !welcomeDecided {
             welcomeDecided = true
             showingWelcome = next.isEmpty && listed.broken.isEmpty
@@ -470,6 +484,7 @@ final class AppModel {
                                                            atlas: prefs.zenAtlas, developer: developer)
                     } catch { await input.close(); throw error }
                     broker.onEnd = { ended, reason in
+                        NSLog("Seemless %@: Zen ended: %@", ended.vm, reason ?? "the VM stopped")
                         guard self.zenBrokers[ended.vm] === ended else { return }
                         self.zenBrokers[ended.vm] = nil
                         if let reason { self.error = AppError(title: "Zen mode ended for “\(ended.vm)”", message: reason) }
@@ -502,6 +517,7 @@ final class AppModel {
                 // Only this session's own end clears the entry: after Exit and
                 // a quick re-enter the entry belongs to the new session.
                 session.onEnd = { ended, reason in
+                    NSLog("Seemless %@: Zen ended: %@", ended.vm, reason ?? "the VM stopped")
                     guard self.zenSessions[ended.vm] === ended else { return }
                     self.zenSessions[ended.vm] = nil
                     if let reason { self.error = AppError(title: "Zen mode ended for “\(ended.vm)”", message: reason) }
@@ -572,6 +588,7 @@ final class AppModel {
 
     func exitZen(_ name: String) {
         zenWanted.remove(name)
+        runnerZenHold.userTookOver(name)
         returnWatchers.removeValue(forKey: name)?.stop()
         zenSessions.removeValue(forKey: name)?.stop()
         zenBrokers.removeValue(forKey: name)?.stop()
@@ -608,8 +625,44 @@ final class AppModel {
     func showDisplay(_ name: String) {
         // Asked for by the user: the desktop is what they want, not Zen.
         zenWanted.remove(name)
+        runnerZenHold.userTookOver(name)
         returnWatchers.removeValue(forKey: name)?.stop()
         showDisplay(name, after: nil)
+    }
+
+    /// FineWine's runner: Windows hasn't started in a VM it started, and
+    /// something on its screen may need the user (a boot manager recovery
+    /// prompt, BitLocker, the firmware). Shows the desktop window without
+    /// giving up Zen: once Windows runs, the runner enters Zen again.
+    func showScreenForRunner(_ name: String) {
+        Task {
+            // The runner tried Zen until now: a desktop window that opens
+            // while a Zen start is still under way gives way to it (see
+            // showDisplay), so wait for that attempt to end (it fails: no agent).
+            let until = ContinuousClock.now + .seconds(20)
+            while zenStarting.contains(name) || isInZen(name), ContinuousClock.now < until {
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            NSLog("Seemless runner %@: showing its screen (desktop window %@)", name,
+                  desktopSessions[name] == nil ? "not open" : "open")
+            showDisplay(name, after: nil)
+        }
+    }
+
+    /// Closes that window before the runner restarts the VM: a session
+    /// whose QEMU was forced off isn't always noticed ending (2026-12-15,
+    /// the old window stayed beside the new run's).
+    func closeScreenForRunner(_ name: String) {
+        let session = desktopSessions.removeValue(forKey: name)
+        NSLog("Seemless runner %@: closing its screen (%@)", name, session == nil ? "no desktop window" : "desktop window open")
+        session?.stop()
+    }
+
+    /// The user clicked or typed in `name`'s desktop window in the last
+    /// minute (answering a recovery prompt, say).
+    func userAtScreen(_ name: String) -> Bool {
+        guard let t = desktopSessions[name]?.lastUserInput else { return false }
+        return ContinuousClock.now - t < .seconds(60)
     }
 
     /// `endedZen`: a Zen session that already stopped itself; its input
@@ -642,6 +695,13 @@ final class AppModel {
                     session = try await DesktopSession.start(vm: name, run: remote.record.run, files: files, input: input,
                                                              scaleOverride: scale, logSizeRequests: logSizes)
                 } catch { await input.close(); throw error }
+                // Zen started while this window was opening (FineWine's
+                // runner entering it as the VM boots): Zen keeps the screen
+                // and the input connection; two views would fight over both.
+                if isInZen(name) || zenStarting.contains(name) {
+                    session.stop()
+                    return
+                }
                 session.onEnd = { ended in
                     guard self.desktopSessions[ended.vm] === ended else { return }
                     self.desktopSessions[ended.vm] = nil
@@ -660,6 +720,7 @@ final class AppModel {
             } catch DisplayError.notExported {
                 activateQEMUWindow(name)    // QEMU has its own window
             } catch {
+                NSLog("Seemless %@: couldn't show the display: %@", name, String(describing: error))
                 self.error = AppError(title: "Couldn’t show the display of “\(name)”", message: String(describing: error))
             }
         }
@@ -738,7 +799,14 @@ final class AppModel {
         activeDesktop?.send(combo)
     }
 
-    func toggleFullScreen() { activeDesktop?.toggleFullScreen() }
+    func toggleFullScreen() {
+        // A game's Zen window (WP7.1): its own full screen, as the user's action.
+        if let z = NSApp.keyWindow as? ZenWindow, z.gameMode || z.gameCandidate {
+            z.toggleFullScreen(nil)
+            return
+        }
+        activeDesktop?.toggleFullScreen()
+    }
 
     func hasDesktopWindow(_ name: String) -> Bool { desktopSessions[name] != nil }
 
@@ -906,6 +974,41 @@ final class AppModel {
     var driverProblem: String {
         let failures = driverDownloadFailures.map { "\($0.title): \($0.message)" }
         return failures.isEmpty ? "The Windows drivers are not on this Mac." : failures.joined(separator: "\n")
+    }
+
+    /// A progress line while an install or update shows (the status keeps
+    /// its "Updating…" title otherwise).
+    fileprivate func noteToolsDetail(_ vm: String, _ line: String) {
+        guard toolsStatus[vm]?.running == true, toolsStatus[vm]?.automatic == false else { return }
+        noteTools(vm, line)
+    }
+
+    /// The automatic install's and update's status: non-blocking, in the
+    /// VM's header and Info; a success fades after 15 s, a failure stays.
+    fileprivate func noteToolsEvent(_ vm: String, _ event: VMManager.ToolsEvent) {
+        switch event {
+        case .installing(let v):
+            toolsStatus[vm] = ToolsStatus(line: "Installing Seemless Tools \(v)…", running: true, automatic: true)
+        case .updating(let from, let to):
+            toolsStatus[vm] = ToolsStatus(line: "Updating Seemless Tools \(from) → \(to)…", running: true, automatic: true)
+        case .waiting(let line):
+            toolsStatus[vm] = ToolsStatus(line: line, running: false, automatic: true)
+        case .done(let v):
+            let status = ToolsStatus(line: "Seemless Tools \(v)", running: false, automatic: true)
+            toolsStatus[vm] = status
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(15))
+                if self?.toolsStatus[vm] == status { self?.toolsStatus[vm] = nil }
+            }
+            if case .failed = programsState(vm).phase { loadPrograms(vm) }
+        case .failed(let line):
+            toolsStatus[vm] = ToolsStatus(line: line, running: false, failed: true, automatic: true)
+        }
+    }
+
+    /// `vms/<name>/tools-install.json` (the Info tab's last tools error).
+    func toolsRecord(_ vm: String) -> ToolsInstallRecord? {
+        manager.flatMap { ToolsInstallRecord.load($0.store.files(for: vm)) }
     }
 
     fileprivate func noteTools(_ vm: String, _ line: String) {
@@ -1085,7 +1188,10 @@ final class AppModel {
 
     func shutDownOwned() async {
         await stopRunnerLaunches()
-        await manager?.stopOwned(graceful: .seconds(30))
+        let t0 = ContinuousClock.now
+        for (name, how) in await manager?.stopOwned() ?? [:] {
+            NSLog("Seemless: quit: %@ stopped: %@ after %d s", name, how, Int((ContinuousClock.now - t0).components.seconds))
+        }
     }
 }
 
