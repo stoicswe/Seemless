@@ -80,7 +80,11 @@ and shows each Windows window as a native Mac window. The plan lives in
   `drivers status --guest-drivers <dir>`; `vm run --agent-link-skip
   all|time|hostinfo` (repeatable) is the agent-link debugging switch.
 - VM settings: `seemlessctl vm set` (cpus, memory, disk grow, boot order, TPM,
-  firmware wait, forwards, `--system-sounds on|off` = Windows system sounds,
+  firmware wait, forwards, `--resolution auto|WxH` = Windows' monitor
+  resolution, auto = the Mac's built-in display (points with standard
+  scaling, pixels with retina), also while running, asked for again until
+  Windows takes it (docs/05 "Monitor resolution"; VM Settings ▸ Display),
+  `--system-sounds on|off` = Windows system sounds,
   off by default, also while running (docs/06 "Windows system sounds"; in the
   guest `seemless-agent-svc sounds`), `--physical-pc on|off` = Present as a physical PC:
   SMBIOS/ACPI/disk identity, docs/spikes/vm-identity.md; check with

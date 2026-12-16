@@ -286,6 +286,66 @@ target, which is not installed here.
 - **Guest z-order is invisible** to the user in tier 1, so the agent is free
   to reorder guest windows for input purposes (below). Mac z-order is the only
   one the user sees.
+- The guest display's size is the VM's monitor resolution (next section).
+  Before 2026-12-15 Zen asked for the usable area plus the taskbar's
+  height (`ZenGeometry.guestDisplaySize(forUsableArea:)`, e.g. 1512×996),
+  now only the fallback when no Mac display is found.
+
+### Monitor resolution (owner, 2026-12-15)
+
+Owner: "the monitor resolution for Windows does not match the built-in
+macOS display. That should have been set that way by default with the user
+able to override it." Logic in kit `Display/DisplayResolution.swift`
+(`DisplayResolution`, `HostDisplay`, `GuestDisplayTarget`,
+`DisplayStartSize`; tests `DisplayResolutionTests`, `DisplayStartSizeTests`).
+
+- **Setting.** Per VM, `display.json` `resolution`: `"auto"` (default) or
+  `"WIDTHxHEIGHT"` (800×600…7680×4320, width a multiple of 8, height even,
+  the rule of every size request). VM Settings ▸ Display ▸ Windows
+  resolution (Match the Mac’s display, or a preset such as 1920 × 1080);
+  `seemlessctl vm set --resolution auto|WxH` (also while the VM runs);
+  `vm show` prints it with what auto means now.
+- **Auto** = the Mac's built-in display at the VM's scaling
+  (`DisplayScaling`): its points with standard (1512×982 on the owner's
+  14" MacBook), its pixels with Retina (3024×1964), with its physical size
+  in the EDID so Windows picks a matching scale. With the lid closed or no
+  built-in display, the main display. An external display never replaces a
+  built-in one: pick a resolution for it (decision, 2026-12-15).
+- **Display changes while running.** Zen asks again when the Mac's screens
+  change (`didChangeScreenParametersNotification`, as before): a new
+  built-in resolution, the lid closing or opening, a display added. A
+  changed setting applies to a running Zen and desktop window at once.
+- **VM start.** The virtual monitor's preferred mode is the resolution
+  (virtio-gpu `xres`/`yres`, `LaunchOptions.initialDisplay`, filled by
+  `VMManager.start` and `vm run`). Windows only uses that for a monitor it
+  hasn't seen: at boot it restores the mode it saved (p2: 1280×720 and
+  1920×1080 with 1512×982 offered). So the size is also asked for over
+  SET_SIZE once the guest's driver draws, and asked again
+  (`DisplayStartSize`) when Windows sets another mode or 20 s pass without
+  it, at most 6 times: Windows ignores requests at the logon screen and for
+  ~45 s after the agent answers (p2, viogpu3d v0.6). QEMU passes on only a
+  request that differs from the last (`dpy_set_ui_info`), so every second
+  ask announces a 1 mm taller physical height. `vm run --export-display`
+  does this at boot; in the app Zen and the desktop window do it.
+- **Zen** asks for the resolution (not the usable area), grown only when
+  windows don't fit the atlas (WP5.4), and asks again the same way while
+  Windows ignores it. Likely cause of the owner's report (inferred; their
+  VM was in use and not inspected): Zen asked once, for the usable area
+  plus the taskbar rather than the display, right after the agent answered,
+  inside the time Windows ignores requests, and never again, so Windows
+  stayed at its saved mode. The work area is the display minus the
+  taskbar, so with the Dock hidden a maximised window is up to ~15 pt
+  shorter than the Mac's usable area.
+- **Desktop window.** Auto: resizing the window still sizes Windows to it
+  (`resizeGuest`), so full screen on the built-in display gives the same
+  size as Zen. A picked resolution stays put and the window scales it,
+  aspect kept (`DisplayPreferences.windowResizesGuest`).
+- **Game mode** (WP7.1) is unchanged with auto (the game's screen size on
+  entry, the resolution again on leaving). With a picked resolution game
+  mode keeps it and letterboxes (`GuestDisplayTarget.gameSize`). No re-ask
+  runs during game mode, so a game's own mode change is never fought.
+- Windows' basic display driver ignores all of this (wp42 stays 800×600);
+  the firmware's GOP doesn't follow `xres`/`yres` either.
 
 ### Move and resize
 
@@ -729,7 +789,8 @@ tests stop and the whole window passes input to the guest, still through
   2619×1964 px. Machines without MetalFX draw directly.
 - **Guest resolution.** On entry, for a borderless (not exclusive) game,
   Seemless asks the guest for the Mac screen's size at the VM's scaling
-  (`ZenLetterbox.guestDisplaySize`), and restores the previous size on
+  (`ZenLetterbox.guestDisplaySize`; with a picked VM resolution, that
+  resolution: "Monitor resolution" above), and restores the previous size on
   leaving. It never fights a game: an exclusive game keeps its own mode; a
   window that loses fullscreen after our resize (the game didn't follow)
   is left within 3 s and never resized again in that run (`keepsDisplay`);

@@ -122,6 +122,13 @@ Not built: cancel/resume per stage, a shared folder choice, the launcher.
 - Accessibility v1: expose title and role only. Bridging UI Automation to
   the macOS accessibility tree is a known gap; list it as future work.
 
+Windows' monitor resolution (per VM, VM Settings ▸ Display, `display.json`
+`resolution`, `seemlessctl vm set --resolution auto|WxH`): Match the Mac’s
+display (default: the built-in display, points with Standard scaling,
+pixels with Retina) or a picked size. Zen and the VM start use it; the
+desktop window sizes Windows to itself with Match and scales a picked size.
+Design: docs/05 "Monitor resolution".
+
 Shadow note: macOS derives the shadow from window alpha. Windows 11 already
 draws its own soft shadow outside the extended frame bounds; capture is
 cropped to the extended frame so only the macOS shadow shows.
