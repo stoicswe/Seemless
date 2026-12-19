@@ -138,7 +138,9 @@ import Testing
             }
             return seen
         }
-        try await Task.sleep(for: .milliseconds(1000))
+        // Wait for the restart rather than a fixed time: on a busy CI runner
+        // the mock's scripted sleeps run seconds late.
+        try await waitUntil { await client.restarts >= 1 }
         #expect(await client.restarts == 1)
         await client.close()
         #expect(await watch.value == ["restarted"])
@@ -173,7 +175,7 @@ import Testing
             }
             return seen
         }
-        try await Task.sleep(for: .milliseconds(1500))
+        try await waitUntil { await client.restarts >= 2 }
         #expect(await client.restarts == 2)
         await client.close()
         #expect(await watch.value == ["restarted", "restarted"])
@@ -209,4 +211,14 @@ final class LogLines: @unchecked Sendable {
     private var lines: [String] = []
     func add(_ s: String) { lock.lock(); lines.append(s); lock.unlock() }
     var all: [String] { lock.lock(); defer { lock.unlock() }; return lines }
+}
+
+/// Polls `condition` every 20 ms until it holds or `timeout` passes. Timing
+/// tests use it instead of a fixed sleep: CI runners have few cores, and
+/// with hundreds of tests starting at once wakeups come seconds late.
+private func waitUntil(timeout: Duration = .seconds(10), _ condition: () async -> Bool) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while !(await condition()), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
 }

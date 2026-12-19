@@ -146,6 +146,8 @@ final class FakeQMPServer: @unchecked Sendable {
         await #expect(throws: (any Error).self) {
             _ = try await QMPClient.connect(socket: path, timeout: .milliseconds(300))
         }
-        #expect(ContinuousClock.now - start < .seconds(2))
+        // Gives up instead of hanging. The bound is loose on purpose: on a
+        // busy CI runner the 50 ms retry sleeps wake seconds late.
+        #expect(ContinuousClock.now - start < .seconds(10))
     }
 }
