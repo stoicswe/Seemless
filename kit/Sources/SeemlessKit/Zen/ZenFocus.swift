@@ -44,8 +44,13 @@ public struct ZenFocus: Sendable, Equatable {
     /// The host moved the guest foreground to the agent's sink (`Deactivate`).
     public mutating func deactivated() { guestForeground = nil }
 
-    /// A press on window `id` needs an `Activate` first.
-    public func needsActivation(_ id: UInt64) -> Bool { activateSupported && guestForeground != id }
+    /// A press on window `id` needs an `Activate` first. Never for a
+    /// transient (menu, popup, tooltip): Windows cannot make it the
+    /// foreground window, so `Activate` would be refused and the click
+    /// dropped; it is on top of its owner, which keeps the foreground.
+    public func needsActivation(_ id: UInt64, transient: Bool = false) -> Bool {
+        !transient && activateSupported && guestForeground != id
+    }
 
     /// Records the answer to `Activate` for `id`; for a press, whether to send it.
     @discardableResult

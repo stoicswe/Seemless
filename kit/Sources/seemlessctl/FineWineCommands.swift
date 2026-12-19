@@ -94,6 +94,7 @@ struct AgentLaunchCommand: AsyncParsableCommand {
             switch e {
             case .output(let stderr, let data):
                 (stderr ? FileHandle.standardError : FileHandle.standardOutput).write(data)
+            case .gap: break
             case .exited(let code, let terminated, let forced, let dropped):
                 let took = (ContinuousClock.now - t0).formatted(.units(allowed: [.seconds, .milliseconds]))
                 let how = terminated ? (forced ? " (terminated, forced)" : " (terminated)") : ""

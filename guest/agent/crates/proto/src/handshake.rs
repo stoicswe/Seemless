@@ -44,6 +44,10 @@ pub mod capability {
     pub const CHANNEL: &str = "channel.v1";
     /// Game disks mounted at a folder (agent 0.0.21, runner contract §2A.11).
     pub const GAME_DISK: &str = "gamedisk.v1";
+    /// Windows' event log, read by the service (agent 0.0.30, docs/06).
+    pub const EVENTS: &str = "events.v1";
+    /// Interactive launches: stdin over `ProcessInput` (agent 0.0.30).
+    pub const SHELL: &str = "shell.v1";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

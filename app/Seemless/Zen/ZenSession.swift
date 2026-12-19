@@ -34,7 +34,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         case events([GuestInputEvent]), releaseAll
         case activate(UInt64)
         /// `button` is a QEMU button name, or `key:<qcode>` for a key.
-        case press(UInt64, button: String, events: [GuestInputEvent])
+        case press(UInt64, button: String, events: [GuestInputEvent], transient: Bool = false)
         case release(button: String, events: [GuestInputEvent])
         case deactivate
         case foreground(UInt64)
@@ -59,6 +59,8 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// Toast events (`Notification`, `NotificationRemoved`, notifications.v1)
     /// for the app's notification bridge, or a host's poster.
     var onNotificationEvent: ((Seemless_V1_Envelope.OneOf_Body) -> Void)?
+    /// Windows events for the Log/Terminal page (events.v1).
+    var onConsoleEvent: ((Seemless_V1_Envelope.OneOf_Body) -> Void)?
     private var lastWindowWatch = ZenLastWindowWatch()
     private var lastWindowCheck: Task<Void, Never>?
     /// Finishes once `stop()` has closed the QMP input connection, so the
@@ -100,6 +102,12 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// Game mode (WP7.1): when a full-screen game's window goes full screen.
     private var gameMode = ZenGameMode()
     private var gameModeCheck: Task<Void, Never>?
+    /// Windows' secure desktop (UAC, docs/05 "Elevated windows"): while it
+    /// is up, program windows keep their last picture and get no input.
+    private var secureDesktop = ZenSecurePromptTracker()
+    /// The "User Account Control" window: single-process Zen only (with
+    /// per-app hosts the main app's `ZenBroker` shows it).
+    private var securePrompt: ZenSecurePromptWindow?
 
     /// The window became key on the Mac: make it the guest's foreground
     /// window too, so keys and clicks reach it and its crop shows it.
@@ -181,6 +189,10 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         /// off turns tier 1 off (tier 2 crops only).
         var atlas = true
         var holdsAtlas: Bool { showOnly == nil && atlas }
+        /// Keep Windows' pointer hidden (`ZenPointerLease`, docs/05
+        /// "Pointer"), atlas on or off. The main app does; per-app hosts
+        /// may not (their relay refuses `SetPointerHidden`).
+        var hidesGuestPointer: Bool { showOnly == nil }
         /// The VM's monitor resolution and scaling (`DisplayPreferences`;
         /// auto: the built-in display, docs/05 "Monitor resolution").
         var resolution = DisplayResolution.auto
@@ -191,7 +203,9 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
                                            AgentHandshake.Capability.atlas, AgentHandshake.Capability.notifications,
                                            AgentHandshake.Capability.process, AgentHandshake.Capability.channel, AgentHandshake.Capability.gameDisk,
                                            // system.v1: Shutdown over Zen's held connection (quit, Stop).
-                                           AgentHandshake.Capability.system]
+                                           AgentHandshake.Capability.system,
+                                           // The Log/Terminal page over Zen's connection (docs/05).
+                                           AgentHandshake.Capability.events, AgentHandshake.Capability.shell]
 
     /// Connects to a running VM. `agentSocket` is the VM's agent channel, or
     /// a `seemlessctl mock-agent` socket while the Windows agent does not exist.
@@ -256,6 +270,14 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         let (stream, cont) = AsyncStream.makeStream(of: InputOp.self, bufferingPolicy: .unbounded)
         sendInput = cont
         super.init()
+        if options.showOnly == nil {
+            let start = geometry
+            let cont = sendInput
+            securePrompt = ZenSecurePromptWindow(
+                vm: vm, display: display, renderer: renderer,
+                geometry: { [weak self] in self?.geometry ?? start },
+                send: { cont.yield(.events($0)) }, releaseAll: { cont.yield(.releaseAll) })
+        }
         requestDisplaySize()
         // One consumer keeps input in order.
         let input = self.input
@@ -273,9 +295,11 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
                     guard focus.activateSupported else { await Self.raise(id, agent); continue }
                     let outcome = await Self.activate(id, agent, vm: vmName)
                     if focus.activation(id, outcome) == .raiseThenSend { await Self.raise(id, agent) }
-                case .press(let id, let button, let events):
+                case .press(let id, let button, let events, let transient):
                     var decision = ZenFocus.Decision.raiseThenSend
-                    if focus.activateSupported {
+                    if transient {
+                        decision = .send            // a menu or popup: never Activate (ZenFocus)
+                    } else if focus.activateSupported {
                         decision = focus.needsActivation(id) ? focus.activation(id, await Self.activate(id, agent, vm: vmName)) : .send
                     }
                     // Keys (`key:<qcode>`) need no raise from old agents.
@@ -326,6 +350,9 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         })
         if options.holdsAtlas {
             tasks.append(Task { [weak self] in await Self.holdAtlasLease(agent, vm: vmName) { self?.stopped ?? true } })
+        }
+        if options.hidesGuestPointer {
+            tasks.append(Task { [weak self] in await Self.holdPointerLease(agent, vm: vmName) { self?.stopped ?? true } })
         }
         // QMP closes when QEMU exits: the VM stopped, so Zen ends with it.
         tasks.append(Task { [weak self] in
@@ -401,6 +428,12 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         }
     }
 
+    /// Keeps Windows' pointer out of Zen's pixels (`ZenPointerLease`).
+    /// Shared with `ZenBroker`.
+    nonisolated static func holdPointerLease(_ agent: AgentClient, vm: String, done: @escaping @MainActor () -> Bool) async {
+        await ZenPointerLease.hold(agent, log: { NSLog("Zen %@: %@", vm, $0) }, done: done)
+    }
+
     /// Takes the atlas overlay down (before the desktop window shows the scanout).
     nonisolated static func releaseAtlas(_ agent: AgentClient) async {
         guard let n = await agent.negotiated, n.has(AgentHandshake.Capability.atlas) else { return }
@@ -434,7 +467,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// Guest pixel (0, 0) sits at the top-left of the primary screen's usable
     /// area (below the menu bar). The primary screen, not `NSScreen.main`,
     /// which follows the key window.
-    private static func guestTopLeft() -> CGPoint {
+    static func guestTopLeft() -> CGPoint {
         let visible = (NSScreen.screens.first ?? NSScreen.main)?.visibleFrame ?? .zero
         return CGPoint(x: visible.minX, y: visible.maxY)
     }
@@ -445,6 +478,12 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         switch body {
         case .notification, .notificationRemoved:
             onNotificationEvent?(body)
+            return
+        case .guestEvents:
+            onConsoleEvent?(body)
+            return
+        case .sessionState(let s):
+            secureDesktopChanged(s)
             return
         default: break
         }
@@ -500,6 +539,33 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         }
         watchForLastWindow()
     }
+
+    // MARK: Secure desktop (docs/05 "Elevated windows (UAC)")
+
+    private func secureDesktopChanged(_ s: Seemless_V1_SessionState) {
+        let held = secureDesktop.holdsWindows
+        _ = secureDesktop.update(s, displayWidth: geometry.guestWidth, displayHeight: geometry.guestHeight, now: now)
+        securePrompt?.sessionState(s)
+        guard held != secureDesktop.holdsWindows else { return }
+        if secureDesktop.holdsWindows {
+            // Nothing a program held down may reach the secure desktop.
+            sendInput.yield(.releaseAll)
+            NSLog("Zen %@: secure desktop up: program windows keep their last picture", vm)
+        } else {
+            NSLog("Zen %@: secure desktop gone", vm)
+            for info in model.shown where windows[info.id] == nil { show(info) }
+            for w in windows.values { w.view.render() }
+            if NSApp.isActive || securePrompt != nil { focusTopWindow() }
+        }
+    }
+
+    /// The app is stopping the VM (quit, Stop VM): no prompt window for
+    /// Windows' shutdown screen.
+    func guestStopping() { securePrompt?.guestStopping() }
+
+    /// Input for program windows is dropped while the secure desktop is up:
+    /// a click on a held picture would land on the prompt.
+    private var inputHeld: Bool { secureDesktop.holdsWindows }
 
     // MARK: Game mode (WP7.1, docs/05 "Game mode")
 
@@ -636,6 +702,8 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         // A new agent: it may hit-test now, and old answers are stale. Its
         // snapshot follows and replaces the window list (docs/06).
         hitTestSupported = true
+        _ = secureDesktop.reset()        // its SessionState says again
+        securePrompt?.reset()
         atlas.reset()                    // its serials start again
         lastWindowWatch.reset()          // its snapshot is a fresh start
         lastWindowCheck?.cancel()
@@ -668,6 +736,8 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         // get new crops (texture coordinates are relative to the display).
         apply(model.setBounds(GuestRect(x: 0, y: 0, width: s.width, height: s.height)))
         relayout()
+        _ = secureDesktop.displayChanged(width: s.width, height: s.height, now: now)
+        securePrompt?.displayChanged()
     }
 
     private func screenChanged() {
@@ -839,6 +909,8 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// The part of the display frame a window shows now (`ZenCropView.cropProvider`);
     /// nil keeps its last picture.
     private func crop(for w: ZenWindow) -> ZenCropView.Crop? {
+        // The scanout shows the secure desktop, not this window.
+        if secureDesktop.holdsWindows { return nil }
         // Game mode: the whole display (tier 3; the agent keeps the atlas
         // overlay down while a full-screen window is in front).
         if w.gameMode { return (0, 0, 1, 1) }
@@ -858,7 +930,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
 
     /// Puts every window where the current geometry says.
     private func relayout() {
-        for info in model.mirrored { windows[info.id]?.apply(info, geometry: geometry) }
+        for info in model.shown { windows[info.id]?.apply(info, geometry: geometry) }
     }
 
     private func show(_ info: ZenWindowInfo) {
@@ -877,11 +949,16 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
             w.applyGuestMinimized(true)
             return
         }
-        guard info.isMirrored else {
-            windows[info.id]?.orderOut(nil)    // not an app window (or off-screen)
+        guard info.isShown else {
+            windows[info.id]?.orderOut(nil)    // not an app window or transient (or off-screen)
             return
         }
+        // A window that opens during the secure desktop has no picture yet:
+        // it appears once the desktop is back (`secureDesktopChanged`).
+        if inputHeld, windows[info.id] == nil { return }
         let window = window(for: info)
+        // A menu reused after its owner moved on the Mac: the owner's offset now.
+        if window.transient, let owner = windows[info.ownerID] { window.offset = owner.offset }
         window.apply(info, geometry: geometry)
         if window.isMiniaturized { window.applyGuestMinimized(false) }
         if !window.isVisible { window.orderFront(nil) }
@@ -909,7 +986,8 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// windows are mirrored": child window of the owner's window).
     private func attachToOwner(_ window: ZenWindow) {
         let ownerID = window.info.ownerID
-        guard ownerID != 0, let owner = windows[ownerID], owner.isVisible, !owner.isMiniaturized,
+        // Transients float at pop-up menu level on their own.
+        guard !window.transient, ownerID != 0, let owner = windows[ownerID], owner.isVisible, !owner.isMiniaturized,
               window.parent !== owner else { return }
         owner.addChildWindow(window, ordered: .above)
     }
@@ -917,8 +995,15 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     // MARK: Window actions → guest (docs/05 "The Zen window")
 
     private func command(_ id: UInt64, _ cmd: Seemless_V1_WindowCommand.Command) {
-        let agent = agent
-        Task { _ = try? await agent.request(.windowCommand(.with { $0.id = id; $0.cmd = cmd })) }
+        let agent = agent, vm = vm
+        // Logged, not swallowed: an agent that cannot reach the window (an
+        // elevated program while the session agent runs unelevated, UIPI)
+        // refuses it, and the Mac shortcut otherwise just does nothing.
+        Task {
+            do { _ = try await agent.request(.windowCommand(.with { $0.id = id; $0.cmd = cmd })) } catch {
+                NSLog("Zen %@: WindowCommand %@ on window %llu failed: %@", vm, String(describing: cmd), id, String(describing: error))
+            }
+        }
     }
 
     /// Cmd-W: `WM_CLOSE`; the app may ask to save first. The Mac window
@@ -1136,15 +1221,19 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         hoverRetry.removeAll()
         lastWindowCheck?.cancel()
         gameModeCheck?.cancel()
+        securePrompt?.stop()
         for w in windows.values { w.delegate = nil; w.close() }
         windows.removeAll()
         sendInput.yield(.releaseAll)      // after any queued key-downs
         sendInput.finish()
         for t in tasks.dropFirst() { t.cancel() }  // the input consumer drains, then ends
         let agent = agent, qmp = qmp, inputDone = tasks.first, holdsAtlas = options.holdsAtlas
+        let hidesPointer = options.hidesGuestPointer
         closed = Task {
-            // The overlay goes before anything shows the desktop (handover).
+            // The overlay goes before anything shows the desktop (handover),
+            // and Windows gets its pointer back for the desktop window.
             if holdsAtlas { await Self.releaseAtlas(agent) }
+            if hidesPointer { await ZenPointerLease.release(agent) }
             await inputDone?.value
             await qmp.close()
             await agent.close()
@@ -1182,6 +1271,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     }
 
     func pointer(atMac point: CGPoint, in window: ZenWindow, hover: Bool) {
+        guard !inputHeld else { return }
         enqueue([absolute(point, in: window)])
         if hover { hoverHitTest(window, atMac: point) }
     }
@@ -1196,7 +1286,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// `HoverHitTestThrottle`: at most one request in flight per window, ten
     /// a second while moving, and one for the point where the pointer rests.
     private func hoverHitTest(_ window: ZenWindow, atMac point: CGPoint) {
-        guard hitTestSupported, !stopped, !window.gameMode else { return }
+        guard hitTestSupported, !stopped, !window.gameMode, !window.transient else { return }
         let id = window.guestID
         lastHover[id] = point
         var throttle = hoverThrottle[id] ?? HoverHitTestThrottle()
@@ -1244,7 +1334,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     }
 
     func hitArea(atMac point: CGPoint, in window: ZenWindow) -> ZenHitArea {
-        if window.gameMode { return .passThrough }   // every click is the game's
+        if window.gameMode || window.transient { return .passThrough }   // every click is the game's / the menu's
         let g = guestPoint(point, in: window)
         let (area, why) = hitAreaDecision(g, window)
         if Self.stats { NSLog("Zen %@: mouse-down at guest (%.0f, %.0f) on window %llu: %@ (%@)", vm, g.x, g.y, window.guestID, String(describing: area), why) }
@@ -1272,19 +1362,27 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
             sendInput.yield(.release(button: name, events: events))
             return
         }
+        guard !inputHeld else { NSLog("Zen %@: click dropped: the secure desktop is up", vm); return }
         if Self.stats {
             let g = guestPoint(point, in: window)
             NSLog("Zen %@: %@ button down at guest (%.1f, %.1f)", vm, name, g.x, g.y)
         }
-        stack.raise(window.guestID)
-        lastPressed = window
+        // A menu or popup: straight to the guest, its owner stays the
+        // window keys go to.
+        let transient = window.transient
+        if !transient {
+            stack.raise(window.guestID)
+            lastPressed = window
+        }
         // The click's own modifiers (Shift-click, Ctrl-click), whatever the
         // guest saw before.
         if let flags = NSApp.currentEvent?.modifierFlags.rawValue { sendInput.yield(.syncModifiers(flags)) }
-        sendInput.yield(.press(window.guestID, button: name, events: events))
+        if Self.stats, transient { NSLog("Zen %@: press on transient window %llu (no Activate)", vm, window.guestID) }
+        sendInput.yield(.press(window.guestID, button: name, events: events, transient: transient))
     }
 
     func scroll(deltaX: Double, deltaY: Double, precise: Bool, newGesture: Bool) {
+        guard !inputHeld else { return }
         if newGesture { scrollAccumulator.reset() }
         let c = scrollAccumulator.clicks(deltaX: deltaX, deltaY: deltaY, precise: precise)
         enqueue(GuestInputEvent.wheel(clicksY: c.y, clicksX: c.x))
@@ -1299,11 +1397,13 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         let events: [GuestInputEvent] = [.key(qcode: q, down: down)]
         let name = "key:" + q
         if !down { sendInput.yield(.release(button: name, events: events)); return }
+        guard !inputHeld else { return }
         guard let id = ((NSApp.keyWindow as? ZenWindow) ?? lastPressed)?.guestID, windows[id] != nil else { enqueue(events); return }
         sendInput.yield(.press(id, button: name, events: events))
     }
 
     func modifiers(code: UInt16, flags: NSEvent.ModifierFlags) {
+        guard !inputHeld else { return }
         enqueue(GuestKeyMap.modifierEvents(keyCode: Int(code), flags: flags.rawValue))
     }
 

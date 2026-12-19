@@ -6,6 +6,7 @@
 
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -28,6 +29,8 @@ pub enum Event {
     ChannelPrepared { seq: u64, epoch: u64, result: Result<(), String> },
     /// A worker finished a game disk job (`Output::GameDisk`).
     GameDiskDone { seq: u64, epoch: u64, result: Result<Option<u32>, String> },
+    /// The event log reader read events (`Output::WatchEvents`).
+    GuestEvents { epoch: u64, events: Vec<crate::events::RawEvent>, backlog_done: bool },
     /// Stop the service (SCM stop/shutdown, or a test).
     Stop,
 }
@@ -141,6 +144,21 @@ pub struct Workers {
     pub tx: Sender<Event>,
     pub prepare_channel: PrepareChannel,
     pub game_disk: GameDisk,
+    pub events: EventReader,
+}
+
+/// Reads the event log for a watch until `stop` is set, posting what it
+/// reads with `post(events, backlog_done)`; runs on its own thread.
+pub type EventReader = Arc<dyn Fn(&crate::events::Spec, &AtomicBool, &dyn Fn(Vec<crate::events::RawEvent>, bool) -> bool) + Send + Sync>;
+
+/// A reader for platforms without an event log: only says the (empty)
+/// backlog is done.
+pub fn no_event_log() -> EventReader {
+    Arc::new(|spec, _stop, post| {
+        if spec.since_boot {
+            post(Vec::new(), true);
+        }
+    })
 }
 
 /// Runs the router until [`Event::Stop`].
@@ -148,12 +166,14 @@ pub fn run(mut router: Router, rx: Receiver<Event>, workers: Workers) {
     let mut host: Option<Writer> = None;
     let mut last_close = String::new();
     let mut session: Option<SessionConn> = None;
+    let mut reader_stop: Option<Arc<AtomicBool>> = None;
     for event in rx {
         let outputs = match event {
             Event::Stop => break,
             Event::SessionState(state) => router.handle(Input::SessionState(state)),
             Event::ChannelPrepared { seq, epoch, result } => router.handle(Input::ChannelPrepared { seq, epoch, result }),
             Event::GameDiskDone { seq, epoch, result } => router.handle(Input::GameDiskDone { seq, epoch, result }),
+            Event::GuestEvents { epoch, events, backlog_done } => router.handle(Input::GuestEvents { epoch, events, backlog_done }),
             Event::HostOpened(w) => {
                 host = Some(w);
                 router.start()
@@ -235,6 +255,25 @@ pub fn run(mut router: Router, rx: Receiver<Event>, workers: Workers) {
                         let _ = workers.tx.send(Event::ChannelPrepared { seq, epoch, result: Err(format!("no worker thread: {e}")) });
                     }
                 }
+                Output::WatchEvents { epoch, spec } => {
+                    if let Some(stop) = reader_stop.take() {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                    let Some(spec) = spec else { continue };
+                    let stop = Arc::new(AtomicBool::new(false));
+                    reader_stop = Some(stop.clone());
+                    let tx = workers.tx.clone();
+                    let read = workers.events.clone();
+                    let spawned = thread::Builder::new().name("eventlog".into()).spawn(move || {
+                        let post = |events: Vec<crate::events::RawEvent>, backlog_done: bool| -> bool {
+                            !stop.load(Ordering::SeqCst) && tx.send(Event::GuestEvents { epoch, events, backlog_done }).is_ok()
+                        };
+                        read(&spec, &stop, &post);
+                    });
+                    if let Err(e) = spawned {
+                        crate::log(&format!("no event log thread: {e}"));
+                    }
+                }
                 Output::GameDisk { seq, epoch, op } => {
                     let tx = workers.tx.clone();
                     let job = workers.game_disk.clone();
@@ -248,6 +287,9 @@ pub fn run(mut router: Router, rx: Receiver<Event>, workers: Workers) {
                 }
             }
         }
+    }
+    if let Some(stop) = reader_stop.take() {
+        stop.store(true, Ordering::SeqCst);
     }
     if let Some((_, _, close)) = session.take() {
         close();
@@ -346,6 +388,7 @@ mod tests {
                 if name == "probe" { Ok(()) } else { Err("port never appeared".into()) }
             }),
             game_disk: Arc::new(|_| Ok(None)),
+            events: no_event_log(),
         };
         let loop_thread = thread::spawn(move || run(Router::new("svc test", info), rx, workers));
 
@@ -375,7 +418,7 @@ mod tests {
         assert_eq!(sess.recv().reply_to, sh);
         assert_eq!(sess.recv().body, Some(Body::Hello(hello)), "the host's Hello is forwarded");
         let Some(Body::Hello(again)) = host.recv().body else { panic!("fresh Hello to the host") };
-        assert_eq!(again.capabilities, ["apps.v1", "channel.v1", "core.v1", "gamedisk.v1", "system.v1"]);
+        assert_eq!(again.capabilities, ["apps.v1", "channel.v1", "core.v1", "events.v1", "gamedisk.v1", "system.v1"]);
 
         // A host request travels to the session agent and back.
         let req = host.send(0, Body::ListApps(ListApps {}));
@@ -388,7 +431,7 @@ mod tests {
         // Session agent goes away: capabilities drop back to the service's own.
         sess.stream.shutdown(std::net::Shutdown::Both).unwrap();
         let Some(Body::Hello(after)) = host.recv().body else { panic!() };
-        assert_eq!(after.capabilities, ["channel.v1", "core.v1", "gamedisk.v1", "system.v1"]);
+        assert_eq!(after.capabilities, ["channel.v1", "core.v1", "events.v1", "gamedisk.v1", "system.v1"]);
         let p = host.send(0, Body::Ping(Ping { nonce: 5 }));
         assert_eq!(host.recv().reply_to, p);
 

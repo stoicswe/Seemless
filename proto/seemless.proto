@@ -64,6 +64,7 @@ message Envelope {
     FullscreenState fullscreen_state = 55;
     CursorShape cursor_shape = 56;
     SetAtlas set_atlas = 57;
+    SetPointerHidden set_pointer_hidden = 58;
 
     // Apps and shell: 70-99
     ListApps list_apps = 70;
@@ -88,6 +89,7 @@ message Envelope {
     DragLeave drag_leave = 104;
     Drop drop = 105;
     DragStart drag_start = 106;
+    ClipboardData clipboard_data = 107;
 
     // Notifications (notifications.v1): 120-139. The toast itself is
     // `Notification` (77) above.
@@ -114,6 +116,13 @@ message Envelope {
     UnmountGameDisk unmount_game_disk = 147;
     InstallDependency install_dependency = 148;
     DependencyResult dependency_result = 149;
+
+    // Windows' event log (events.v1, agent 0.0.30; docs/06 "Service:
+    // Windows event log"): 150-151. Interactive launches (shell.v1, agent
+    // 0.0.30; docs/06 "Session agent: interactive programs"): 152.
+    WatchEvents watch_events = 150;
+    GuestEvents guest_events = 151;
+    ProcessInput process_input = 152;
   }
 }
 
@@ -188,7 +197,14 @@ message SessionState {
   bool logged_on = 1;
   bool locked = 2;
   string user = 3;
+  // The console's input desktop is Windows' secure desktop (`Winlogon`):
+  // a UAC prompt, Ctrl+Alt+Del, the lock or sign-in screen (agent 0.0.28).
   bool secure_desktop = 4;
+  // While secure_desktop: the UAC prompt's rectangle on the secure desktop
+  // in guest display pixels (consent.exe's dialog), absent when the secure
+  // desktop shows something else. Untrusted: the host clips it to the
+  // display and falls back to the whole display (docs/05 "Elevated windows").
+  Rect secure_prompt = 5;
 }
 
 enum Appearance {
@@ -401,6 +417,19 @@ message AtlasFrame {
 // this guest) / INTERNAL.
 message SetAtlas {
   bool enabled = 1;
+}
+
+// Request (windows.v1, agent 0.0.26): hide Windows' own pointer (docs/05
+// "Pointer"). UTM's viogpu3d draws a software cursor into the scanout, so it
+// is in the atlas and in tier 2 crops; Zen shows only the Mac pointer. While
+// hidden, the session agent replaces Windows' standard system cursors with
+// transparent ones (SetSystemCursor) and keeps reporting CursorShape. A
+// lease, like SetAtlas: the host repeats {hidden: true} at least every 2 s;
+// the agent restores the cursors (SPI_SETCURSORS) 6 s after the last one, on
+// {hidden: false}, on a new host Hello, and when it starts or exits. Reply:
+// Ack, or Error UNSUPPORTED from an older agent (its pointer stays drawn).
+message SetPointerHidden {
+  bool hidden = 1;
 }
 
 // The guest's foreground window changed; id 0: not a window the agent reports.
@@ -727,6 +756,10 @@ message LaunchProcess {
   Wait wait = 6;
   // Pipe stdout/stderr back (console programs only; ignored for GUI ones).
   bool capture_output = 7;
+  // shell.v1: also a stdin pipe fed by ProcessInput; output captured; no
+  // total output cap (the rate cap stays). Console programs only (INVALID
+  // otherwise), at most 4 at once (BUSY). Ended (forced) when the host goes.
+  bool interactive = 8;
 }
 
 // Reply to LaunchProcess.
@@ -747,6 +780,18 @@ message ProcessOutput {
   uint64 launch_id = 1;
   bool stderr = 2;
   bytes data = 3;
+  // Bytes of this stream dropped over the rate cap just before this chunk.
+  uint64 dropped = 4;
+}
+
+// Request (shell.v1): bytes for an interactive launch's stdin, in order;
+// close: close stdin after them. Reply Ack, or Error (INVALID: unknown,
+// ended or not interactive launch, data over 4 KiB, input after close;
+// BUSY: over 64 KiB waiting to be written).
+message ProcessInput {
+  uint64 launch_id = 1;
+  bytes data = 2;
+  bool close = 3;
 }
 
 // Event: the launch ended (per its Wait). Sent once; the id is then free.
@@ -851,6 +896,23 @@ message ClipboardRequest {
   DataFormat format = 2;
 }
 
+// Request (clipboard.v1, agent 0.0.29, WP4.5a): Mac → Windows. The host's
+// clipboard, sent whole while a guest window is frontmost (docs/06 "Session
+// agent: clipboard"); the agent replaces the Windows clipboard with it.
+// Each format at most once, at most 4 items: TEXT = UTF-8 (<= 512 KiB), PNG =
+// a whole PNG (<= 768 KiB); <= 960 KiB in all. serial != 0, from the host.
+// Reply: Ack once the clipboard is set; Error INVALID (refused, clipboard
+// untouched), BUSY (another program holds the clipboard) or UNSUPPORTED.
+message ClipboardData {
+  uint64 serial = 1;
+  repeated ClipboardItem items = 2;
+}
+
+message ClipboardItem {
+  DataFormat format = 1;
+  bytes data = 2;
+}
+
 message DragEnter {
   uint64 window_id = 1;
   Point point = 2;
@@ -875,4 +937,54 @@ message Drop {
 message DragStart {
   repeated DataFormat formats = 1;
   uint64 preview_icon_id = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Windows' event log (events.v1, the service)
+
+enum EventLevel {
+  EVENT_LEVEL_UNSPECIFIED = 0;
+  EVENT_LEVEL_CRITICAL = 1;
+  EVENT_LEVEL_ERROR = 2;
+  EVENT_LEVEL_WARNING = 3;
+  EVENT_LEVEL_INFORMATION = 4;
+  EVENT_LEVEL_VERBOSE = 5;
+}
+
+// Request; reply Ack or Error INVALID. Replaces any earlier watch of this
+// host connection; a new host Hello stops it.
+message WatchEvents {
+  // false: stop watching.
+  bool watch = 1;
+  // The most verbose level wanted (UNSPECIFIED = INFORMATION).
+  EventLevel min_level = 2;
+  // From: System, Application, Setup, Seemless (the agent's own log lines).
+  // Empty = System and Application.
+  repeated string channels = 3;
+  // First send the events since Windows started (the newest `backlog`).
+  bool since_boot = 4;
+  // Backlog size: 0 = 1000, at most 5000.
+  uint32 backlog = 5;
+}
+
+message GuestEvent {
+  uint64 record_id = 1;
+  string channel = 2;
+  string provider = 3;
+  uint32 event_id = 4;
+  EventLevel level = 5;
+  int64 time_unix_ms = 6;
+  // The formatted message, at most 2048 bytes.
+  string message = 7;
+  // Part of the since-boot backlog.
+  bool backlog = 8;
+}
+
+// Event: at most 64 events and 256 KiB per message.
+message GuestEvents {
+  repeated GuestEvent events = 1;
+  // Live events dropped over the rate cap since the last message.
+  uint32 dropped = 2;
+  // The since-boot backlog is complete (sent once per watch).
+  bool backlog_done = 3;
 }

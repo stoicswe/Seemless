@@ -517,6 +517,57 @@ pub fn spawn_sink_window() -> std::io::Result<()> {
     Ok(())
 }
 
+// MARK: Hiding Windows' pointer (SetPointerHidden)
+
+/// Blanks (`true`) or restores (`false`) Windows' system cursors (docs/05
+/// "Pointer"). UTM's viogpu3d draws a software cursor into the scanout, so
+/// the host cannot leave it out of Zen's pixels; transparent system cursors
+/// draw nothing. `SetSystemCursor` swaps the image behind the shared handle
+/// (the handles the cursor watch compares stay valid), so `CursorShape`
+/// keeps working. Restoring reloads the user's scheme (`SPI_SETCURSORS`).
+/// Returns a line for the log.
+pub fn hide_system_cursors(hidden: bool) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateCursor, SetSystemCursor, SM_CXCURSOR, SM_CYCURSOR};
+    if !hidden {
+        return restore_system_cursors();
+    }
+    let w = unsafe { GetSystemMetrics(SM_CXCURSOR) }.clamp(16, 256);
+    let h = unsafe { GetSystemMetrics(SM_CYCURSOR) }.clamp(16, 256);
+    // Monochrome masks, rows padded to 16 bits: AND all ones keeps the
+    // screen, XOR all zeros changes nothing.
+    let row = ((w as usize + 15) / 16) * 2;
+    let and_mask = vec![0xFFu8; row * h as usize];
+    let xor_mask = vec![0u8; row * h as usize];
+    let instance = unsafe { GetModuleHandleW(null_mut()) };
+    let (mut done, mut failed) = (0, Vec::new());
+    for id in crate::windows::blanked_cursor_ids() {
+        // SetSystemCursor takes ownership of (destroys) the handle: one each.
+        let cur = unsafe { CreateCursor(instance, 0, 0, w, h, and_mask.as_ptr().cast(), xor_mask.as_ptr().cast()) };
+        if cur.is_null() || unsafe { SetSystemCursor(cur, id) } == 0 {
+            failed.push(id);
+        } else {
+            done += 1;
+        }
+    }
+    if failed.is_empty() {
+        format!("pointer: Windows' cursors hidden ({done})")
+    } else {
+        format!("pointer: Windows' cursors hidden ({done}), not {failed:?}: {}", std::io::Error::last_os_error())
+    }
+}
+
+/// Gives Windows its cursors back (the user's scheme from the registry).
+/// Harmless when nothing was blanked: run at agent start (after a crash
+/// left them blank), on exit and on a panic.
+pub fn restore_system_cursors() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SPI_SETCURSORS;
+    if unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0) } != 0 {
+        "pointer: Windows' cursors restored".into()
+    } else {
+        format!("pointer: restoring Windows' cursors failed: {}", std::io::Error::last_os_error())
+    }
+}
+
 // MARK: Cursor shape
 
 /// How often the pointer's shape is read (once a frame).

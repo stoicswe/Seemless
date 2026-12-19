@@ -37,6 +37,9 @@ public struct AppLaunchArguments: Sendable, Equatable {
         /// `start:<vm>`: select the VM and start it as the Start button does
         /// (checks of what happens at start, e.g. the automatic tools install).
         case start(String)
+        /// `log:<vm>`: select the VM and show its Log/Terminal view
+        /// (docs/05 "Log/Terminal page").
+        case log(String)
 
         public init?(_ text: String) {
             switch text {
@@ -55,6 +58,7 @@ public struct AppLaunchArguments: Sendable, Equatable {
                 case "display": self = .display(vm)
                 case "zen": self = .zen(vm)
                 case "start": self = .start(vm)
+                case "log": self = .log(vm)
                 default: return nil
                 }
             }

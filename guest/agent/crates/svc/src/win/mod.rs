@@ -2,6 +2,7 @@
 //!
 //! `seemless-agent-svc.exe`            run as the `SeemlessAgent` service (SCM)
 //! `seemless-agent-svc.exe console`    the same loop in a console (debugging)
+//! `seemless-agent-svc.exe desktop-watch` the secure desktop watcher (started by the service in the console session)
 //! `seemless-agent-svc.exe gamedvr`    print the game capture settings (`gamedvr apply` applies them first)
 //! `seemless-agent-svc.exe info`       print GuestInfo and exit
 //! `seemless-agent-svc.exe power`      print the power settings (`power apply` applies them first)
@@ -12,11 +13,13 @@
 //! (`sc.exe`; auto-start, restart on failure).
 
 pub mod channels;
+pub mod eventlog;
 pub mod gamedisk;
 pub mod gamedvr;
 pub mod info;
 pub mod power;
 pub mod runtimes;
+pub mod secure_desktop;
 pub mod sounds;
 pub mod supervisor;
 pub mod system;
@@ -134,6 +137,10 @@ fn serve_until_stopped(supervise: bool) {
     if let Err(e) = system::spawn_poller(tx.clone()) {
         crate::log(&format!("session-state thread: {e}"));
     }
+    // The secure desktop and its UAC prompt (agent 0.0.28, docs/06 "System").
+    if let Err(e) = secure_desktop::spawn(tx.clone()) {
+        crate::log(&format!("secure desktop thread: {e}"));
+    }
 
     let supervisor = match transport::win::PipeServer::new() {
         Ok(mut pipe) => {
@@ -168,7 +175,7 @@ fn serve_until_stopped(supervise: bool) {
         }
     };
 
-    let workers = serve::Workers { tx: tx.clone(), prepare_channel: Arc::new(channels::prepare), game_disk: Arc::new(gamedisk::run) };
+    let workers = serve::Workers { tx: tx.clone(), prepare_channel: Arc::new(channels::prepare), game_disk: Arc::new(gamedisk::run), events: Arc::new(eventlog::read) };
     serve::run(router, rx, workers);
     if let Some(close) = host_close.lock().ok().and_then(|mut g| g.take()) {
         close();
@@ -235,10 +242,11 @@ pub fn main() {
             if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
                 let err = unsafe { GetLastError() };
                 eprintln!("seemless-agent-svc: not started by the service manager (error {err}).");
-                eprintln!("Usage: seemless-agent-svc [console [--supervise] | gamedvr [apply] | info | power [apply] | runtimes [install] | sounds [off|on]]  (install with install.cmd)");
+                eprintln!("Usage: seemless-agent-svc [console [--supervise] | gamedvr [apply] | info | power [apply] | runtimes [install] | sounds [off|on] | desktop-watch]  (install with install.cmd)");
                 std::process::exit(2);
             }
         }
+        Some("desktop-watch") => std::process::exit(secure_desktop::run_watcher()),
         Some("console") => serve_until_stopped(args.iter().any(|a| a == "--supervise")),
         Some("info") => {
             let i = info::guest_info(&crate::build_string("seemless-agent-svc"));
@@ -261,7 +269,7 @@ pub fn main() {
             print!("{}", power::dump());
         }
         Some(other) => {
-            eprintln!("unknown command {other:?}. Usage: seemless-agent-svc [console [--supervise] | gamedvr [apply] | info | power [apply] | runtimes [install] | sounds [off|on]]");
+            eprintln!("unknown command {other:?}. Usage: seemless-agent-svc [console [--supervise] | gamedvr [apply] | info | power [apply] | runtimes [install] | sounds [off|on] | desktop-watch]");
             std::process::exit(2);
         }
     }

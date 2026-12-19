@@ -42,13 +42,13 @@ use windows_sys::Win32::Security::{
     AddMandatoryAce, GetLengthSid, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, SetSecurityDescriptorSacl,
     TokenDefaultDacl, TokenIntegrityLevel, TokenUser, ACL, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_DEFAULT_DACL, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
 };
-use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetFileAttributesW, ReadFile, FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES};
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetFileAttributesW, ReadFile, WriteFile, FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES};
 use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus, OVERLAPPED};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation, JobObjectBasicProcessIdList, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -213,7 +213,57 @@ type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 pub struct Win32Spawner {
     sink: Sink,
     launches: Arc<Mutex<HashMap<u64, Arc<Shared>>>>,
+    /// Interactive launches' stdin writers (shell.v1).
+    inputs: HashMap<u64, Input>,
     system32: String,
+}
+
+/// An interactive launch's stdin: a queue drained by a writer thread.
+struct Input {
+    tx: std::sync::mpsc::Sender<Option<Vec<u8>>>,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    done: Arc<AtomicBool>,
+}
+
+/// Writes queued bytes to `pipe` until a `None` (close), a write error, or
+/// the launch's end.
+fn spawn_writer(id: u64, pipe: Owned, shared: Arc<Shared>, sink: Sink) -> Input {
+    let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+    let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let (q, d) = (queued.clone(), done.clone());
+    let spawned = std::thread::Builder::new().name(format!("launch {id} stdin")).spawn(move || {
+        let pipe = pipe;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Some(data)) => {
+                    let mut off = 0;
+                    while off < data.len() {
+                        let mut n = 0u32;
+                        let ok = unsafe { WriteFile(pipe.0, data[off..].as_ptr(), (data.len() - off) as u32, &mut n, null_mut()) };
+                        if ok == 0 || n == 0 {
+                            sink(Event::Log(format!("launch {id}: stdin closed by the program ({})", std::io::Error::last_os_error())));
+                            d.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        off += n as usize;
+                    }
+                    q.fetch_sub(data.len(), Ordering::SeqCst);
+                }
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if shared.ended.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            }
+        }
+        d.store(true, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        done.store(true, Ordering::SeqCst);
+    }
+    Input { tx, queued, done }
 }
 
 impl Win32Spawner {
@@ -221,7 +271,7 @@ impl Win32Spawner {
         let mut buf = [0u16; 260];
         let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
         let system32 = if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { r"C:\Windows\System32".into() };
-        Self { sink: Arc::new(sink), launches: Arc::new(Mutex::new(HashMap::new())), system32 }
+        Self { sink: Arc::new(sink), launches: Arc::new(Mutex::new(HashMap::new())), inputs: HashMap::new(), system32 }
     }
 }
 
@@ -296,6 +346,28 @@ fn capture_pipe(parent: HANDLE) -> Result<Capture, String> {
         return Err(last_error("duplicating the pipe into the shell"));
     }
     Ok(Capture { read, remote })
+}
+
+/// A pipe whose read end lives in `parent` (inheritable there): a child's stdin.
+struct Feed {
+    write: Owned,
+    /// The read end's value in the parent's handle table.
+    remote: HANDLE,
+}
+
+fn input_pipe(parent: HANDLE) -> Result<Feed, String> {
+    let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: FALSE };
+    let (mut r, mut w) = (null_mut(), null_mut());
+    if unsafe { CreatePipe(&mut r, &mut w, &sa, 64 * 1024) } == 0 {
+        return Err(last_error("CreatePipe"));
+    }
+    let read = Owned(r);
+    let write = Owned(w);
+    let mut remote: HANDLE = null_mut();
+    if unsafe { windows_sys::Win32::Foundation::DuplicateHandle(GetCurrentProcess(), read.0, parent, &mut remote, 0, TRUE, DUPLICATE_SAME_ACCESS) } == 0 {
+        return Err(last_error("duplicating the stdin pipe into the shell"));
+    }
+    Ok(Feed { write, remote })
 }
 
 fn close_remote(parent: HANDLE, h: HANDLE) {
@@ -375,7 +447,7 @@ impl ShellSecurity {
 }
 
 /// `CreateProcessW` with `parent` as the parent process, suspended.
-fn create_as_child_of(parent: HANDLE, exe: &str, command_line: &str, cwd: &str, stdio: Option<(HANDLE, HANDLE)>, console: bool) -> Result<PROCESS_INFORMATION, String> {
+fn create_as_child_of(parent: HANDLE, exe: &str, command_line: &str, cwd: &str, stdio: Option<(HANDLE, HANDLE)>, stdin: Option<HANDLE>, console: bool) -> Result<PROCESS_INFORMATION, String> {
     let count = if stdio.is_some() { 2 } else { 1 };
     let mut size = 0usize;
     unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
@@ -395,8 +467,11 @@ fn create_as_child_of(parent: HANDLE, exe: &str, command_line: &str, cwd: &str, 
     if unsafe { UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize, (&parent_value as *const HANDLE).cast(), size_of::<HANDLE>(), null_mut(), null()) } == 0 {
         return Err(last_error("parent process attribute"));
     }
-    let handles: [HANDLE; 2] = stdio.map_or([null_mut(), null_mut()], |(o, e)| [o, e]);
-    if stdio.is_some() && unsafe { UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, handles.as_ptr().cast(), size_of::<[HANDLE; 2]>(), null_mut(), null()) } == 0 {
+    let mut handles: Vec<HANDLE> = stdio.map_or(Vec::new(), |(o, e)| vec![o, e]);
+    if stdio.is_some() {
+        handles.extend(stdin);
+    }
+    if stdio.is_some() && unsafe { UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, handles.as_ptr().cast(), handles.len() * size_of::<HANDLE>(), null_mut(), null()) } == 0 {
         return Err(last_error("handle list attribute"));
     }
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
@@ -408,6 +483,7 @@ fn create_as_child_of(parent: HANDLE, exe: &str, command_line: &str, cwd: &str, 
         si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
         si.StartupInfo.hStdOutput = o;
         si.StartupInfo.hStdError = e;
+        si.StartupInfo.hStdInput = stdin.unwrap_or(null_mut());
     }
     let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
     if console {
@@ -445,6 +521,16 @@ fn new_job(id: u64) -> Result<(Owned, Owned), String> {
     let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: id as usize as *mut _, CompletionPort: port.0 };
     if unsafe { SetInformationJobObject(job.0, JobObjectAssociateCompletionPortInformation, (&assoc as *const JOBOBJECT_ASSOCIATE_COMPLETION_PORT).cast(), size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32) } == 0 {
         return Err(last_error("job completion port"));
+    }
+    // A child may leave the job when it asks to (`CREATE_BREAKAWAY_FROM_JOB`),
+    // as it can on Windows outside a job. Without this Windows refuses such a
+    // CreateProcess with ERROR_ACCESS_DENIED: Ubisoft's game starter starts
+    // Ubisoft Connect that way, so Rainbow Six Siege quit with 42 (0.0.25).
+    // Children that don't ask stay in the job and `WAIT_TREE` still waits.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    if unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32) } == 0 {
+        return Err(last_error("job limits"));
     }
     Ok((job, port))
 }
@@ -541,7 +627,7 @@ fn activate_unelevated(parent: HANDLE, aumid: &str, args: &str) -> Result<u32, S
         line.push_str(" --args ");
         crate::process::quote(args, &mut line);
     }
-    let pi = create_as_child_of(parent, &me, &line, "", None, false)?;
+    let pi = create_as_child_of(parent, &me, &line, "", None, None, false)?;
     let process = Owned(pi.hProcess);
     let _thread = Owned(pi.hThread);
     unsafe { ResumeThread(pi.hThread) };
@@ -666,6 +752,7 @@ impl Spawner for Win32Spawner {
         let id = plan.launch_id;
         let (job, port) = new_job(id).map_err(internal)?;
         let mut outputs = Vec::new();
+        let mut feed_write: Option<Owned> = None;
         let (pid, process, exe, capturing, how, job) = match &plan.program {
             Program::Exe { exe, command_line, cwd } => {
                 check_file(exe)?;
@@ -673,14 +760,22 @@ impl Spawner for Win32Spawner {
                     check_dir(cwd)?;
                 }
                 let console = is_console(exe);
+                if plan.interactive && !console {
+                    return Err(Refusal::invalid("interactive launches need a console program"));
+                }
                 let capturing = plan.capture_output && console;
                 let (out, err) = if capturing { (Some(capture_pipe(parent.0).map_err(internal)?), Some(capture_pipe(parent.0).map_err(internal)?)) } else { (None, None) };
+                let feed = if plan.interactive { Some(input_pipe(parent.0).map_err(internal)?) } else { None };
                 let stdio = out.as_ref().zip(err.as_ref()).map(|(o, e)| (o.remote, e.remote));
-                let made = create_as_child_of(parent.0, exe, command_line, cwd, stdio, console);
+                let made = create_as_child_of(parent.0, exe, command_line, cwd, stdio, feed.as_ref().map(|f| f.remote), console);
                 if let Some((o, e)) = stdio {
                     close_remote(parent.0, o);
                     close_remote(parent.0, e);
                 }
+                if let Some(f) = &feed {
+                    close_remote(parent.0, f.remote);
+                }
+                feed_write = feed.map(|f| f.write);
                 let pi = made.map_err(|e| {
                     // ERROR_ELEVATION_REQUIRED (740): the exe asks for admin.
                     if e.contains("(os error 740)") { Refusal::denied(format!("{e}: the program asks to run as administrator")) } else { internal(e) }
@@ -733,6 +828,10 @@ impl Spawner for Win32Spawner {
             followed: Mutex::new(HashMap::new()),
         });
         self.launches.lock().unwrap().insert(id, shared.clone());
+        self.inputs.retain(|_, i| !i.done.load(Ordering::SeqCst));
+        if let Some(w) = feed_write {
+            self.inputs.insert(id, spawn_writer(id, w, shared.clone(), self.sink.clone()));
+        }
         watch(shared, plan.wait_tree, outputs, self.sink.clone(), self.launches.clone());
         Ok(Started { pid, exe, capturing, how })
     }
@@ -768,7 +867,31 @@ impl Spawner for Win32Spawner {
             .map_err(|e| format!("terminate thread: {e}"))
     }
 
+    fn write_input(&mut self, id: u64, data: Vec<u8>, close: bool) -> Result<(), Refusal> {
+        let Some(input) = self.inputs.get(&id) else { return Err(Refusal::invalid(format!("launch {id} has no stdin"))) };
+        if input.done.load(Ordering::SeqCst) {
+            self.inputs.remove(&id);
+            return Err(Refusal::invalid(format!("launch {id}: stdin is closed")));
+        }
+        if input.queued.load(Ordering::SeqCst) + data.len() > crate::process::MAX_INPUT_QUEUED {
+            return Err(Refusal { code: proto::v1::error::Code::Busy, message: "input queue full".into() });
+        }
+        if !data.is_empty() {
+            input.queued.fetch_add(data.len(), Ordering::SeqCst);
+            if input.tx.send(Some(data)).is_err() {
+                self.inputs.remove(&id);
+                return Err(Refusal::invalid(format!("launch {id}: stdin is closed")));
+            }
+        }
+        if close {
+            let _ = input.tx.send(None);
+            self.inputs.remove(&id);
+        }
+        Ok(())
+    }
+
     fn detach(&mut self, id: u64) {
+        self.inputs.remove(&id);
         if let Some(shared) = self.launches.lock().unwrap().remove(&id) {
             unsafe { PostQueuedCompletionStatus(shared.port.0, DETACH, 0, null()) };
         }

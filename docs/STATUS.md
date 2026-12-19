@@ -1,6 +1,6 @@
 # Status
 
-Updated: 2026-12-15 (FineWine runner survives a closed stdout/stderr: it aborted on EPIPE (`NSFileHandleOperationException` from `FileHandle.write`) three times on 2026-12-15 when FineWine had closed its pipe, e.g. on a progress note; output now goes through `write(2)` and is dropped once the reader is gone, exit status and result file unchanged, contract test added; No more "ms-gamingoverlay" prompt when a game starts on Lean VMs: agent 0.0.24 turns Game DVR off while the Xbox Game Bar is absent (policy, default profile, user), Lean recipe `registry/game-dvr.reg` for new installs; reproduced and fixed on wp42 with a renamed fullscreen test program, seen in screendumps; Monitor resolution: Windows' resolution follows the Mac's built-in display by default (points with standard scaling, pixels with Retina), per-VM override in VM Settings ▸ Display and `vm set --resolution auto|WxH`; Zen, the VM start and the desktop window ask again until Windows takes it; checked on p2 at boot (1920×1080 saved → 1512×982), Zen's re-ask not run on a VM; WP7.1 game mode: a full-screen Windows game in Zen goes native macOS full screen after 500 ms in front, letterboxed, MetalFX-upscaled when smaller than the screen, and leaves when the game does; agent 0.0.23 takes the atlas overlay down while a game is in front (it hid full-screen games in black), detects exclusive mode changes and SDL-style windows; checked on wp42 and p2 with `guest/tools/fullscreentest`, per-app hosts on and off; the picture not seen by eye; Runner shows the VM's screen when Windows hasn't started after 60 s, then restarts it once at 3 min, both as `vm:` lines; agent 0.0.22 forces programs closed 15 s into a Seemless shutdown. Owner's second failed Play fixed: quitting Seemless cut Windows' shutdown short (power button only, 30 s), so the next boot stopped in the firmware; quit and Stop now ask Windows through the agent over Zen's held connection and wait 90 s, and the runner restarts a VM it started whose Windows never began within 3 min; FineWine VM loading progress: the runner prints `seemless: vm: …` steps (starting Seemless, starting/resuming the VM, waiting for Windows, updating Seemless Tools, ready) for FineWine's loading window, pinned in §2A.12 with fixtures, a VM held by another process fails in 2 s; checked cold on wp42 through build/app; Runner work no longer flashes the desktop window: owner's first real Play showed Seemless's desktop window opening and closing every ~2 s while FineWine prepared the game; Zen now holds with no window while the runner uses the VM (`RunnerZenHold`), checked on wp42 through build/app, and Windows' AutoPlay toasts for Seemless's own drives (SLFILE, SLRUN, game disks now labelled SLGAME) are dismissed by the app; WP6.9e runner `play` done: Mac game folders mounted in Windows as exFAT game disks, writes applied after a clean unmount or kept pending, every exit path checked on wp42 with stand-ins, agent 0.0.21; `--deps auto` installs Steam's declared redistributables; works through the app, Seemless quit mid-game checked; FineWine's Steam Play stand-in passes through `play` (21 s cold, 38 Steam calls, 0 refused); real Steam left to the owner; Automatic guest tools updates: an agent older than the bundled tools is updated in place with no user action (app, `vm run`, FineWine runner/broker; never downgraded; backoff; Zen survives the restart); on the p2 test VM `vm run` updated 0.0.17 → 0.0.19 at boot in 9 s and the broker updated 0.0.19 → 0.0.20 over its own connection before a `channel`; the app/Zen path not run on a VM; WP6.9d runner `run-file` (§2A.10): Mac `.exe`/`.msi` on a read-only `SLFILE` USB drive, run unelevated; works through the app on wp42. WP6.9c runner byte channels (`channel.v1`, §2A.9): runner `channel` hot-adds a virtio-serial port with a QEMU socket in `/tmp/seemless-<uid>/chan/`, agent 0.0.20 `PrepareChannel` lets unelevated programs open it; on wp42 an unelevated program echoes 16 B and 4 KiB messages byte for byte (p50 ≈ 0.1 ms), also through the app: the bundled runner started Seemless and the stopped VM and returned the channel in 14 s; Real peripherals only, non-optional (docs/spikes/real-input-only.md): host input gate, QEMU patch 0006 (guest input only on the inherited seemless-input monitor), Seemless's own input automation in debug builds only, agent 0.0.19 drops injected guest input; checked on wp42 and with the owner's real keyboard and trackpad; Guest tools in the release and a tools CD for VMs without an agent (agent 0.0.18): the owner's release-built 'Windows 11' installed its agent, NetKVM, vioserial and viogpu3d by itself at start, `agent info` answers; every New VM path waits for the drivers; WP6.9 Track S: FineWine runner built; agent 0.0.17 `process.v1` starts programs unelevated with Explorer as parent, exit codes, job-tree waiting, terminate; `seemless-finewine-runner` in the bundle, app broker, Settings ▸ General ▸ FineWine; on 'Windows 11' `cmd.exe /c exit 7` gives 7, Notepad from a stopped VM appears as its own Mac app, closing it gives 0, SIGTERM 143; contract test passes; nothing checked by eye; FineWine runner: owner decided Q1–Q9 (FineWine side built in parallel, programs installed in the VM, shared VMs), runner contract v1 pinned, D18 Decided except the untried unelevated guest launch, WP6.9 in two parallel tracks; nothing built; Windows system sounds off by default (agent 0.0.16): only programs make sound; per-VM setting turns Windows' default scheme back on, also while running; checked on 'Windows 11' through the registry and the captured audio stream, not by ear; WP7.10e part: D3D12 pipeline cache (host PSO repeat −99%, variant −91–94%), Metal 4 gap profiled (DXIL at parity, DXBC/airconv +40% from fragment argument emission); Windows notifications on the Mac: guest toasts reach `seemlessctl agent notifications` on 'Windows 11' (agent 0.0.15, notifications.v1), the app posts them under the program's name; the macOS banner and click not checked by eye; Present as a physical PC: per-VM hardware identity (SMBIOS, ACPI OEM IDs, disk model via `patches/qemu/0004`, no hypervisor flag via `patches/qemu/0005`), off by default, checked on wp42 with `vm probe-identity`; Zen bench: `seemlessctl bench zen`, and Zen now draws only the windows that changed: presents −60/−89 %, Seemless CPU −24 % with 4 windows / 1 live, no WindowServer regression across interleaved repeats; tools update hang: QEMU virtio-serial bug fixed (`patches/qemu/0003`), host waits for the old agent to stop; App stack: DXMT umbrella is the app's D3D12 (vkd3d-proton a per-VM fallback), Apple's converter bundled unmodified, D3D11 181/181, ladder + sm66 pass on host and guest; Q12: published agent built with LLVM-MinGW (`aarch64-pc-windows-gnullvm`), no Microsoft CRT/SDK; live checks on 'Windows 11' match the MSVC build; WP7.10b part 2: DXIL through Apple's Metal Shader Converter 4.0.4, SM 6.6 + 16-bit, ladder + new sm66 compute check pass on host and guest; bundling waits for DXMT D3D12 in the app's stack; Minimal VM page and program filters: the Programs grid is the page, details in Info, filters Apps/Desktop/Store/Recent/System Tools/All saved per VM; Programs view: installed programs grid on the VM page, ListApps/Launch in agent 0.0.13; D17 for the app shell and kit: no `SEEMLESS_*` environment reads left; settings, typed launch arguments and `seemlessctl` options instead; D17 for Zen: Zen and per-app host switches are settings (`display.json`, `developer.json`), not environment variables; WP7.10d: D3D12 on a Metal 4 core by default (Metal 3 as a per-VM setting; no environment switches), ladder passes host + guest, slower than Metal 3 on draw-heavy lists; WP7.10b part 1: DXMT runs D3D12 in the guest, DXIL on, no overrides, frames = host; Agent robustness: guest never sleeps, session agent elevated, agent 0.0.12; Q13: the app downloads UTM's signed guest graphics driver, verified by SHA-256; WP7.10c: `seemlessctl bench d3d12`, vkd3d-proton baseline in `docs/bench/`; WP7.10a: DXMT's D3D12 built natively in one umbrella, host ladder rungs 1–3 pass; WP7.6: D3D12 route decided (D3c), DXIL passes in the guest with host overrides; WP5.3: Zen focus and input on the real agent, test script passes on wp42; WP5.2: Zen on the real agent's window feed, verified on wp42; WP6.8: per-app host processes, checked on a real Windows VM, the default; WP6.8b: program icons and Store-app names, agent 0.0.11; S5: atlas feasibility, design changed; WP5.4: tier 1 atlas, agent 0.0.10, one visual step left to the owner)
+Updated: 2026-12-19 (WP6.10 Log/Terminal page (agent 0.0.30, events.v1 + shell.v1): built and tested off-VM; the live check on 'Windows 11' is pending; Menus and popups in Zen with the atlas on: WinUI menus (Notepad's File/Edit/View) are separate owned popup windows the host never mirrored, so with the atlas on they opened in Windows but never on the Mac; transients now get non-activating Zen windows drawn from their slot, near-black margin keyed out, clicks sent without Activate; owner checked on 'Windows 11' ("Menus work", "Look right"); window controls and an elevated cmd's close worked, the session agent runs elevated; UAC prompts in Zen (D19, agent 0.0.28): Windows keeps its secure desktop; the agent's SYSTEM watcher reports it and the prompt's rectangle, and Zen shows one small "User Account Control" window cropped to the prompt while program windows hold their picture and input; checked live on 'Windows 11', owner clicked Yes; Windows' pointer kept out of Zen (agent 0.0.26, `SetPointerHidden` lease): the agent blanks Windows' system cursors while Zen holds it and restores them on every way out; checked live on 'Windows 11' with the atlas on and off (pointer absent from Zen's scanout, present in desktop mode); Rainbow Six Siege exited 42 through FineWine's runner: Seemless's launch job refused Ubisoft Connect's breakaway start (error 5); agent 0.0.25 allows breakaway; on 'Windows 11' Ubisoft Connect now starts and the game waits for it; next stop "Steam info is not available" (FineWine's Steam bridge); FineWine runner survives a closed stdout/stderr: it aborted on EPIPE (`NSFileHandleOperationException` from `FileHandle.write`) three times on 2026-12-15 when FineWine had closed its pipe, e.g. on a progress note; output now goes through `write(2)` and is dropped once the reader is gone, exit status and result file unchanged, contract test added; No more "ms-gamingoverlay" prompt when a game starts on Lean VMs: agent 0.0.24 turns Game DVR off while the Xbox Game Bar is absent (policy, default profile, user), Lean recipe `registry/game-dvr.reg` for new installs; reproduced and fixed on wp42 with a renamed fullscreen test program, seen in screendumps; Monitor resolution: Windows' resolution follows the Mac's built-in display by default (points with standard scaling, pixels with Retina), per-VM override in VM Settings ▸ Display and `vm set --resolution auto|WxH`; Zen, the VM start and the desktop window ask again until Windows takes it; checked on p2 at boot (1920×1080 saved → 1512×982), Zen's re-ask not run on a VM; WP7.1 game mode: a full-screen Windows game in Zen goes native macOS full screen after 500 ms in front, letterboxed, MetalFX-upscaled when smaller than the screen, and leaves when the game does; agent 0.0.23 takes the atlas overlay down while a game is in front (it hid full-screen games in black), detects exclusive mode changes and SDL-style windows; checked on wp42 and p2 with `guest/tools/fullscreentest`, per-app hosts on and off; the picture not seen by eye; Runner shows the VM's screen when Windows hasn't started after 60 s, then restarts it once at 3 min, both as `vm:` lines; agent 0.0.22 forces programs closed 15 s into a Seemless shutdown. Owner's second failed Play fixed: quitting Seemless cut Windows' shutdown short (power button only, 30 s), so the next boot stopped in the firmware; quit and Stop now ask Windows through the agent over Zen's held connection and wait 90 s, and the runner restarts a VM it started whose Windows never began within 3 min; FineWine VM loading progress: the runner prints `seemless: vm: …` steps (starting Seemless, starting/resuming the VM, waiting for Windows, updating Seemless Tools, ready) for FineWine's loading window, pinned in §2A.12 with fixtures, a VM held by another process fails in 2 s; checked cold on wp42 through build/app; Runner work no longer flashes the desktop window: owner's first real Play showed Seemless's desktop window opening and closing every ~2 s while FineWine prepared the game; Zen now holds with no window while the runner uses the VM (`RunnerZenHold`), checked on wp42 through build/app, and Windows' AutoPlay toasts for Seemless's own drives (SLFILE, SLRUN, game disks now labelled SLGAME) are dismissed by the app; WP6.9e runner `play` done: Mac game folders mounted in Windows as exFAT game disks, writes applied after a clean unmount or kept pending, every exit path checked on wp42 with stand-ins, agent 0.0.21; `--deps auto` installs Steam's declared redistributables; works through the app, Seemless quit mid-game checked; FineWine's Steam Play stand-in passes through `play` (21 s cold, 38 Steam calls, 0 refused); real Steam left to the owner; Automatic guest tools updates: an agent older than the bundled tools is updated in place with no user action (app, `vm run`, FineWine runner/broker; never downgraded; backoff; Zen survives the restart); on the p2 test VM `vm run` updated 0.0.17 → 0.0.19 at boot in 9 s and the broker updated 0.0.19 → 0.0.20 over its own connection before a `channel`; the app/Zen path not run on a VM; WP6.9d runner `run-file` (§2A.10): Mac `.exe`/`.msi` on a read-only `SLFILE` USB drive, run unelevated; works through the app on wp42. WP6.9c runner byte channels (`channel.v1`, §2A.9): runner `channel` hot-adds a virtio-serial port with a QEMU socket in `/tmp/seemless-<uid>/chan/`, agent 0.0.20 `PrepareChannel` lets unelevated programs open it; on wp42 an unelevated program echoes 16 B and 4 KiB messages byte for byte (p50 ≈ 0.1 ms), also through the app: the bundled runner started Seemless and the stopped VM and returned the channel in 14 s; Real peripherals only, non-optional (docs/spikes/real-input-only.md): host input gate, QEMU patch 0006 (guest input only on the inherited seemless-input monitor), Seemless's own input automation in debug builds only, agent 0.0.19 drops injected guest input; checked on wp42 and with the owner's real keyboard and trackpad; Guest tools in the release and a tools CD for VMs without an agent (agent 0.0.18): the owner's release-built 'Windows 11' installed its agent, NetKVM, vioserial and viogpu3d by itself at start, `agent info` answers; every New VM path waits for the drivers; WP6.9 Track S: FineWine runner built; agent 0.0.17 `process.v1` starts programs unelevated with Explorer as parent, exit codes, job-tree waiting, terminate; `seemless-finewine-runner` in the bundle, app broker, Settings ▸ General ▸ FineWine; on 'Windows 11' `cmd.exe /c exit 7` gives 7, Notepad from a stopped VM appears as its own Mac app, closing it gives 0, SIGTERM 143; contract test passes; nothing checked by eye; FineWine runner: owner decided Q1–Q9 (FineWine side built in parallel, programs installed in the VM, shared VMs), runner contract v1 pinned, D18 Decided except the untried unelevated guest launch, WP6.9 in two parallel tracks; nothing built; Windows system sounds off by default (agent 0.0.16): only programs make sound; per-VM setting turns Windows' default scheme back on, also while running; checked on 'Windows 11' through the registry and the captured audio stream, not by ear; WP7.10e part: D3D12 pipeline cache (host PSO repeat −99%, variant −91–94%), Metal 4 gap profiled (DXIL at parity, DXBC/airconv +40% from fragment argument emission); Windows notifications on the Mac: guest toasts reach `seemlessctl agent notifications` on 'Windows 11' (agent 0.0.15, notifications.v1), the app posts them under the program's name; the macOS banner and click not checked by eye; Present as a physical PC: per-VM hardware identity (SMBIOS, ACPI OEM IDs, disk model via `patches/qemu/0004`, no hypervisor flag via `patches/qemu/0005`), off by default, checked on wp42 with `vm probe-identity`; Zen bench: `seemlessctl bench zen`, and Zen now draws only the windows that changed: presents −60/−89 %, Seemless CPU −24 % with 4 windows / 1 live, no WindowServer regression across interleaved repeats; tools update hang: QEMU virtio-serial bug fixed (`patches/qemu/0003`), host waits for the old agent to stop; App stack: DXMT umbrella is the app's D3D12 (vkd3d-proton a per-VM fallback), Apple's converter bundled unmodified, D3D11 181/181, ladder + sm66 pass on host and guest; Q12: published agent built with LLVM-MinGW (`aarch64-pc-windows-gnullvm`), no Microsoft CRT/SDK; live checks on 'Windows 11' match the MSVC build; WP7.10b part 2: DXIL through Apple's Metal Shader Converter 4.0.4, SM 6.6 + 16-bit, ladder + new sm66 compute check pass on host and guest; bundling waits for DXMT D3D12 in the app's stack; Minimal VM page and program filters: the Programs grid is the page, details in Info, filters Apps/Desktop/Store/Recent/System Tools/All saved per VM; Programs view: installed programs grid on the VM page, ListApps/Launch in agent 0.0.13; D17 for the app shell and kit: no `SEEMLESS_*` environment reads left; settings, typed launch arguments and `seemlessctl` options instead; D17 for Zen: Zen and per-app host switches are settings (`display.json`, `developer.json`), not environment variables; WP7.10d: D3D12 on a Metal 4 core by default (Metal 3 as a per-VM setting; no environment switches), ladder passes host + guest, slower than Metal 3 on draw-heavy lists; WP7.10b part 1: DXMT runs D3D12 in the guest, DXIL on, no overrides, frames = host; Agent robustness: guest never sleeps, session agent elevated, agent 0.0.12; Q13: the app downloads UTM's signed guest graphics driver, verified by SHA-256; WP7.10c: `seemlessctl bench d3d12`, vkd3d-proton baseline in `docs/bench/`; WP7.10a: DXMT's D3D12 built natively in one umbrella, host ladder rungs 1–3 pass; WP7.6: D3D12 route decided (D3c), DXIL passes in the guest with host overrides; WP5.3: Zen focus and input on the real agent, test script passes on wp42; WP5.2: Zen on the real agent's window feed, verified on wp42; WP6.8: per-app host processes, checked on a real Windows VM, the default; WP6.8b: program icons and Store-app names, agent 0.0.11; S5: atlas feasibility, design changed; WP5.4: tier 1 atlas, agent 0.0.10, one visual step left to the owner)
 
 ## Open: FineWine's side of the runner is lost (2026-12-18)
 
@@ -18,6 +18,290 @@ add-on patch survive in Claude's side-session notes
 Seemless change needed; do not lower `formatVersion`.
 
 ## Done
+
+- **WP6.10 Log/Terminal page (agent 0.0.30) — built, live VM check
+  pending** (2026-12-19). Owner asked: "monitor what the status of the OS is as it is booting … track
+  the overall OS operations in real time in a separate "Log"/"Terminal"
+  section … split view for the OS logs/events (filterable by severity) and
+  another view that shows terminal command output … enter commands into
+  Powershell". Design: docs/05 "Log/Terminal page", docs/06 events.v1 and
+  shell.v1, D20.
+  - Proto: `WatchEvents`/`GuestEvents` (150/151), `ProcessInput` (152),
+    `LaunchProcess.interactive`, `ProcessOutput.dropped`, `EventLevel`.
+  - Agent 0.0.30: the service reads System/Application/Setup (never
+    Security) with wevtapi (`svc/src/win/eventlog.rs`, sans-IO
+    `svc/src/events.rs`: validation, XPath, pacing 200/s, batches ≤64 and
+    256 KiB, backlog ≤5000), the agent's own log lines as channel
+    `Seemless`; the session agent takes interactive launches (stdin pipe,
+    ≤4, 4 KiB inputs, 64 KiB queued, gaps reported; ended on host change).
+    `build-agent.sh` allows `wevtapi.dll`.
+  - Kit `Console/`: `VMActivityLog`, `GuestEventLog` (+ `GuestEventRepeats`),
+    `BootMonitor`, `TerminalFilter`/`TerminalScreen`, `GuestShell`
+    (PowerShell `-Command -`, each command base64-wrapped, prompt marker
+    with a nonce); mock agent: events backlog and a mock PowerShell.
+    `seemlessctl agent events|shell`, `vm boot-log`; `--open log:<vm>`.
+  - App `Console/`: `VMConsole`, `AppModel+Console`, `LogTerminalView`
+    (fourth toolbar segment, symbol `terminal`); Zen's broker/session and
+    the return watcher forward `GuestEvents`; with no holder the page opens
+    its own holding connection while shown and gives it up before Zen.
+  - Evidence: `scripts/check.sh` "All checks passed" (560 kit tests in 107
+    suites; agent svc 90, session 64; gnullvm check); agent 0.0.30 and the
+    tools ISO built. App page screenshot (`--capture-window`, throwaway
+    root, stopped VM): the fourth segment selected, log and terminal split
+    with "The VM isn't running." Not seen: anything with a running VM.
+  - Left: on 'Windows 11' (when the parent session frees it): snapshot,
+    tools 0.0.30, `vm boot-log`, `agent events --severity warning`,
+    `agent shell --command Get-Date`, then the app page.
+- **Menus and popups in Zen with the atlas on ✅** (2026-12-19, owner on
+  'Windows 11': Notepad's window controls did nothing with the atlas on;
+  "It also interferes with sub-windows of apps and sub-menus"; an
+  elevated program's close button didn't close it). Details and evidence:
+  docs/05 "Transients as built", docs/testing/seamless.md "Menus and window
+  controls with the atlas on".
+  - Cause (menus): a WinUI menu is its own owned top-level window
+    (`PopupWindowSiteBridge`, kind popup). The host mirrored only app
+    windows and dialogs; tier 2 showed menus inside the owner's desktop
+    crop, but an atlas slot holds one window, so with the atlas on the menu
+    opened in Windows and never on the Mac. Guest probe: clicks reached the
+    menu bar at the right point.
+  - Fix (Mac side only, no agent change): `ZenWindowInfo.isTransient`,
+    `ZenWindowModel.shown`; `ZenWindow.becomeTransient` (pop-up menu level,
+    never key/main, no Mac shadow or corner clip, follows the guest frame);
+    `ZenFocus.needsActivation(_:transient:)` (a click on a menu goes
+    without `Activate`, which Windows refuses for such windows, so the
+    click was dropped); `ZenTransientKey` + shader `fkey` (the atlas loses
+    alpha, so the menu's shadow margin arrived as a black frame; near-black
+    is drawn transparent). Also: `WindowCommand` failures are logged
+    instead of ignored.
+  - Tests: `swift test --package-path kit --filter
+    "ZenWindowModelTests|ZenFocusTests"` "Test run with 16 tests in 2
+    suites passed" (new: `transientsGetTheirOwnZenWindows`,
+    `pressesOnTransientsNeverActivate`, `transientsKeyOutTheirBlackMargin`);
+    `scripts/build-app.sh` builds; the Metal source compiles on this Mac
+    (`fkey` included). Full `swift test --package-path kit`: "Test run
+    with 560 tests in 107 suites passed after 32.846 seconds".
+  - Live (owner clicked): menus appear, work and "Look right"; minimise,
+    maximise, close work with the atlas on (the first report did not
+    reproduce; likely an invisible open menu or Snap Layouts flyout eating
+    the click, not proven); elevated cmd closed by its X;
+    `agent-svc.log` "session agent started (pid 2528, elevated)".
+  - Not checked: Win32 `#32768` menus, combo dropdowns, tooltips by eye,
+    upc.exe itself (its X hides to the tray by default), single-process
+    Zen (per-app hosts off). Per-app hosts' NSLog lines aren't captured
+    (hosts start through Launch Services): a follow-up if host click logs
+    are needed.
+
+- **UAC prompt as its own Zen window (D19, agent 0.0.28) ✅** (2026-12-19,
+  owner: keep `PromptOnSecureDesktop` on; Zen drew the whole dimmed secure
+  desktop as one huge window attached to `upc.exe`). Design: docs/05
+  item 7 "Elevated windows (UAC)", docs/06 "System".
+  - Agent: `seemless-agent-svc desktop-watch`, LocalSystem in the console
+    session (session 0 can't see the console's input desktop), polls the
+    input desktop every 150 ms and prints `secure 0|1 [x y w h]`; the
+    service puts it into `SessionState.secure_desktop` and the new
+    `secure_prompt` (Rect, field 5). Sans-IO `svc/src/secure_desktop.rs`;
+    Windows side `svc/src/win/secure_desktop.rs`. Version 0.0.28 (pointer
+    hiding 0.0.26 and clipboard 0.0.27 landed in the same tree).
+  - Kit `ZenSecurePrompt` (validation: clip; missing, < 120×80 or ≥ 90 %
+    → whole display) and `ZenSecurePromptTracker` (0.6 s grace before the
+    whole-display fallback). The relay forwards `SessionState` to app hosts.
+    App `ZenSecurePromptWindow` (reuses `ZenWindow`/`ZenCropView`: real
+    input gate, own frame loop, `.modalPanel`, no animation); `ZenSession`
+    and `ZenBroker` hold program windows' pictures and drop their input
+    while the secure desktop is up (a click on a held picture would land on
+    the prompt).
+  - Tests: `cargo test -p svc` "test result: ok. 76 passed"; `swift test
+    --filter ZenSecurePrompt` "Test run with 7 tests in 1 suite passed";
+    `AgentLink`/golden frames pass; Windows gnullvm build clean, tools
+    0.0.28 built.
+  - Live on 'Windows 11' (snapshot `pre-uac-0.0.28` first, build/app,
+    per-app hosts and atlas on, Zen; PowerShell via the runner running
+    `Start-Process cmd.exe -Verb RunAs`). Agent log: "secure desktop:
+    secure 1" → 0.3 s "secure 1 0 0 1512 934" → 0.15 s "secure 1 528 303
+    456 376" → "secure 0" 2 s later (owner's Yes; Administrator cmd opened).
+    The 1512×934 window is now filtered as a background (agent re-installed
+    with `tools update --force`). Second run, app log: "User Account Control
+    window shows 456x376+528+303 of 1512x982", then "now shows
+    456x376+528+303" after a 0.3 s whole-display flash → fixed with the
+    grace. Third run: the first window is the 456×376 prompt (window list:
+    `575,336 456x376 layer=8`), no flash; it closed when the owner
+    answered Yes 2 min later (cmd.exe launched 1 s after). No "click
+    dropped: the secure desktop is up" line in any run's log, after the
+    prompt or otherwise. Owner: "It seemed to work for the UAC and clicking
+    yes". The scanout during the prompt (`seemlessctl screenshot`) cropped
+    to the rectangle is exactly the prompt, Yes and No included.
+  - Seen in passing: while quitting Seemless the log shows "User Account
+    Control window closed" 1–3 s before the guest stopped (twice in run
+    2, once in run 3): Windows' shutdown screen is on the secure desktop,
+    so the whole-display window showed briefly. Fixed after the live runs
+    (owner: "Fix it here"): the app calls `guestStopping` on Zen before
+    quit, Stop VM and Restart (`ZenSecurePromptTracker.stopping()`, kit
+    test `noWindowWhileTheHostStopsTheVM`; 8 tests pass), and the watcher
+    reports `secure 0` while `SM_SHUTTINGDOWN` is set (Rust test
+    `nothing_is_reported_while_windows_shuts_down`; `cargo test -p svc`
+    77 passed; tools build now 0.0.29, bumped in the tree by another
+    session). Not checked on a VM (it is with the clipboard session); a
+    shutdown started inside Windows relies on `SM_SHUTTINGDOWN` alone.
+  - Not checked: whether the session agent ran elevated (`agent-svc.log`
+    "session agent started (… elevated)" not read), and closing an elevated
+    window (the Administrator cmd) with Zen's close; asked for by the
+    window-controls session.
+  - Not checked by eye by me (no Screen Recording; `--capture-window`
+    can't draw Metal layers); `vm screendump` is black with viogpu3d, use
+    `seemlessctl screenshot`. Not run: single-process Zen (per-app hosts
+    off), Ctrl+Alt+Del (whole display after 0.6 s), a credential prompt for
+    a standard user, a Retina scaling VM, `upc.exe` itself.
+
+- **Clipboard Mac → Windows (WP4.5a, agent 0.0.29)**
+  (2026-12-19, owner: "we also need to be able to bridge the clipboard from
+  macOS to the Windows VM"). **Checked on 'Windows 11' ✅** (below).
+  - Design change (docs/06 "Session agent: clipboard", docs/07, docs/09
+    WP4.5a/b): the old lazy offer/fetch cannot work because the agent channel
+    serves one client and desktop mode only opens short connections, so
+    nothing could answer a paste. The host now pushes `ClipboardData`
+    (new, envelope field 107: text ≤ 512 KiB UTF-8, PNG ≤ 768 KiB, ≤ 960 KiB
+    in all) when the Mac clipboard changed and one of the VM's windows
+    (desktop window, Zen window, per-app host) is frontmost, once per Mac
+    copy and VM, so a Windows copy is not overwritten by an old Mac one.
+    Concealed/transient pasteboard items are never sent. Per VM:
+    `display.json` `clipboard` (default on), `seemlessctl zen --clipboard`,
+    VM ▸ Share Mac Clipboard with Windows, VM Settings ▸ Clipboard;
+    quarantine's Clipboard Mac → Windows is respected.
+  - Agent: `crates/clip` (sans-IO checks, CRLF/UTF-16, `CF_DIB` builder,
+    own-write sequence numbers for WP4.5b's echo guard; 7 tests),
+    `session/src/win_clipboard.rs` (clipboard thread with a message-only
+    window; `CF_UNICODETEXT`, registered `PNG`, WIC-decoded `CF_DIB`;
+    `BUSY` after 500 ms), `Core` handles `ClipboardData` and claims
+    `clipboard.v1`; the service forwards it. Agent tests all pass
+    (session 60, svc 75). Version 0.0.29 (after pointer 0.0.26 and UAC
+    0.0.28; `guest/tools/build.sh` → tools 0.0.29 (3d32a56ce642+dirty)).
+  - Kit: `GuestClipboard` (rules, send, the agent's refusal rules),
+    `ClipboardWatch`, `MacPasteboard`; mock agent accepts and logs
+    `ClipboardData`; `seemlessctl agent clipboard --text|--png|--from-pasteboard`.
+    `GuestClipboardTests` 10 tests; full `swift test --package-path kit`
+    533 tests passed; `scripts/check.sh` passed (with Xcode selected).
+    CLI against the mock: `clipboard 1797690743141: text (17 bytes) set in
+    1 ms`, mock: `✓ clipboard 1797690743141: text (17 bytes) "line
+    one⏎line two"`.
+  - App: `Clipboard/ClipboardBridge.swift` (250 ms tick, long connection if
+    held, else a short one; 2 s back-off after a failure),
+    `AppModel.frontmostGuestVM()`, `ZenBroker.hostsProcess`. Builds; not run.
+  - On 'Windows 11' (owner's VM, turn given by the parent session;
+    snapshot `pre-clipboard-0.0.29` first; CLI only): `vm run --export-display
+    --tools build/guest-tools` updated "0.0.28 → 0.0.29" in 9 s; `agent hello`
+    listed `clipboard.v1`. `agent clipboard --text $'Seemless clipboard
+    check 2026-12-19\nline 2: héllo wörld – ✓ 😀\nline 3'` → "text (77
+    bytes) set in 2 ms". Read back with PowerShell `Get-Clipboard -Raw`
+    through `agent launch` (output captured, no file written):
+    `chars=71 crlf=2 bare-lf=0`, non-ASCII `00E9 00F6 2013 2713 D83D DE00`,
+    lines as sent. `agent clipboard --text "image caption" --png <128×128,
+    4360 B>` → set in 6 ms; WinForms in the guest: formats "System.String,
+    UnicodeText, Text, PNG, DeviceIndependentBitmap, Locale, OEMText,
+    System.Drawing.Bitmap, Bitmap, Format17", `GetImage` 128x128, `PNG`
+    stream 4360 bytes starting `89 50 4E 47 0D 0A 1A 0A`, text "image
+    caption". Agent log: "clipboard 1797693027049: text (71 UTF-16 units)
+    set", "… text (13 UTF-16 units) + image (5 KiB PNG) set". `vm stop` →
+    "stopped (guestShutdown)".
+  - Not checked: the app's `ClipboardBridge` (a Mac copy with a Seemless
+    window in front, desktop window and Zen) and real paste with keys:
+    the owner's check. WP4.5b (Windows → Mac) next.
+
+- **Windows' pointer is kept out of Zen (agent 0.0.26)** (2026-12-19, owner
+  saw Windows' pointer next to the Mac pointer over Ubisoft Connect's login
+  window in Zen). Owner rule: docs/05 "Pointer".
+  - Where it comes from: UTM's viogpu3d (and the basic display driver)
+    has no hardware cursor, so DWM draws Windows' pointer into the
+    scanout. The atlas overlay is a guest window under that pointer, and
+    tier 2 crops the scanout, so it is in both (atlas on and off).
+    `SetIsCursorCaptureEnabled(false)` keeps it out of WGC's per-window
+    copies only. The host can't remove it (the pixels under it are gone),
+    so the fix is in the guest, as docs/05 already planned.
+  - Protocol: `SetPointerHidden { hidden }` (tag 58, windows.v1), a
+    lease like `SetAtlas`. Service forwards it (`router.rs`).
+  - Agent (`session` `Core`, `win.rs`): blanks the standard system cursors
+    (`SetSystemCursor` + transparent `CreateCursor`); restores them
+    (`SPI_SETCURSORS`) on `hidden: false`, 6 s after the last renewal,
+    on a new host Hello, on a new pipe, on exit (every `process::exit`
+    path), in a panic hook, and unconditionally at start (covers a
+    killed agent). The main loop keeps ticking while hidden so the lease
+    can expire with no host.
+  - Host: kit `ZenPointerLease` (hold/release). Held by `ZenSession`
+    without `showOnly` (single-process Zen, atlas on or off) and by
+    `ZenBroker` (per-app hosts, atlas on or off). Released before the
+    desktop window shows the scanout, so desktop mode keeps Windows'
+    pointer. An agent that answers UNSUPPORTED isn't asked again until
+    its build changes.
+  - Tests: `cargo test -p session -p svc -p windows-model` passes,
+    including `pointer_hidden_is_a_lease_and_restored_on_every_way_out`
+    and `set_pointer_hidden_reaches_the_session_agent`. `swift test
+    --filter zenPointerLease` passes. Windows build:
+    `scripts/check.sh`: "All checks passed." Agent versions, shared tree:
+    0.0.26 pointer, 0.0.27 clipboard, 0.0.28 UAC. Clean tools for VM
+    tests: `build/pointer-tools-clean` (tools 0.0.26), built from HEAD
+    plus only the 0.0.25 breakaway and pointer changes (none of the
+    clipboard or UAC work in progress). `build/pointer-tools` is an
+    earlier build that includes that unfinished work: don't install it.
+  - **Live on 'Windows 11'** (owner approved, 2026-12-19; wp42 and p2 are
+    gone): snapshot `pre-pointer-0.0.26` first. Test app
+    `build/pointer-app` (build/app + clean tools 0.0.26) updated the agent
+    0.0.25 → 0.0.26 in 11 s. Zen entered through the runner, per-app
+    hosts on. The owner moved the real pointer. Atlas on: agent log
+    `pointer: Windows' cursors hidden (17)`; probe: arrow/I-beam/hand
+    blank; Windows' pointer showing (I-beam, standard handle) at 732,210
+    and absent from the scanout there. Show Display: `cursors restored`,
+    and the desktop scanout draws Windows' pointer. Atlas off (setting
+    put back afterwards): hidden again, pointer at 518,292 absent from
+    the scanout. Details: docs/testing/seamless.md "Windows' pointer in
+    Zen". Quitting the app stopped the VM cleanly (`guestShutdown` after
+    6 s); 'Windows 11' is stopped. It now runs agent **0.0.26
+    (de8e14766e8f)**, a local build that is not committed. Automatic
+    updates don't downgrade, but the tree's 0.0.28 is higher and will
+    replace it.
+  - Found during the live check and fixed: while no session agent runs
+    (shutdown, agent restart) the service answers UNSUPPORTED, and the
+    host gave up on that build. `ZenPointerLease` now retries every 5 s;
+    test `zenPointerLeaseRenewsReleasesAndBacksOffWhenRefused`. The test
+    app ran the earlier logic. Retry not run live.
+  - Not run: lease expiry after a host crash (unit-tested only), the Mac
+    windows by eye (scanouts checked instead), a program's own cursor
+    (known gap: it still draws).
+  - Seen, not from this change: Notepad's window controls didn't respond
+    in Zen with the atlas on, but did with the atlas off (owner). Cause
+    unknown. Not the UAC session's input hold: it never fired, and it logs
+    every click it drops (checked by that session). No Zen stats were on,
+    so there are no hit-test logs. Next time: `seemlessctl developer
+    --zen-stats on`.
+
+- **Programs may leave Seemless's launch job (agent 0.0.25)** (2026-12-19,
+  owner: "The seemless runtime is not starting games in it"). FineWine's
+  runner path worked end to end (VM ready, game disk mounted, `fwsteam.exe`
+  started), but Rainbow Six Siege exited 42 after ~10 s with 0 Steam calls.
+  - Cause: `RainbowSix.exe` run straight through the runner's `play` (no
+    fwsteam) also exits 42. Ubisoft's `game_starter_log.txt` in the guest:
+    "Failed to start Uplay executable, error code: 5" on every launch since
+    2026-12-15. Seemless's per-launch job had no
+    `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, so Windows refuses a child's
+    `CREATE_BREAKAWAY_FROM_JOB` start with access denied. Checked in the
+    guest through the runner (PowerShell P/Invoke): "in job: True",
+    "plain: ok", "breakaway: error 5".
+  - Fix: `session/src/win_process.rs` `new_job` sets the breakaway limit;
+    agent 0.0.25; docs/06 and docs/spikes/finewine-runner.md §2.7 updated.
+    `guest/tools/build.sh` builds tools 0.0.25; windows-model tests pass.
+  - On 'Windows 11': Seemless quit, `vm run --tools build/guest-tools`
+    updated "0.0.24 (e11b8f45e640) → 0.0.25 (3d32a56ce642+dirty)" in 8 s,
+    `vm stop` (guestShutdown). The runner then started Seemless and the VM
+    cold and `play` ran `RainbowSix.exe` (no fwsteam): still running 75 s
+    after start (before: exit 42 after 8 s), ended with SIGTERM.
+    `game_starter_log.txt` has no "error code: 5" any more; its new last
+    line is "Steam info is not available." `tasklist`: `upc.exe` (Ubisoft
+    Connect), `UplayService.exe`, `UplayWebCore.exe` running (left
+    running in the guest).
+  - Next, not Seemless: the game needs Steam. Ubisoft's log showed "Failed
+    to initialize Steam API" through fwsteam as well, and fwsteam-proxy saw
+    0 calls: FineWine's Steam bridge (sources lost,
+    `runtime-extras/steam-bridge`), not looked at here. Not run: the game
+    from Steam through FineWine on 0.0.25; nothing seen on screen; Siege's
+    anti-cheat in a VM on ARM untried.
 
 - **FineWine runner survives closed output pipes ✅** (2026-12-15, found
   diagnosing a failed Rainbow Six Siege launch). Crash reports
@@ -701,7 +985,30 @@ Seemless change needed; do not lower `formatVersion`.
 
 - **Present as a physical PC ✅** (2026-12-14; owner request; survey and
   results: docs/spikes/vm-identity.md):
-  - **Setting:** per VM, off by default: VM Settings ▸ Hardware Identity,
+  - **Always this Mac, no setting** (2026-12-19, owner: "It will ALWAYS be
+    Mac hardware being reported, based on the mac hardware it is really
+    running", "The user will not be able to override this"; D21). The
+    switch, the Contoso profiles and every override (`--physical-pc`,
+    `--identity-*`, the app's controls) are gone; VM Settings ▸ Hardware
+    Identity and `vm show` only display. `HostHardware` reads the Mac at
+    every start (sysctl/IORegistry): Apple Inc., marketing name, `hw.model`
+    (version/SKU, ACPI table ID), board `target-type`, chip + top clock,
+    system firmware as BIOS version, DRAM vendor/type, `APPLE SSD` + its
+    firmware revision. Only the seed is per VM (serials/UUID; from the MAC
+    for VMs without one); the Mac's serial, UUID, UDID and order number are
+    never read. Another Mac = that Mac's identity at the next start (may ask
+    for reactivation). Tests: `swift test --package-path kit --filter
+    HardwareIdentityTests`; the docs/02 baseline snapshot now includes the
+    identity. BIOS date = the running macOS build's date (`kern.version`).
+    **Guest check on 'Windows 11'** (snapshot `pre-mac-identity` first; left
+    on the Mac identity): `Win32_ComputerSystem` `Apple Inc.` / `MacBook Pro
+    (14-inch, Nov 2023)` / `Mac15,3`, BIOS `Apple Inc.` `mBoot-20457.80.49.0.1`,
+    board `J504`, CPU `Apple M3` (6 cores), memory `Micron LPDDR5 0`, disk
+    `APPLE SSD` `591.40.3`, ACPI `APPLE `/`MAC153`, `HypervisorPresent`
+    False, serials unchanged. Not changed: Windows' CPU clock (~1000 MHz,
+    ignores SMBIOS), monitor "QEMU Monitor" (virtio-gpu EDID). Details:
+    docs/spikes/vm-identity.md "Guest check (2026-12-19)".
+  - **Setting (2026-12-14; removed 2026-12-19, see above):** per VM, off by default: VM Settings ▸ Hardware Identity,
     `seemlessctl vm set --physical-pc on|off` (`--identity-profile
     laptop|desktop`, `--identity-manufacturer`, `--identity-model`,
     `--identity-mac-oui`, `--identity-new-serials`). `VMConfig.hardwareIdentity`

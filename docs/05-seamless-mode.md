@@ -26,7 +26,7 @@ pixel tier below.
 | Maximise / snap | The guest's work area equals the Mac screen's `visibleFrame` (`SetHostInfo.work_area`), so Windows' own maximise fills exactly the area a Mac zoom would. Windows Snap Layouts (hover on maximise) are guest UI, and shown as a transient |
 | Menu bar | Windows apps keep their in-window menus. With per-app hosts (WP6.8, the default) the Mac menu bar shows the program's own name and a small host menu ("Per-app host processes"); without them it shows Seemless's menus |
 | DPI | Zen follows the VM's display scaling (Display ▸ Scaling, `DisplayPreferences.scaling`; `seemlessctl zen --scaling`), as the desktop window does: **Retina** maps one guest pixel to one Mac backing pixel (the guest runs at the Mac's scale, 200 %, so Windows apps appear at their natural size); **standard** maps one guest pixel to one Mac point. Read when Zen starts (2026-12-14, D17; replaced `SEEMLESS_ZEN_SCALE`) |
-| Pointer | **The Windows pointer is never shown** (owner, 2026-11-24). Only the Mac pointer is visible over Zen windows, so nothing gives away a second system. Its shape still follows the guest (I-beam over text, resize arrows on window edges, hand over links), as the matching native `NSCursor`, never Windows' bitmap. **UTM's `viogpu3d` v0.6 draws a software cursor into the scanout** (no `CURSOR`/`MOUSE` events; S3, and seen in every Zen crop on `zen1`), so the host cannot leave it out. While Zen is active the guest side replaces Windows' standard system cursors with blank ones (`SetSystemCursor`) and restores them on exit (`SPI_SETCURSORS`): the agent's job in Z3; `proto/mock/zen-guest-helper.ps1` does it for testing. A driver with a hardware cursor would make this unnecessary. Mapping a bitmap to a native shape is unreliable, so the agent reports the cursor's kind (standard `IDC_*` handles compared via `GetCursorInfo`); a custom cursor falls back to the arrow. This is a small protocol addition (`CursorShape { kind }`, G→H) for Z3 |
+| Pointer | **The Windows pointer is never shown** (owner, 2026-11-24). Only the Mac pointer is visible over Zen windows, so nothing gives away a second system. Its shape still follows the guest (I-beam over text, resize arrows on window edges, hand over links), as the matching native `NSCursor`, never Windows' bitmap. **UTM's `viogpu3d` v0.6 draws a software cursor into the scanout** (no `CURSOR`/`MOUSE` events; S3, and seen in every Zen crop on `zen1`), so the host cannot leave it out. While Zen is active the guest side replaces Windows' standard system cursors with blank ones (`SetSystemCursor`) and restores them on exit (`SPI_SETCURSORS`): built in agent 0.0.26 (`SetPointerHidden` lease, "Input routing" item 5); `proto/mock/zen-guest-helper.ps1` does the same for mock testing. A driver with a hardware cursor would make this unnecessary. Mapping a bitmap to a native shape is unreliable, so the agent reports the cursor's kind (standard `IDC_*` handles compared via `GetCursorInfo`); a custom cursor falls back to the arrow. This is a small protocol addition (`CursorShape { kind }`, G→H) for Z3 |
 | Clipboard | **Copy and paste work both ways** (owner, 2026-11-24): text, RTF, HTML and images, as designed in docs/06 ("Clipboard and drag and drop", WP4.5). It is lazy: formats are announced on change and data is fetched on paste. Data only crosses while a Zen window or a Mac app is key, so background apps can't read the other side's clipboard. It is in the protocol schema already (`ClipboardOffer`/`ClipboardRequest` + bulk) and needs the Windows agent. It is Zen step Z3b below |
 | Escape hatch | A Seemless menu-bar item and a shortcut toggle Zen ↔ Desktop. "Agent lost" falls back to Desktop automatically (mode transitions below) |
 | Settings | **No environment switches** (owner, 2026-12-14, docs/01 D17). Per VM, in `vms/<name>/display.json`: per-app hosts, per-window capture and scaling (VM and Display menus; `seemlessctl zen`). App-wide, in `<root>/developer.json`: Zen diagnostics log, a mock-agent socket, the WP5.3 test script and the per-app host minimise test (Settings ▸ Developer; `seemlessctl developer`). Zen reads both when it starts; a per-app host gets the developer values in its launch arguments, never from the environment. Table of old variable → setting: docs/testing/seamless.md |
@@ -159,7 +159,7 @@ MINIMIZEEND/MOVESIZESTART/MOVESIZEEND`) and classifies each:
 |-------|---------------|---------------------|
 | **App window** | Visible, not cloaked (`DWMWA_CLOAKED`), not a tool window, has no owner or has `WS_EX_APPWINDOW`, non-empty rect | Normal `NSWindow`, appears in Mission Control, belongs to a Dock app |
 | **Owned dialog** | Visible, has an owner that is mirrored | `NSWindow` added as child window of the owner's window (stays above it) |
-| **Transient** | Menus (`#32768`), tooltips, combo dropdowns, IME candidates, drag images, `WS_EX_NOACTIVATE` popups | Non-activating borderless `NSPanel` at pop-up menu level, no shadow override, never key |
+| **Transient** | Menus (`#32768`), tooltips, combo dropdowns, IME candidates, drag images, `WS_EX_NOACTIVATE` popups | Borderless `ZenWindow` at pop-up menu level that never becomes key or main (built 2026-12-19, see "Transients as built") |
 | **Shell** | `Shell_TrayWnd`, `Progman`, `WorkerW`, Start/Search hosts, notification toasts, our own agent windows | Not mirrored. Start menu and tray get dedicated host UI (07) |
 | **Fullscreen** | Unowned, no caption, no thick frame, covers display 1 exactly (a system menu or minimise box is allowed: SDL2 keeps one). Exclusive fullscreen (a display-mode change) is the same window shape at the changed mode; `exclusive` says the mode differs from the registry's | Triggers game mode |
 
@@ -167,6 +167,46 @@ Use `DWMWA_EXTENDED_FRAME_BOUNDS` for the visible rectangle (GetWindowRect
 includes invisible resize borders). Classification rules will need per-app
 exceptions; keep them in a data file (`rules.toml`) with tests
 built from recorded window dumps, not scattered `if`s.
+
+### Transients as built (2026-12-19)
+
+Found on 'Windows 11' (owner: "clicking File Edit View does not show the
+sub-menu items", with the atlas on). A WinUI menu is its own top-level
+window: Notepad's File menu is an owned `Microsoft.UI.Content.PopupWindowSiteBridge`
+(`WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`, 252×536 under the menu bar,
+kind `popup`), shown and hidden on each click. The agent reported it and its
+atlas slot, but the host mirrored only app windows and dialogs. With the
+atlas off the menu still appeared, inside its owner's crop of the desktop;
+with the atlas on each slot holds one window, so the menu opened in Windows
+and never on the Mac. Clicks reached Notepad's menu bar correctly (guest
+probe: `WH_MOUSE_LL` + WinEvents), so it was a missing window, not a wrong
+guest point.
+
+- `ZenWindowInfo.isTransient` (kit): kind `menu`, `tooltip` or `popup`,
+  not minimised, non-empty. `ZenWindowModel.shown` = app windows +
+  transients; `mirrored`, the window cycle, Dock, `ZenLastWindowWatch` and
+  the tier 2 guest stack still count app windows only.
+- The Zen window (`ZenWindow.becomeTransient`): borderless, pop-up menu
+  level, `canBecomeKey`/`canBecomeMain` false (the owner stays key on the
+  Mac and foreground in Windows; a WinUI menu closes when its owner is
+  deactivated), `.transient`/`.ignoresCycle`, no animation, no Mac shadow and
+  no 16 pt corner clip. It sits at its owner's offset and follows the guest
+  frame on every update (a menu reopens elsewhere and changes size), unlike
+  app windows, which keep the place the user gave them.
+- Pixels: the atlas loses alpha, so the menu's transparent shadow and
+  corner margin arrived black (owner's screenshot: the File menu inside a
+  thick black frame). Transients draw near-black as transparent
+  (`ZenTransientKey`: brightest channel ≤ 0.03 clear, ≥ 0.09 opaque, linear
+  between; Windows' dark menu background is ≈ 0.17); the darker part of the
+  shadow stays as a soft edge. Tier 2 draws them the same way.
+- Input: a press on a transient goes to the guest without `Activate`
+  (`ZenFocus.needsActivation(_:transient:)`): Windows never makes a
+  `WS_EX_NOACTIVATE` popup the foreground window, so `Activate` would be
+  refused and the click dropped. No hover hit test (no caption to drag), and
+  keys keep going to the owner.
+- Not done: Win32 `#32768` menus and combo dropdowns were not tried (same
+  path, untested); a transient without an owner opens at offset zero
+  (where Windows has it relative to the guest display).
 
 ### Classification as built (WP5.1, 2026-11-24)
 
@@ -209,8 +249,9 @@ top-level window:
 
 The last three kinds in the protocol (`menu`, `tooltip`, `popup`) are the
 "transient" class in the table above. `splash` and `tool` are mirrored too.
-The host shows only `normal` and `dialog` in Z1. Two consequences for the
-host when Z5 lands: an app that is still starting shows nothing until its
+The host shows `normal`, `dialog` and `unspecified` as app windows and,
+since 2026-12-19, `menu`, `tooltip` and `popup` as transients (below). Two
+consequences for the host when Z5's remaining kinds (splash, tool) land: an app that is still starting shows nothing until its
 main window appears, and `ZenLastWindowWatch` does not count a splash.
 
 **App identity** (`app_key`, docs/05 "App identity"), in order:
@@ -416,11 +457,77 @@ so the right guest window must be under the guest cursor and have focus.
    pointing hand, not-allowed, `NSCursor.frameResize` for the four resize
    kinds, open hand for size-all; wait/app-starting/help show the arrow (no
    public Mac equivalent); hidden hides the Mac pointer until it moves.
-   Blanking Windows' own cursors while Zen runs is not built yet.
+   Windows' own pointer is kept out of the pixels by the agent (2026-12-19,
+   agent 0.0.26; owner saw it over Ubisoft Connect's login window in Zen):
+   UTM's viogpu3d (and Windows' basic display driver) has no hardware
+   cursor, so DWM draws the pointer into the scanout, under the atlas's
+   overlay and in tier 2 crops alike: `IsCursorCaptureEnabled = false`
+   only keeps it out of WGC's per-window copies, and the host cannot take
+   it out of the scanout (the pixels under it are gone). The main app's Zen
+   (`ZenSession` without `showOnly`, and `ZenBroker`, atlas on or off)
+   holds `ZenPointerLease`: `SetPointerHidden{hidden: true}` every 2 s. The
+   session agent then swaps the standard system cursors (`OCR_*`: every
+   `CursorShape` kind plus pen, pin, person) for transparent ones
+   (`SetSystemCursor`; the shared handles stay, so `CursorShape` still
+   reports kinds) and restores the user's scheme (`SPI_SETCURSORS`) on
+   `{hidden: false}` (Zen's stop and handover, before the desktop window
+   shows the scanout), 6 s after the last renewal (Zen quit or crashed), on
+   a new host Hello, when the service pipe reconnects, when the agent exits,
+   on a panic, and at every agent start (a killed agent left them blank;
+   the service starts a new one). Desktop mode holds no lease, so Windows'
+   pointer shows there. Per-app hosts may not send it (`ZenHostPolicy`).
+   Known gap: a program's *own* cursor (`SetCursor` with its own bitmap,
+   common in games) is not a system cursor and still draws. `UNSUPPORTED`
+   (an older agent, or the service while no session agent runs, e.g.
+   during Windows' shutdown or an agent restart) is asked again every 5 s.
+   Checked on 'Windows 11' 2026-12-19 (docs/testing/seamless.md "Windows'
+   pointer in Zen").
 6. **Keyboard**: see 07 for the shortcut map (Cmd→Ctrl option, IME, dead keys).
-7. **Elevated windows (UAC)**: the secure desktop cannot be captured or
-   controlled by a normal process. Configure UAC to prompt on the normal
-   desktop (`PromptOnSecureDesktop=0`) in the image (not done yet). Elevated
+7. **Elevated windows (UAC)** (D19, owner 2026-12-19): Windows keeps the
+   secure desktop (`PromptOnSecureDesktop` stays on; it is not turned off in
+   the image or by the agent). The UAC prompt runs on the `Winlogon`
+   desktop, which no program window and no capture of ours can reach, and
+   the scanout then shows only that desktop: a dimmed picture of the user's
+   desktop with the prompt on it. Before, Zen drew that whole picture as
+   one huge window attached to the requesting program (seen with
+   Ubisoft Connect's `upc.exe`, 2026-12-19). Built (agent 0.0.28): the
+   service's watcher reports `SessionState.secure_desktop` and the prompt's
+   rectangle (`secure_prompt`, docs/06 "System"). While the secure desktop is
+   up (and the session is not locked):
+   - every program window keeps its last picture and gets **no input**: a
+     click on a held picture would land on the secure desktop at the same
+     guest point, maybe on the prompt's Yes; keys held for a program are
+     released first;
+   - one **"User Account Control" window** (kit `ZenSecurePrompt`,
+     `ZenSecurePromptTracker`; app `ZenSecurePromptWindow`) draws only the
+     prompt's rectangle, cropped from scanout 0 (tier 2: nothing covers it),
+     at the guest position (Windows centres the prompt, so it opens centred
+     on the Mac), above other windows (`.modalPanel`), not resizable, key.
+     Input from real devices (`ZenCropView`'s `RealInputGate` check) goes to
+     the guest at the prompt's position with no focus handshake (nothing on
+     the secure desktop can be activated), so Yes, No, Tab and Enter work.
+     Close, Minimise and Zoom do nothing (the user answers in the prompt);
+   - the rectangle is untrusted: clipped to the display; missing, smaller
+     than 120×80 or ≥ 90 % of the display shows the whole display in that
+     window instead (Ctrl+Alt+Del, or a prompt the watcher didn't find).
+     The whole-display fallback waits 0.6 s for a rectangle (program
+     windows are held at once): the secure desktop comes up ~0.3 s before
+     consent.exe's dialog, and without the wait the window flashed the
+     whole display first (seen on 'Windows 11', 2026-12-19). The window has
+     no open/close animation;
+   - Windows' "Shutting down"/"Signing out" screen is on the secure desktop
+     too and is not a prompt (quitting Seemless flashed it as a
+     whole-display window, 2026-12-19): the watcher reports nothing while
+     `GetSystemMetrics(SM_SHUTTINGDOWN)` is set, and the app tells Zen
+     before it asks Windows to stop (quit, Stop VM, Restart;
+     `ZenSecurePromptTracker.stopping()`), after which no prompt window
+     opens until a new agent connects;
+   - the window closes when the flag clears; program windows draw again and
+     the front one is focused.
+   Single-process Zen shows the window itself; with per-app hosts the main
+   app's `ZenBroker` shows it and the relay forwards `SessionState` to the
+   hosts, which hold their pictures and input. A locked session shows no
+   prompt window (the lock screen is not a prompt). Elevated
    windows: the session agent runs with the user's elevated token (D16,
    agent 0.0.12, docs/06 "Elevation"), so Zen can move, resize and activate
    programs run as administrator; UIAccess (signed, installed in
@@ -647,6 +754,84 @@ started from the Mac, mostly while in Zen.
   --args --root <root> --open select:<vm> --open-program Calculator`, then
   `lsappinfo list` shows the program's own Mac app (`calculatorapp.exe`).
 
+## Log/Terminal page (owner, 2026-12-19; agent 0.0.30)
+
+Owner: "monitor what the status of the OS is as it is booting, as well as
+the ability to track the overall OS operations in real time in a separate
+"Log"/"Terminal" section of the VM … a split view for the OS logs/events
+(filterable by severity) and another view that shows terminal command
+output. The terminal should be able to enter commands into Powershell as
+the backing prompt."
+
+- **Where:** a fourth view in the VM page's segmented toolbar group,
+  after Info: **Log** (`VMPageTab.log`, SF Symbol `terminal`), remembered
+  in `page.json` like the others. No search field or filter menu in the
+  toolbar on this view; its own controls sit in the view.
+- **Layout:** a vertical split: the log on top, the terminal below; the
+  divider is draggable (SwiftUI `VSplitView`).
+- **Log** (`VMActivityLog`, kit, tested): one list, newest at the bottom,
+  each line with time, severity (icon and colour), source and text.
+  Sources:
+  - **Seemless** (host): the VM's start, pause, stop and crash as the app
+    sees them, Zen starting and ending, tools updates (the tools install
+    line), and agent connection changes.
+  - **Boot** (`BootMonitor`, kit, sans-IO, tested): from the VM's start
+    until someone is signed in, the steps the runner already names
+    (`RunnerVMProgress`: starting, waiting for Windows), told apart by what
+    the host can see without the guest's help: QEMU running → firmware and
+    boot manager (only vCPU 0 runs, `BootProbe`) → Windows' kernel started
+    (other vCPUs started) → the agent service answered (Windows services
+    up) → the session agent answered (signed in; `SessionState.user`) →
+    tools update if one runs → ready. A step that takes long gets a
+    warning line (firmware > 60 s, as the runner's `showingScreen`).
+  - **Windows** (events.v1, above): System and Application from the
+    service, since boot (newest 1000) then live; Setup and the agent's own
+    log lines (channel `Seemless`) when chosen in the view's channel menu.
+  - Severity filter (a menu: Critical, Error, Warning, Information,
+    Verbose; each level shows itself and everything more severe; saved per
+    VM in `page.json`), a search field (every word, case ignored), Follow
+    (keeps the newest line in view; scrolling up pauses it), Copy (the
+    shown lines as text), Clear. Verbose asks the agent for verbose events
+    (a new `WatchEvents`); the others filter on the Mac. At most 5000 lines
+    kept per VM in memory; the log is not written to disk (diagnostics
+    export is WP8.6).
+- **Terminal** (`GuestShell`, `TerminalText`, kit, tested): PowerShell in
+  the user's session, **unelevated** (D20), started when the view first
+  shows a running VM whose agent has `shell.v1`. Output above, the prompt
+  (`PS C:\Users\…>`) and a one-line input field below (⇧↩ for a new line,
+  ↑/↓ for history, 200 commands per VM in memory). A command shows as it
+  was entered, then its output; stderr in red; a spinner while it runs.
+  Stop ends the shell and starts a new one; Clear empties the view. The
+  shell ends when the VM stops or the agent restarts, and the view says so.
+- **Connection:** the agent channel serves one client. The page uses
+  whatever holds it (Zen's broker or session, or the watcher that brings
+  Zen back): events and process output come through their event feeds
+  (`onConsoleEvent`), requests through their client. With no holder (Zen
+  off, desktop window only) the page opens a connection of its own while it
+  is shown, and gives it up before Zen (or the return watcher) connects
+  (`AppModel.releaseConsoleConnection`, awaited like the watcher). That
+  connection holds the channel (`holdsChannel`), so the agent link, Shut
+  Down, tools updates, notifications and the clipboard go over it
+  meanwhile. Before sign-in, with nothing holding the channel, the boot
+  steps come from a short Hello every 3 s (service only, or session too)
+  and the kernel probe every 2 s while in the firmware. A new watch (new
+  holder, agent restart, Verbose) asks for the backlog since boot again;
+  lines already shown are dropped by record number (`GuestEventRepeats`).
+- **Code:** kit `Console/` (`VMActivityLog`, `GuestEventLog`,
+  `BootMonitor`, `TerminalText`, `GuestShell`); app `Console/`
+  (`VMConsole`, `AppModel+Console`, `LogTerminalView`). Boot and Seemless
+  lines are kept for VMs that have run since the app started, even with the
+  page closed.
+- **Quarantine:** a quarantined VM with its agent off has no Windows lines
+  and no terminal (the view says why); Boot and Seemless lines still show.
+- **Never:** nothing here types into Windows windows (real-input-only);
+  the terminal's bytes go to PowerShell's stdin only.
+- CLI: `seemlessctl agent events [--follow s] [--severity level]
+  [--channel c]… [--since-boot]`, `seemlessctl agent shell [--command c]…`
+  (interactive from stdin without `--command`), `seemlessctl vm boot-log
+  --name <vm> [--timeout s]` (the Boot lines for a VM being started).
+  Screenshot without clicks: `--open log:<vm>` (app launch argument).
+
 ## Notifications (notifications.v1, agent 0.0.15, 2026-12-14)
 
 Owner request (2026-12-14): Windows toasts appear as macOS notifications.
@@ -842,7 +1027,7 @@ display until the game leaves fullscreen.
 | Desktop pixels on the Mac | **Ready (WP3.1).** `-display seemless` hands scanout 0 to the app as an IOSurface ring (Metal source with the 3D driver), plus cursor shape and pointer position. SeemlessKit's `DisplayClient` receives it. It supports up to 4 heads, but viogpu3d drives only one (S5), so the atlas shares scanout 0 |
 | Input to the guest | **Ready for absolute pointer and keys**: QMP `input-send-event` (S3 measured a ~1 ms round trip). `PointerFocus`/`Activate` need the agent |
 | Window messages | **Schema and host client ready (WP4.1):** `WindowSnapshot/Added/Updated/Removed`, `PointerFocus`, `Activate/Activated`, `Deactivate`, `SetWindowRect`, `WindowCommand`, `HitTest`. The mock agent can script them today |
-| Clipboard | **Schema ready (WP4.1)**; needs the agent (WP4.5) |
+| Clipboard | **Mac → Windows built (WP4.5a, agent 0.0.29, 2026-12-19)**: text and PNG pushed while a guest window is frontmost (docs/06 "Session agent: clipboard"); Windows → Mac is WP4.5b |
 | Real window rectangles from Windows | **Ready (WP5.2, 2026-12-13).** The session agent enumerates top-level windows, hooks WinEvents and sends `windows.v1` through the service; Zen uses the VM's agent channel. `HitTest` walks child windows under the point (modern captions are child windows). Verified on wp42 |
 | Per-window pixels (tier 1, atlas) | **Proven by S5 (2026-12-13), with a changed design:** WGC works on viogpu3d with no border or prompt; the atlas is an overlay on scanout 0 because the driver has one output. No alpha through the scanout. **Built (WP5.4, 2026-12-13):** `capture` crate + `atlas.v1`, host `ZenAtlas`; two overlapping live windows drawn from their slots on VM "Windows 11" (docs/testing/seamless.md round 5) |
 | 3D driver in the guest | **Ready:** UTM v0.6, D3D11 at FL 11_1. The reset abort is fixed. VM `wp31` has it |
@@ -891,7 +1076,9 @@ Build order:
    hidden from Z1 on). **Done 2026-12-13:** see "Input model" 3–5 and
    `docs/testing/seamless.md` round 4 (wp42, Notepad under Explorer).
    - **Z3b, clipboard (WP4.5):** text first, then RTF, HTML and images. It
-     is gated on a Zen window or Mac app being key.
+     is gated on a Zen window or Mac app being key. Mac → Windows text and
+     PNG built 2026-12-19 (WP4.5a, a push rather than a lazy fetch: docs/06
+     "Session agent: clipboard"); Windows → Mac is WP4.5b.
 4. **Z4, tier 1 atlas (S5 → WP5.4):** overlapping windows stay separate,
    with real corner alpha.
    - **Window behaviour, host side** (pulled forward from Z5, 2026-11-24):

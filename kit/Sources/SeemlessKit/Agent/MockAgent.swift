@@ -51,6 +51,11 @@ public struct MockAgentScript: Sendable, Decodable {
     /// (`{"processes": {"c:\\windows\\system32\\cmd.exe": {"exitCode": 7}}}`).
     /// A program not listed is refused (INVALID, not found).
     public var processes: [String: MockProcess] = [:]
+    /// events.v1: Windows events sent as the since-boot backlog when the host
+    /// watches (`{"events": [{"channel": "System", "provider": "Kernel-General",
+    /// "eventId": 12, "level": "EVENT_LEVEL_INFORMATION", "message": "…"}]}`),
+    /// as GuestEvent JSON; the host's level filter applies.
+    public var events: [JSONValue] = []
 
     public init(steps: [Step] = []) { self.steps = steps }
 
@@ -70,10 +75,14 @@ public struct MockAgentScript: Sendable, Decodable {
         public var refuse: String?
         /// The agent disconnects this long after the start (VM lost).
         public var disconnectAfterMs: Int?
+        /// shell.v1: a stand-in PowerShell for interactive launches: it runs
+        /// `GuestShell`'s lines (`Get-Date`, `Write-Error x`, `exit N`,
+        /// anything else echoed) and prints its prompt markers.
+        public var shell = false
 
         public init(exitCode: UInt32 = 0) { self.exitCode = exitCode }
 
-        private enum K: String, CodingKey { case exitCode, stdout, stderr, runMs, untilTerminated, ignoreClose, refuse, disconnectAfterMs }
+        private enum K: String, CodingKey { case exitCode, stdout, stderr, runMs, untilTerminated, ignoreClose, refuse, disconnectAfterMs, shell }
         public init(from decoder: Swift.Decoder) throws {
             let c = try decoder.container(keyedBy: K.self)
             exitCode = try c.decodeIfPresent(UInt32.self, forKey: .exitCode) ?? 0
@@ -84,6 +93,7 @@ public struct MockAgentScript: Sendable, Decodable {
             ignoreClose = try c.decodeIfPresent(Bool.self, forKey: .ignoreClose) ?? false
             refuse = try c.decodeIfPresent(String.self, forKey: .refuse)
             disconnectAfterMs = try c.decodeIfPresent(Int.self, forKey: .disconnectAfterMs)
+            shell = try c.decodeIfPresent(Bool.self, forKey: .shell) ?? false
         }
     }
 
@@ -123,7 +133,7 @@ public struct MockAgentScript: Sendable, Decodable {
         }
     }
 
-    private enum CodingKeys: String, CodingKey { case build, capabilities, protocolMajor, guestInfo, replies, ignore, steps, windowManager, guestHelper, processes }
+    private enum CodingKeys: String, CodingKey { case build, capabilities, protocolMajor, guestInfo, replies, ignore, steps, windowManager, guestHelper, processes, events }
     private struct WMSize: Decodable { var width: Int; var height: Int }
     private struct Helper: Decodable { var port: UInt16 }
 
@@ -142,6 +152,7 @@ public struct MockAgentScript: Sendable, Decodable {
         guestHelperPort = try c.decodeIfPresent(Helper.self, forKey: .guestHelper)?.port
         processes = Dictionary(uniqueKeysWithValues: (try c.decodeIfPresent([String: MockProcess].self, forKey: .processes) ?? [:])
             .map { ($0.key.lowercased(), $0.value) })
+        events = try c.decodeIfPresent([JSONValue].self, forKey: .events) ?? []
     }
 
     public static func load(_ url: URL) throws -> MockAgentScript {
@@ -193,6 +204,11 @@ public actor MockAgent {
     private var helperTask: Task<Void, Never>?
     /// process.v1: running simulated launches.
     private var mockLaunches: [UInt64: MockAgentScript.MockProcess] = [:]
+    /// shell.v1: input not yet ended by a line break, and closed inputs.
+    private var shellInput: [UInt64: Data] = [:]
+    private var shellClosed: Set<UInt64> = []
+    /// clipboard.v1: the last `ClipboardData` accepted (the guest clipboard).
+    public private(set) var clipboard: Seemless_V1_ClipboardData?
 
     public init(script: MockAgentScript, log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.script = script
@@ -256,6 +272,8 @@ public actor MockAgent {
         wm = script.windowManager.map { SimulatedWindowManager(workArea: $0) }
         hostHello = nil
         mockLaunches = [:]
+        shellInput = [:]
+        shellClosed = []
         received = []
         expectCursor = 0
         finished = false
@@ -426,12 +444,29 @@ public actor MockAgent {
         } else if case .launchProcess(let l) = request.body {
             launchProcess(l, request: request)
             return
+        } else if case .processInput(let i) = request.body {
+            processInput(i, request: request)
+            return
+        } else if case .watchEvents(let w) = request.body {
+            try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: .ack(Seemless_V1_Ack())))
+            watchEvents(w)
+            return
         } else if case .terminateProcess(let t) = request.body {
             try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: .ack(Seemless_V1_Ack())))
             terminateProcess(t)
             return
         } else if case .activate(let activate) = request.body {
             body = .activated(.with { $0.id = activate.id })
+        } else if case .clipboardData(let data) = request.body {
+            // As the agent's clip crate checks it (docs/06).
+            if let why = GuestClipboard.refusal(data) {
+                log("✗ clipboard refused: \(why)")
+                body = .error(.with { $0.code = .invalid; $0.message = "clipboard refused: \(why)" })
+            } else {
+                clipboard = data
+                log("✓ clipboard \(data.serial): \(GuestClipboard.describe(data.items))\(Self.preview(data))")
+                body = .ack(Seemless_V1_Ack())
+            }
         } else if Self.queries.contains(name) || name.isEmpty {
             var error = Seemless_V1_Error()
             error.code = .unsupported
@@ -441,6 +476,13 @@ public actor MockAgent {
             body = .ack(Seemless_V1_Ack())
         }
         try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: body))
+    }
+
+    /// The start of the text, for the mock's log (a test tool: the data is the tester's).
+    private static func preview(_ data: Seemless_V1_ClipboardData) -> String {
+        guard let t = data.items.first(where: { $0.format == .text }), let s = String(data: t.data, encoding: .utf8) else { return "" }
+        let line = s.prefix(60).replacingOccurrences(of: "\n", with: "⏎")
+        return " \"\(line)\(s.count > 60 ? "…" : "")\""
     }
 
     // MARK: process.v1
@@ -464,7 +506,7 @@ public actor MockAgent {
         let id = l.launchID
         mockLaunches[id] = p
         try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: .processStarted(.with {
-            $0.launchID = id; $0.pid = UInt32(truncatingIfNeeded: 1000 + id); $0.exe = key; $0.capturing = l.captureOutput
+            $0.launchID = id; $0.pid = UInt32(truncatingIfNeeded: 1000 + id); $0.exe = key; $0.capturing = l.captureOutput || l.interactive
         })))
         log("→ processStarted \(id) (\(key))")
         if l.captureOutput {
@@ -477,12 +519,78 @@ public actor MockAgent {
                 try? await Task.sleep(for: .milliseconds(ms))
                 await self?.ended("script: disconnect during launch \(id)")
             }
-        } else if !p.untilTerminated {
+        } else if !p.untilTerminated && !(p.shell && l.interactive) {
             Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(p.runMs))
                 await self?.processExit(id, code: p.exitCode, terminated: false, forced: false)
             }
         }
+    }
+
+    // MARK: shell.v1 and events.v1
+
+    private func processInput(_ i: Seemless_V1_ProcessInput, request: Seemless_V1_Envelope) {
+        func reply(_ body: Seemless_V1_Envelope.OneOf_Body) { try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: body)) }
+        guard let p = mockLaunches[i.launchID], p.shell, !shellClosed.contains(i.launchID), i.data.count <= 4096 else {
+            return reply(.error(.with { $0.code = .invalid; $0.message = "no interactive launch \(i.launchID)" }))
+        }
+        reply(.ack(Seemless_V1_Ack()))
+        let id = i.launchID
+        var buffer = shellInput[id, default: Data()] + i.data
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            let line = String(decoding: buffer[buffer.startIndex..<nl], as: UTF8.self)
+            buffer = Data(buffer[(nl + 1)...])
+            shellLine(id, line)
+            if mockLaunches[id] == nil { return }
+        }
+        shellInput[id] = buffer
+        if i.close {
+            shellClosed.insert(id)
+            processExit(id, code: 0, terminated: false, forced: false)
+        }
+    }
+
+    /// One line from `GuestShell`: run its command, then print the marker.
+    private func shellLine(_ id: UInt64, _ line: String) {
+        func out(_ text: String, stderr: Bool = false) {
+            try? write(Seemless_V1_Envelope(seq: nextSeq(), body: .processOutput(.with { $0.launchID = id; $0.stderr = stderr; $0.data = Data(text.utf8) })))
+        }
+        if let command = ShellScript.command(in: line) {
+            log("← shell: \(command)")
+            let c = command.trimmingCharacters(in: .whitespacesAndNewlines)
+            if c == "Get-Date" {
+                out("\nFriday, December 19, 2026 10:00:00 AM\n\n")
+            } else if c.hasPrefix("Write-Error ") {
+                out("Write-Error: \(c.dropFirst(12))\n", stderr: true)
+            } else if c.hasPrefix("exit") {
+                let code = Int32(c.dropFirst(4).trimmingCharacters(in: .whitespaces)) ?? 0
+                processExit(id, code: UInt32(bitPattern: code), terminated: false, forced: false)
+                return
+            } else {
+                out("mock: \(c)\n")
+            }
+        }
+        if let nonce = ShellScript.nonce(in: line) {
+            out("\u{1}SLP:\(nonce):C:\\Users\\mock\n")
+        }
+    }
+
+    private func watchEvents(_ w: Seemless_V1_WatchEvents) {
+        guard w.watch, w.sinceBoot else { return }
+        let min = w.minLevel == .unspecified ? 4 : w.minLevel.rawValue
+        var g = Seemless_V1_GuestEvents()
+        for json in script.events {
+            guard let text = try? String(decoding: JSONEncoder().encode(json), as: UTF8.self),
+                  var e = try? Seemless_V1_GuestEvent(jsonString: text) else { continue }
+            let level = e.level == .unspecified ? 4 : e.level.rawValue
+            guard level <= min else { continue }
+            e.backlog = true
+            if e.timeUnixMs == 0 { e.timeUnixMs = Int64(Date().timeIntervalSince1970 * 1000) }
+            g.events.append(e)
+        }
+        g.backlogDone = true
+        try? write(Seemless_V1_Envelope(seq: nextSeq(), body: .guestEvents(g)))
+        log("→ guestEvents \(g.events.count) (backlog)")
     }
 
     private func terminateProcess(_ t: Seemless_V1_TerminateProcess) {

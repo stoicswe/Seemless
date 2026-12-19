@@ -39,6 +39,15 @@ fn main() {
     if !session::win::set_dpi_aware() {
         log("could not make the agent per-monitor DPI aware: window rectangles may be scaled");
     }
+    // A crashed or killed agent may have left Windows' cursors blank
+    // (SetPointerHidden): give them back before anything else, and on any
+    // panic. Desktop mode needs Windows' pointer.
+    log(&session::win::restore_system_cursors());
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = session::win::restore_system_cursors();
+        default_hook(info);
+    }));
     let rules = load_rules();
     let mut desk = session::win::Win32Desktop::new();
 
@@ -70,6 +79,18 @@ fn main() {
             let _ = tx.send(Msg::Process(e));
         }));
     }
+    let clipboard = {
+        let tx = tx.clone();
+        match session::win_clipboard::spawn(move |reply_to, outcome| {
+            let _ = tx.send(Msg::Clipboard(reply_to, outcome));
+        }) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log(&format!("no clipboard thread ({e}): Mac copies do not reach Windows"));
+                None
+            }
+        }
+    };
     let toasts = match session::win_notify::spawn(tx.clone(), Msg::Toasts, log) {
         Ok(t) => Some(t),
         Err(e) => {
@@ -88,6 +109,8 @@ fn main() {
     let mut actions = core.connected();
     let mut next_refresh: Option<Instant> = None;
     loop {
+        // Replies made while acting (a job the clipboard thread could not take).
+        let mut later = Vec::new();
         for a in actions.drain(..) {
             match a {
                 Action::Send(env) => {
@@ -99,6 +122,7 @@ fn main() {
                     Err(e) => log(&format!("appearance not set: {e}")),
                 },
                 Action::SetBeep(on) => log(&theme::set_beep(on)),
+                Action::HidePointer(hidden) => log(&session::win::hide_system_cursors(hidden)),
                 Action::Atlas(c) => {
                     if let Some(a) = &atlas {
                         a.send(c);
@@ -109,8 +133,15 @@ fn main() {
                         t.send(c);
                     }
                 }
+                Action::Clipboard { reply_to, content } => {
+                    if !clipboard.as_ref().is_some_and(|c| c.set(reply_to, content)) {
+                        let why = (proto::v1::error::Code::Unsupported, "no clipboard thread".to_owned());
+                        later.extend(core.clipboard_done(reply_to, Err(why)));
+                    }
+                }
                 Action::Disconnect(why) => {
                     log(&format!("disconnecting: {why}"));
+                    restore_cursors_if(&core);
                     (d.close)();
                     std::process::exit(1);
                 }
@@ -120,6 +151,8 @@ fn main() {
         // after WinEvents (they only mark it dirty), and every POLL anyway,
         // since a missed event must not leave the host out of date.
         let timeout = match (core.tracking_windows(), next_refresh) {
+            // A blanked pointer must come back when its lease runs out.
+            (false, _) if core.pointer_hidden() => Some(POLL),
             (false, _) => None,
             (true, Some(t)) => Some(t.saturating_duration_since(Instant::now())),
             (true, None) => Some(POLL),
@@ -129,16 +162,19 @@ fn main() {
             Some(t) => rx.recv_timeout(t),
         };
         actions = core.tick(Instant::now());
+        actions.append(&mut later);
         match msg {
             Ok(Msg::Pipe(Received::Envelope(env))) => actions.extend(core.handle(env, &mut desk)),
             Ok(Msg::Pipe(Received::Reset(why))) | Ok(Msg::Pipe(Received::Closed(why))) => {
                 log(&format!("pipe closed: {why}"));
+                restore_cursors_if(&core);
                 std::process::exit(0);
             }
             Ok(Msg::Cursor(kind)) => actions.extend(core.cursor_changed(kind)),
             Ok(Msg::Atlas(e)) => actions.extend(core.atlas_event(e)),
             Ok(Msg::Toasts(p)) => actions.extend(core.toasts_polled(p, &mut desk)),
             Ok(Msg::Process(e)) => actions.extend(core.process_event(e, Instant::now())),
+            Ok(Msg::Clipboard(reply_to, outcome)) => actions.extend(core.clipboard_done(reply_to, outcome)),
             Ok(Msg::WindowsDirty) => {
                 if next_refresh.is_none() {
                     next_refresh = Some(Instant::now() + FRAME);
@@ -149,8 +185,19 @@ fn main() {
                 session::win::take_dirty();
                 actions.extend(core.windows_changed(&mut desk));
             }
-            Err(RecvTimeoutError::Disconnected) => std::process::exit(0),
+            Err(RecvTimeoutError::Disconnected) => {
+                restore_cursors_if(&core);
+                std::process::exit(0)
+            }
         }
+    }
+}
+
+/// On the way out: Windows gets its cursors back if Zen had them blanked.
+#[cfg(windows)]
+fn restore_cursors_if(core: &session::Core) {
+    if core.pointer_hidden() {
+        transport::log::log(&session::win::restore_system_cursors());
     }
 }
 
@@ -169,6 +216,8 @@ enum Msg {
     Toasts(session::notifications::Poll),
     /// From the process watchers (process.v1).
     Process(session::process::Event),
+    /// The clipboard thread finished a job (clipboard.v1).
+    Clipboard(u64, session::win_clipboard::Outcome),
 }
 
 /// Coalescing delay after a WinEvent: one window-list read per frame.

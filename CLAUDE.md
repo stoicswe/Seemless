@@ -86,8 +86,10 @@ and shows each Windows window as a native Mac window. The plan lives in
   Windows takes it (docs/05 "Monitor resolution"; VM Settings ▸ Display),
   `--system-sounds on|off` = Windows system sounds,
   off by default, also while running (docs/06 "Windows system sounds"; in the
-  guest `seemless-agent-svc sounds`), `--physical-pc on|off` = Present as a physical PC:
-  SMBIOS/ACPI/disk identity, docs/spikes/vm-identity.md; check with
+  guest `seemless-agent-svc sounds`), no identity setting: Windows always sees this Mac (owner, D21;
+  `HostHardware` reads sysctl/IORegistry at every start: model, chip,
+  firmware, memory, SSD; serials/UUID from the VM's seed, never the Mac's;
+  another Mac = another identity), docs/spikes/vm-identity.md; check with
   `vm probe-identity --out x.txt` on a stopped VM, snapshot the disk first), `vm media attach|detach|list`, `vm restart`,
   `vm firmware reset-vars|reset-tpm`, `tools install --name <vm>` (tools CD +
   drivers into a VM with or without an agent; the app does it by itself at
@@ -151,6 +153,14 @@ and shows each Windows window as a native Mac window. The plan lives in
   so games don't trigger the `ms-gamingoverlay` Open With prompt; Lean's
   recipe has `registry/game-dvr.reg`. In the guest `seemless-agent-svc
   gamedvr [apply]`.
+- Log/Terminal page (WP6.10, agent 0.0.30, docs/05 "Log/Terminal page",
+  D20): VM page's fourth view (`terminal` symbol; `--open log:<vm>`).
+  `seemlessctl agent events --name <vm> [--severity warning] [--channel
+  Setup] [--follow s]` (events.v1, the service reads the event log; never
+  Security), `agent shell --name <vm> [--command 'Get-Date']…` (shell.v1,
+  unelevated PowerShell over pipes), `vm boot-log --name <vm>` (boot steps
+  as the page shows them). Tests: `swift test --package-path kit --filter
+  ConsoleTests`; agent `cargo test -p svc events`, `-p session interactive`.
 - Agent protocol (M4): schema `proto/seemless.proto`; after editing it run
   `scripts/gen-proto.sh` (Swift; `--check` in CI). Rust regenerates on build.
   `seemlessctl mock-agent --socket /tmp/x.sock [--script proto/mock/notepad.json]`
@@ -162,7 +172,11 @@ and shows each Windows window as a native Mac window. The plan lives in
   `agent notifications [--follow s] [--activate id] [--dismiss id] [--icons dir]` the guest's
   Windows toasts as the app would post them (notifications.v1, agent 0.0.15; per VM
   `seemlessctl zen --notifications on|off`, VM ▸ Show Windows Notifications; docs/05
-  "Notifications"). `agent atlas [--seconds N]
+  "Notifications"). `agent clipboard --name <vm> --text '…' | --png <file> |
+  --from-pasteboard` puts text/PNG on the guest's clipboard (clipboard.v1,
+  agent 0.0.29, WP4.5a; Mac → Windows only, pushed while a guest window is
+  frontmost; per VM `seemlessctl zen --clipboard on|off`, VM ▸ Share Mac
+  Clipboard with Windows; docs/06 "Session agent: clipboard"). `agent atlas [--seconds N]
   [--check-pixels]` holds the atlas lease, prints validated `AtlasFrame`s
   and checks every display frame's slots (WP5.4);
   per VM, `seemlessctl zen --atlas off` (VM ▸ Use Per-Window Capture in Zen) runs Zen without the atlas (tier 2 only). Socket paths must be under 104 bytes: use

@@ -194,6 +194,10 @@ struct VMCommands: Commands {
             Toggle("Show Windows Notifications", isOn: Binding(get: { zenPrefs.notifications }, set: { v in
                 var p = zenPrefs; p.notifications = v; model.setDisplayPreferences(name, p)
             }))
+            // The Mac clipboard → Windows (clipboard.v1, WP4.5a); applies at once.
+            Toggle("Share Mac Clipboard with Windows", isOn: Binding(get: { zenPrefs.clipboard }, set: { v in
+                var p = zenPrefs; p.clipboard = v; model.setDisplayPreferences(name, p)
+            }))
             Button("Show Display") { model.showDisplay(name) }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
                 .disabled(!(item?.status.isActive ?? false))

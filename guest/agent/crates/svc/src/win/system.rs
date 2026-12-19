@@ -33,11 +33,14 @@ const POLL: Duration = Duration::from_secs(2);
 
 /// The console session now. `logged_on` means a user name is attached to
 /// it (OOBE's temporary `defaultuser0` counts; the host tells it apart).
-/// `secure_desktop` is not detected yet and stays false.
+/// `secure_desktop` and `secure_prompt` are the secure desktop watcher's
+/// latest line (`super::secure_desktop`).
 pub fn console_session_state() -> SessionState {
+    let watch = super::secure_desktop::latest();
+    let secure = SessionState { secure_desktop: watch.secure, secure_prompt: watch.prompt.map(|r| r.to_proto()), ..Default::default() };
     let id = unsafe { WTSGetActiveConsoleSessionId() };
     if id == u32::MAX {
-        return SessionState::default();
+        return secure.clone();
     }
     let mut buf: *mut u16 = null_mut();
     let mut bytes = 0u32;
@@ -46,7 +49,7 @@ pub fn console_session_state() -> SessionState {
         if !buf.is_null() {
             unsafe { WTSFreeMemory(buf.cast()) };
         }
-        return SessionState::default();
+        return secure.clone();
     }
     let info = unsafe { &*(buf as *const WTSINFOEXW) };
     let state = if info.Level == 1 {
@@ -58,10 +61,10 @@ pub fn console_session_state() -> SessionState {
             // Windows 10+: LOCK = 0, UNLOCK = 1, unknown = -1.
             locked: !user.is_empty() && l1.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK,
             user,
-            secure_desktop: false,
+            ..secure.clone()
         }
     } else {
-        SessionState::default()
+        secure.clone()
     };
     unsafe { WTSFreeMemory(buf.cast()) };
     state

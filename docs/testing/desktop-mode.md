@@ -18,7 +18,7 @@ open -n build/app/Seemless.app --args --root /tmp/sl-p2 --open welcome --firstru
 
 | Was (removed) | Now | Kind |
 |---------------|-----|------|
-| `SEEMLESS_OPEN=<action>` | `--open welcome\|welcome-setup\|new-vm\|new-vm-automatic\|new-vm-about\|select:<vm>\|screenshot:<vm>\|display:<vm>\|zen:<vm>\|start:<vm>` (`start:` starts the VM as the Start button does, 2026-12-15) | one-shot launch argument |
+| `SEEMLESS_OPEN=<action>` | `--open welcome\|welcome-setup\|new-vm\|new-vm-automatic\|new-vm-about\|select:<vm>\|screenshot:<vm>\|display:<vm>\|zen:<vm>\|start:<vm>\|log:<vm>` (`start:` starts the VM as the Start button does, 2026-12-15; `log:` shows the VM's Log/Terminal view without saving the tab, 2026-12-19) | one-shot launch argument |
 | `SEEMLESS_FIRSTRUN_ISO/_PROFILE/_GO=1` | `--firstrun-iso <path>`, `--firstrun-profile lean\|leanXbox\|fat`, `--firstrun-go` | one-shot launch argument |
 | `SEEMLESS_DISPLAY_TYPE/_RESIZE/_FULLSCREEN=1/_KEYS/_DELAY` | `--display-type <script>` and `--display-keys <combo>` (debug builds only: real input only), `--display-resize WxH`, `--display-fullscreen`, `--display-delay <s>` | one-shot launch argument |
 | `SEEMLESS_DISPLAY_SCALE` | `--display-scale <points per guest pixel>` (the VM's display preference otherwise) | one-shot launch argument |

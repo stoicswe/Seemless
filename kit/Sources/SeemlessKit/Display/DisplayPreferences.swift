@@ -56,6 +56,10 @@ public struct DisplayPreferences: Codable, Sendable, Equatable {
     /// Mac app when it runs as one (notifications.v1, docs/05
     /// "Notifications"). On by default; read while the VM runs.
     public var notifications: Bool
+    /// The Mac clipboard goes to Windows while one of the VM's windows is
+    /// frontmost (clipboard.v1, WP4.5a, docs/06 "Session agent: clipboard").
+    /// On by default; read while the VM runs.
+    public var clipboard: Bool
     /// Windows' monitor resolution: `auto` follows the Mac's built-in display
     /// at this scaling (owner, 2026-12-15), or a picked size. Used when the
     /// VM starts and by Zen; docs/05 "Monitor resolution".
@@ -63,13 +67,14 @@ public struct DisplayPreferences: Codable, Sendable, Equatable {
 
     public init(scaling: DisplayScaling = .standard, keyboard: KeyboardStyle = .mac, resizeGuest: Bool = true,
                 zenAppHosts: Bool = true, zenAtlas: Bool = true, notifications: Bool = true,
-                resolution: DisplayResolution = .auto) {
+                clipboard: Bool = true, resolution: DisplayResolution = .auto) {
         self.scaling = scaling
         self.keyboard = keyboard
         self.resizeGuest = resizeGuest
         self.zenAppHosts = zenAppHosts
         self.zenAtlas = zenAtlas
         self.notifications = notifications
+        self.clipboard = clipboard
         self.resolution = resolution
     }
 
@@ -78,7 +83,7 @@ public struct DisplayPreferences: Codable, Sendable, Equatable {
     /// stays, and the window scales it.
     public var windowResizesGuest: Bool { resizeGuest && resolution.isAuto }
 
-    private enum CodingKeys: String, CodingKey { case scaling, keyboard, resizeGuest, zenAppHosts, zenAtlas, notifications, resolution }
+    private enum CodingKeys: String, CodingKey { case scaling, keyboard, resizeGuest, zenAppHosts, zenAtlas, notifications, clipboard, resolution }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -88,6 +93,7 @@ public struct DisplayPreferences: Codable, Sendable, Equatable {
         zenAppHosts = (try? c.decodeIfPresent(Bool.self, forKey: .zenAppHosts)) ?? true
         zenAtlas = (try? c.decodeIfPresent(Bool.self, forKey: .zenAtlas)) ?? true
         notifications = (try? c.decodeIfPresent(Bool.self, forKey: .notifications)) ?? true
+        clipboard = (try? c.decodeIfPresent(Bool.self, forKey: .clipboard)) ?? true
         resolution = (try? c.decodeIfPresent(DisplayResolution.self, forKey: .resolution)) ?? .auto
     }
 

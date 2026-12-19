@@ -392,10 +392,17 @@ Guest implementation, all in the session agent:
   `IApplicationActivationManager::ActivateApplication` returns the pid; the
   agent opens it with `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION`. A
   Start-menu `app_key` resolves to its `.lnk` target and arguments first.
-- **Job object per launch** (`JOB_OBJECT_LIMIT_BREAKAWAY_OK` off, completion
-  port for "job empty"); `WAIT_TREE` ends on `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`.
-  Processes started through COM/DDE by another process escape the job; that
-  is accepted and documented.
+- **Job object per launch** (completion port for "job empty"); `WAIT_TREE`
+  ends on `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`. Processes started through
+  COM/DDE by another process escape the job; that is accepted and
+  documented. `JOB_OBJECT_LIMIT_BREAKAWAY_OK` is **on** since agent 0.0.25
+  (2026-12-19): a child started with `CREATE_BREAKAWAY_FROM_JOB` leaves the
+  job, as it would outside one. With it off Windows refused such a start with
+  `ERROR_ACCESS_DENIED`: Ubisoft's game starter starts Ubisoft Connect that
+  way, so Rainbow Six Siege exited 42 at once ("Failed to start Uplay
+  executable, error code: 5" in Ubisoft's `game_starter_log.txt`). Children
+  that don't ask to break away stay in the job, so `--wait tree` is
+  unchanged for them.
 - **Terminate:** graceful = `WM_CLOSE` to the launch's top-level windows
   (the windows model already knows pids), then after the host's grace
   `TerminateJobObject`; force = `TerminateJobObject` at once.

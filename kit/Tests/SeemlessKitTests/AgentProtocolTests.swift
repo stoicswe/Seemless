@@ -332,6 +332,47 @@ private actor StateLog {
         }
     }
 
+    /// docs/05 "Pointer": Zen keeps Windows' pointer hidden by renewing
+    /// `SetPointerHidden{hidden: true}` and gives it back with `{hidden:
+    /// false}`; one that refuses (older than 0.0.26, or no session agent now) is asked
+    /// again after `retryAfterRefusal`, not every renewal.
+    @Test func zenPointerLeaseRenewsReleasesAndBacksOffWhenRefused() async throws {
+        func hidden(_ m: [Seemless_V1_Envelope]) -> [Bool] {
+            m.compactMap { if case .setPointerHidden(let p) = $0.body { p.hidden } else { nil } }
+        }
+        try await withMock(try script("{}")) { (client, mock) async throws in
+            let hold = Task { await ZenPointerLease.hold(client, renew: .milliseconds(50)) { false } }
+            try await Task.sleep(for: .milliseconds(400))
+            hold.cancel()
+            await hold.value
+            await ZenPointerLease.release(client)
+            let sent = hidden(await mock.messages)
+            #expect(sent.count >= 4, "renewed: \(sent)")
+            #expect(sent.dropLast().allSatisfy { $0 }, "\(sent)")
+            #expect(sent.last == false, "released last: \(sent)")
+        }
+        let refusing = try script(#"{"replies": {"setPointerHidden": {"error": {"code": "CODE_UNSUPPORTED", "message": "old agent"}}}}"#)
+        try await withMock(refusing) { (client, mock) async throws in
+            let lines = LockedLines()
+            let hold = Task { await ZenPointerLease.hold(client, renew: .milliseconds(50), retryAfterRefusal: .seconds(30), log: { lines.add($0) }) { false } }
+            try await Task.sleep(for: .milliseconds(400))
+            hold.cancel()
+            await hold.value
+            #expect(hidden(await mock.messages) == [true], "asked once, not every renewal")
+            #expect(lines.all.filter { $0.contains("cannot hide") }.count == 1)
+        }
+        // ...but asked again later: the service also refuses while no
+        // session agent runs (a restart), and Zen must hide it once it's back.
+        try await withMock(refusing) { (client, mock) async throws in
+            let hold = Task { await ZenPointerLease.hold(client, renew: .milliseconds(50), retryAfterRefusal: .milliseconds(150)) { false } }
+            try await Task.sleep(for: .milliseconds(500))
+            hold.cancel()
+            await hold.value
+            let n = hidden(await mock.messages).count
+            #expect(n >= 2 && n <= 5, "retried after the refusal: \(n)")
+        }
+    }
+
     @Test func unansweredRequestsTimeOut() async throws {
         var opts = AgentClient.Options()
         opts.requestTimeout = .milliseconds(200)
@@ -407,4 +448,12 @@ private actor StateLog {
         for case .send(let json) in s.steps { _ = try MockAgent.body(json, what: "send") }
         #expect(s.steps.count == 4)
     }
+}
+
+/// Log lines collected from a `@Sendable` closure.
+private final class LockedLines: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    func add(_ l: String) { lock.lock(); lines.append(l); lock.unlock() }
+    var all: [String] { lock.lock(); defer { lock.unlock() }; return lines }
 }

@@ -7,6 +7,9 @@ import Foundation
 /// The views of a VM's page, switched by one segmented group in the toolbar.
 public enum VMPageTab: String, Codable, Sendable, CaseIterable, Identifiable {
     case programs, settings, info
+    /// Boot status, Windows' event log and a PowerShell terminal
+    /// (owner, 2026-12-19; docs/05 "Log/Terminal page").
+    case log
 
     public var id: String { rawValue }
 
@@ -15,6 +18,7 @@ public enum VMPageTab: String, Codable, Sendable, CaseIterable, Identifiable {
         case .programs: return "Programs"
         case .settings: return "Settings"
         case .info: return "Info"
+        case .log: return "Log and Terminal"
         }
     }
 
@@ -24,6 +28,7 @@ public enum VMPageTab: String, Codable, Sendable, CaseIterable, Identifiable {
         case .programs: return "square.grid.2x2"
         case .settings: return "slider.horizontal.3"
         case .info: return "info.circle"
+        case .log: return "terminal"
         }
     }
 
@@ -35,12 +40,22 @@ public enum VMPageTab: String, Codable, Sendable, CaseIterable, Identifiable {
 /// tab last shown. Unknown values fall back to Programs.
 public struct VMPagePreferences: Codable, Sendable, Equatable {
     public var tab: VMPageTab = .programs
+    /// The Log view's severity filter (each level shows itself and more severe).
+    public var logSeverity: LogSeverity = .information
+    /// Windows channels the Log view asks for (`GuestEventLog.channels`).
+    public var logChannels: [String] = GuestEventLog.defaultChannels
 
     public init(tab: VMPageTab = .programs) { self.tab = tab }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tab = (try? c.decode(VMPageTab.self, forKey: .tab)) ?? .programs
+        logSeverity = (try? c.decode(LogSeverity.self, forKey: .logSeverity)) ?? .information
+        let channels = ((try? c.decode([String].self, forKey: .logChannels)) ?? GuestEventLog.defaultChannels)
+            .filter { GuestEventLog.channels.contains($0) }
+        logChannels = channels.isEmpty ? GuestEventLog.defaultChannels : Array(Set(channels)).sorted { a, b in
+            (GuestEventLog.channels.firstIndex(of: a) ?? 9) < (GuestEventLog.channels.firstIndex(of: b) ?? 9)
+        }
     }
 
     public static func file(for files: VMFiles) -> URL { files.directory.appending(path: "page.json") }

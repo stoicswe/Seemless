@@ -24,6 +24,8 @@ struct ZenCommand: AsyncParsableCommand {
         var scaling: String?
         @Option(help: ArgumentHelp("Windows notifications as Mac notifications: on or off.", valueName: "on|off"))
         var notifications: String?
+        @Option(help: ArgumentHelp("Share the Mac clipboard with Windows (Mac → Windows): on or off.", valueName: "on|off"))
+        var clipboard: String?
 
         func run() async throws {
             let files = vm.files
@@ -35,6 +37,7 @@ struct ZenCommand: AsyncParsableCommand {
             if let appHosts { p.zenAppHosts = try onOff(appHosts, "--app-hosts") }
             if let atlas { p.zenAtlas = try onOff(atlas, "--atlas") }
             if let notifications { p.notifications = try onOff(notifications, "--notifications") }
+            if let clipboard { p.clipboard = try onOff(clipboard, "--clipboard") }
             if let scaling {
                 guard let s = DisplayScaling(rawValue: scaling) else { throw ValidationError("--scaling must be standard or retina") }
                 p.scaling = s
@@ -45,6 +48,7 @@ struct ZenCommand: AsyncParsableCommand {
             print("scaling   \(p.scaling.rawValue)")
             print("resolution \(p.resolution) (seemlessctl vm set --resolution)")
             print("notifications \(p.notifications ? "on" : "off")")
+            print("clipboard \(p.clipboard ? "on" : "off") (Mac → Windows)")
         }
     }
 }

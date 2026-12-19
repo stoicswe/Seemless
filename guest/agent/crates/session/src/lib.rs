@@ -23,6 +23,8 @@ pub mod windows;
 #[cfg(windows)]
 pub mod win;
 #[cfg(windows)]
+pub mod win_clipboard;
+#[cfg(windows)]
 pub mod win_icon;
 #[cfg(windows)]
 pub mod win_input_guard;
@@ -45,7 +47,7 @@ use windows::{CursorKind, CursorReporter, Desktop, Windows};
 use windows_model::Rules;
 
 /// Capabilities this build of the session agent implements.
-pub const CAPABILITIES: &[&str] = &[capability::WINDOWS, capability::APPS, capability::ATLAS, capability::NOTIFICATIONS, capability::PROCESS];
+pub const CAPABILITIES: &[&str] = &[capability::WINDOWS, capability::APPS, capability::ATLAS, capability::NOTIFICATIONS, capability::PROCESS, capability::CLIPBOARD, capability::SHELL];
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -63,6 +65,12 @@ pub enum Action {
     Atlas(capture::Command),
     /// For the toast thread (notifications.v1).
     Toasts(ToastCommand),
+    /// Blank (true) or restore (false) Windows' system cursors
+    /// (`SetPointerHidden`, docs/05 "Pointer"): Zen shows only the Mac pointer.
+    HidePointer(bool),
+    /// Put this on the Windows clipboard (clipboard.v1, WP4.5a), then
+    /// report with [`Core::clipboard_done`] so the host gets its reply.
+    Clipboard { reply_to: u64, content: clip::Content },
 }
 
 /// The host's atlas lease and what the atlas captures.
@@ -97,11 +105,15 @@ pub struct Core {
     notifications: Notifications,
     /// The connected host's launches (process.v1).
     processes: process::Processes,
+    /// The host's `SetPointerHidden` lease (same timing as the atlas's).
+    pointer_lease: Lease,
+    /// Windows' cursors are blanked now (`HidePointer(true)` sent last).
+    pointer_hidden: bool,
 }
 
 impl Core {
     pub fn new(build: impl Into<String>, rules: Rules) -> Self {
-        Self { build: build.into(), seq: 0, service: None, host: None, appearance: None, beep: None, windows: Windows::new(rules), cursor: CursorReporter::default(), cursor_now: None, atlas: AtlasState::default(), notifications: Notifications::default(), processes: process::Processes::default() }
+        Self { build: build.into(), seq: 0, service: None, host: None, appearance: None, beep: None, windows: Windows::new(rules), cursor: CursorReporter::default(), cursor_now: None, atlas: AtlasState::default(), notifications: Notifications::default(), processes: process::Processes::default(), pointer_lease: Lease::default(), pointer_hidden: false }
     }
 
     fn hello(&self) -> Hello {
@@ -126,6 +138,7 @@ impl Core {
         self.atlas.lease.end();
         self.atlas.on = false;
         let mut out = self.sync_atlas();
+        out.extend(self.set_pointer_hidden(false));
         out.extend(self.notifications.reset().map(Action::Toasts));
         let hello = self.hello();
         out.insert(0, Action::Send(self.envelope(0, Body::Hello(hello))));
@@ -172,19 +185,54 @@ impl Core {
         self.windows.on_screen().into_iter().map(|(id, hwnd)| Target { id, hwnd }).collect()
     }
 
-    /// Time passed: takes the atlas down when the host stopped renewing it.
+    /// Time passed: takes the atlas down and gives Windows its pointer back
+    /// when the host stopped renewing their leases.
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
+        let mut out = Vec::new();
         if self.atlas.lease.expired(now) && std::mem::take(&mut self.atlas.on) {
-            let mut out = vec![Action::Log("atlas lease expired".into())];
+            out.push(Action::Log("atlas lease expired".into()));
             out.extend(self.sync_atlas());
-            return out;
         }
-        Vec::new()
+        if self.pointer_lease.expired(now) && self.pointer_hidden {
+            out.push(Action::Log("pointer lease expired".into()));
+            out.extend(self.set_pointer_hidden(false));
+        }
+        out
+    }
+
+    /// Whether Windows' cursors are blanked now (the loop must keep ticking
+    /// so an expired lease restores them).
+    pub fn pointer_hidden(&self) -> bool {
+        self.pointer_hidden
+    }
+
+    fn set_pointer_hidden(&mut self, hidden: bool) -> Vec<Action> {
+        if !hidden {
+            self.pointer_lease.end();
+        }
+        if hidden == self.pointer_hidden {
+            return Vec::new();
+        }
+        self.pointer_hidden = hidden;
+        vec![Action::HidePointer(hidden)]
     }
 
     /// Whether the atlas is on (the host holds the lease).
     pub fn atlas_on(&self) -> bool {
         self.atlas.on
+    }
+
+    /// The clipboard thread finished an [`Action::Clipboard`]: `Ok` with a
+    /// line for the log, or the error code and why.
+    pub fn clipboard_done(&mut self, reply_to: u64, result: Result<String, (error::Code, String)>) -> Vec<Action> {
+        match result {
+            Ok(line) => vec![Action::Log(line), Action::Send(self.envelope(reply_to, Body::Ack(Ack {})))],
+            Err((code, message)) => {
+                let line = format!("clipboard not set: {message}");
+                let e = ProtoError { code: code as i32, message };
+                vec![Action::Log(line), Action::Send(self.envelope(reply_to, Body::Error(e)))]
+            }
+        }
     }
 
     /// From the atlas thread: a layout report for the host.
@@ -327,6 +375,8 @@ impl Core {
                 self.atlas.lease.end();
                 self.atlas.on = false;
                 out.extend(self.sync_atlas());
+                // ...and with Windows' pointer drawn until it asks.
+                out.extend(self.set_pointer_hidden(false));
                 out.push(Action::Atlas(capture::Command::Resend));
                 // ...and without notifications until it asks.
                 out.extend(self.notifications.reset().map(Action::Toasts));
@@ -377,6 +427,14 @@ impl Core {
                 out.push(Action::Send(self.envelope(env.seq, Body::Ack(Ack {}))));
                 out
             }
+            Body::SetPointerHidden(p) => {
+                if p.hidden {
+                    self.pointer_lease.renew(now);
+                }
+                let mut out = self.set_pointer_hidden(p.hidden);
+                out.push(Action::Send(self.envelope(env.seq, Body::Ack(Ack {}))));
+                out
+            }
             Body::WatchNotifications(w) => {
                 let (replies, cmds) = self.notifications.watch(env.seq, w.enabled);
                 let mut out: Vec<Action> = cmds.into_iter().map(Action::Toasts).collect();
@@ -394,6 +452,16 @@ impl Core {
                 out.push(Action::Send(self.envelope(env.seq, r.body)));
                 out
             }
+            Body::ProcessInput(i) => {
+                let Some(sp) = desk.spawner() else {
+                    let e = ProtoError { code: error::Code::Unsupported as i32, message: "no process starter".into() };
+                    return vec![Action::Send(self.envelope(env.seq, Body::Error(e)))];
+                };
+                let r = self.processes.input(i, sp);
+                let mut out: Vec<Action> = r.log.into_iter().map(Action::Log).collect();
+                out.push(Action::Send(self.envelope(env.seq, r.body)));
+                out
+            }
             Body::TerminateProcess(t) => {
                 let Some(sp) = desk.spawner() else {
                     let e = ProtoError { code: error::Code::Unsupported as i32, message: "no process starter".into() };
@@ -404,6 +472,13 @@ impl Core {
                 out.push(Action::Send(self.envelope(env.seq, r.body)));
                 out
             }
+            Body::ClipboardData(data) => match clip::check(&data) {
+                Ok(content) => vec![Action::Clipboard { reply_to: env.seq, content }],
+                Err(why) => {
+                    let e = ProtoError { code: error::Code::Invalid as i32, message: format!("clipboard refused: {why}") };
+                    vec![Action::Log(e.message.clone()), Action::Send(self.envelope(env.seq, Body::Error(e)))]
+                }
+            },
             Body::ActivateNotification(a) => self.act_on_toast(env.seq, a.id, true, desk),
             Body::DismissNotification(d) => self.act_on_toast(env.seq, d.id, false, desk),
             body if Windows::handles(&body) => {
@@ -540,9 +615,9 @@ mod tests {
     }
 
     #[test]
-    fn claims_windows_apps_atlas_notifications_and_process() {
+    fn claims_windows_apps_atlas_notifications_process_and_clipboard() {
         let c = Core::new("s", Rules::defaults());
-        assert_eq!(c.hello().capabilities, vec!["windows.v1".to_owned(), "apps.v1".to_owned(), "atlas.v1".to_owned(), "notifications.v1".to_owned(), "process.v1".to_owned()]);
+        assert_eq!(c.hello().capabilities, vec!["windows.v1".to_owned(), "apps.v1".to_owned(), "atlas.v1".to_owned(), "notifications.v1".to_owned(), "process.v1".to_owned(), "clipboard.v1".to_owned(), "shell.v1".to_owned()]);
     }
 
     #[test]
@@ -626,6 +701,54 @@ mod tests {
         let out = c.handle(Envelope { seq: 8, reply_to: 0, body: Some(Body::Hello(host)) }, &mut d);
         assert!(out.contains(&Action::Atlas(Command::Hide)));
         assert!(!c.atlas_on());
+    }
+
+    #[test]
+    fn pointer_hidden_is_a_lease_and_restored_on_every_way_out() {
+        use proto::v1::SetPointerHidden;
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let mut c = Core::new("s", Rules::defaults());
+        let mut d = desk();
+        assert!(!c.connected().contains(&Action::HidePointer(false)), "nothing to restore yet");
+        c.handle(Envelope { seq: 1, reply_to: 1, body: Some(Body::Hello(service_hello())) }, &mut d);
+        let host = handshake::hello(Role::Host, "host", &["windows.v1"]);
+        let out = c.handle(Envelope { seq: 2, reply_to: 0, body: Some(Body::Hello(host.clone())) }, &mut d);
+        assert!(!out.iter().any(|a| matches!(a, Action::HidePointer(_))), "a host alone (desktop mode) keeps the pointer");
+        let hides = |out: &[Action]| out.iter().filter_map(|a| if let Action::HidePointer(h) = a { Some(*h) } else { None }).collect::<Vec<_>>();
+        let set = |c: &mut Core, d: &mut FakeDesktop, seq, hidden, now| {
+            c.handle_at(Envelope { seq, reply_to: 0, body: Some(Body::SetPointerHidden(SetPointerHidden { hidden })) }, d, now)
+        };
+
+        // On: blank once, Ack every time.
+        let out = set(&mut c, &mut d, 3, true, t0);
+        assert_eq!(hides(&out), [true]);
+        assert!(matches!(out.last(), Some(Action::Send(e)) if e.reply_to == 3 && matches!(e.body, Some(Body::Ack(_)))));
+        assert!(c.pointer_hidden());
+        let out = set(&mut c, &mut d, 4, true, t0 + Duration::from_secs(2));
+        assert!(hides(&out).is_empty(), "renewal: {out:?}");
+        assert_eq!(out.len(), 1);
+
+        // The lease runs out 6 s after the last renewal (Zen quit or crashed).
+        assert!(hides(&c.tick(t0 + Duration::from_secs(7))).is_empty());
+        assert_eq!(hides(&c.tick(t0 + Duration::from_secs(8))), [false]);
+        assert!(!c.pointer_hidden());
+        assert!(c.tick(t0 + Duration::from_secs(9)).is_empty());
+
+        // Off by request (Zen exit, desktop window), twice is a no-op.
+        set(&mut c, &mut d, 5, true, t0);
+        assert_eq!(hides(&set(&mut c, &mut d, 6, false, t0)), [false]);
+        assert!(hides(&set(&mut c, &mut d, 7, false, t0)).is_empty());
+        // A later tick does not fire a stale lease.
+        assert!(c.tick(t0 + Duration::from_secs(30)).is_empty());
+
+        // A new host's Hello, and a new service pipe, restore it.
+        set(&mut c, &mut d, 8, true, t0);
+        let out = c.handle(Envelope { seq: 9, reply_to: 0, body: Some(Body::Hello(host)) }, &mut d);
+        assert_eq!(hides(&out), [false]);
+        set(&mut c, &mut d, 10, true, t0);
+        assert_eq!(hides(&c.connected()), [false]);
+        assert!(!c.pointer_hidden());
     }
 
     #[test]
@@ -770,5 +893,30 @@ mod tests {
         let out = c.handle(Envelope { seq: 7, reply_to: 0, body: Some(Body::Activate(Activate { id })) }, &mut d);
         assert!(matches!(&out[0], Action::Send(e) if e.reply_to == 7 && matches!(e.body, Some(Body::Activated(_)))), "{out:?}");
         assert_eq!(out[1], Action::Log(format!("activate {id}: Direct")));
+    }
+
+    #[test]
+    fn clipboard_data_is_checked_then_set_and_answered() {
+        use proto::v1::{ClipboardData, ClipboardItem, DataFormat};
+        let mut c = Core::new("s", Rules::defaults());
+        let mut d = desk();
+        c.connected();
+        c.handle(Envelope { seq: 1, reply_to: 1, body: Some(Body::Hello(service_hello())) }, &mut d);
+        assert!(CAPABILITIES.contains(&capability::CLIPBOARD));
+        let data = |serial, text: &[u8]| {
+            Some(Body::ClipboardData(ClipboardData { serial, items: vec![ClipboardItem { format: DataFormat::Text as i32, data: text.to_vec() }] }))
+        };
+        let out = c.handle(Envelope { seq: 5, reply_to: 0, body: data(3, b"a
+b") }, &mut d);
+        let [Action::Clipboard { reply_to: 5, content }] = &out[..] else { panic!("{out:?}") };
+        assert_eq!(content.text.as_deref(), Some(&[0x61, 0x0D, 0x0A, 0x62, 0][..]));
+        let out = c.clipboard_done(5, Ok("clipboard 3: text".into()));
+        assert!(matches!(&out[1], Action::Send(e) if e.reply_to == 5 && matches!(e.body, Some(Body::Ack(_)))));
+        let out = c.clipboard_done(6, Err((error::Code::Busy, "held by another program".into())));
+        assert!(matches!(&out[1], Action::Send(e) if e.reply_to == 6 && matches!(&e.body, Some(Body::Error(x)) if x.code == error::Code::Busy as i32)));
+        // Refused: an Error, and nothing for the clipboard thread.
+        let out = c.handle(Envelope { seq: 7, reply_to: 0, body: data(0, b"x") }, &mut d);
+        assert!(!out.iter().any(|a| matches!(a, Action::Clipboard { .. })));
+        assert!(out.iter().any(|a| matches!(a, Action::Send(e) if e.reply_to == 7 && matches!(&e.body, Some(Body::Error(x)) if x.code == error::Code::Invalid as i32))));
     }
 }

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use proto::v1::envelope::Body;
-use proto::v1::{error, launch_process, Error as ProtoError, LaunchProcess, ProcessExited, ProcessOutput, ProcessStarted};
+use proto::v1::{error, launch_process, Error as ProtoError, LaunchProcess, ProcessExited, ProcessInput, ProcessOutput, ProcessStarted};
 
 /// Longest path, in UTF-16 units.
 pub const MAX_PATH_UNITS: usize = 1024;
@@ -34,6 +34,12 @@ pub const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 /// Output rate: bytes per second, averaged over a one-second window.
 pub const MAX_OUTPUT_RATE: u64 = 64 * 1024;
 /// Default and longest grace before a graceful terminate ends the job.
+/// Interactive launches (shell.v1) at once.
+pub const MAX_INTERACTIVE: usize = 4;
+/// Bytes per `ProcessInput`.
+pub const MAX_INPUT: usize = 4096;
+/// Bytes of stdin that may wait to be written (the Win32 side's queue).
+pub const MAX_INPUT_QUEUED: usize = 64 * 1024;
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(10);
 pub const MAX_GRACE: Duration = Duration::from_secs(60);
 
@@ -242,6 +248,8 @@ pub struct Plan {
     pub program: Program,
     pub wait_tree: bool,
     pub capture_output: bool,
+    /// shell.v1: a stdin pipe too (console programs only).
+    pub interactive: bool,
 }
 
 /// How a listed program's id resolves (the Win32 side reads the shell).
@@ -278,6 +286,12 @@ pub trait Spawner {
     fn terminate(&mut self, launch_id: u64, force: bool, grace: Duration) -> Result<(), String>;
     /// Stops watching a launch without ending it (the host went away).
     fn detach(&mut self, launch_id: u64);
+    /// Queues bytes for an interactive launch's stdin (then closes it when
+    /// `close`). `BUSY` when over [`MAX_INPUT_QUEUED`] waits.
+    fn write_input(&mut self, launch_id: u64, data: Vec<u8>, close: bool) -> Result<(), Refusal> {
+        let _ = (launch_id, data, close);
+        Err(Refusal::unsupported("interactive launches"))
+    }
 }
 
 /// From the Win32 side's watcher threads.
@@ -295,6 +309,10 @@ struct Launch {
     dropped: u64,
     window_start: Instant,
     window_bytes: u64,
+    interactive: bool,
+    input_closed: bool,
+    /// Bytes dropped per stream (stdout, stderr) since its last chunk.
+    gap: [u64; 2],
 }
 
 /// The launches of the connected host.
@@ -320,14 +338,50 @@ impl Processes {
 
     /// The host changed: stop following every launch (the programs go on
     /// running in Windows; a launch id belongs to one host connection).
+    /// Interactive launches are ended instead: a shell without its
+    /// terminal would wait on stdin forever.
     pub fn detach_all(&mut self, spawner: &mut dyn Spawner) -> Vec<String> {
-        let ids: Vec<u64> = self.launches.drain().map(|(id, _)| id).collect();
+        let mut all: Vec<(u64, bool)> = self.launches.drain().map(|(id, l)| (id, l.interactive)).collect();
+        all.sort();
         let mut log = Vec::new();
-        for id in ids {
-            spawner.detach(id);
-            log.push(format!("launch {id}: host gone, detached (the program keeps running)"));
+        for (id, interactive) in all {
+            if interactive {
+                let r = spawner.terminate(id, true, Duration::ZERO);
+                spawner.detach(id);
+                log.push(format!("launch {id}: host gone, interactive program ended{}", r.err().map(|e| format!(" (failed: {e})")).unwrap_or_default()));
+            } else {
+                spawner.detach(id);
+                log.push(format!("launch {id}: host gone, detached (the program keeps running)"));
+            }
         }
         log
+    }
+
+    /// `ProcessInput` (shell.v1).
+    pub fn input(&mut self, req: ProcessInput, spawner: &mut dyn Spawner) -> Reply {
+        let id = req.launch_id;
+        let refuse = |m: String| Reply { body: Refusal::invalid(m).body(), log: Vec::new() };
+        let Some(l) = self.launches.get_mut(&id) else { return refuse(format!("no launch {id}")) };
+        if !l.interactive {
+            return refuse(format!("launch {id} is not interactive"));
+        }
+        if l.input_closed {
+            return refuse(format!("launch {id}: input already closed"));
+        }
+        if req.data.len() > MAX_INPUT {
+            return refuse(format!("input over {MAX_INPUT} bytes"));
+        }
+        match spawner.write_input(id, req.data, req.close) {
+            Ok(()) => {
+                let mut log = Vec::new();
+                if req.close {
+                    l.input_closed = true;
+                    log.push(format!("launch {id}: input closed"));
+                }
+                Reply { body: Body::Ack(proto::v1::Ack {}), log }
+            }
+            Err(r) => Reply { body: r.body(), log: Vec::new() },
+        }
     }
 
     /// `LaunchProcess`. `listed` resolves an `app_key` to the id the agent
@@ -339,7 +393,11 @@ impl Processes {
             Ok(plan) => match spawner.start(&plan) {
                 Err(r) => Reply { log: vec![format!("launch {}: failed: {}", req.launch_id, r.message)], body: r.body() },
                 Ok(s) => {
-                    self.launches.insert(req.launch_id, Launch { sent: 0, dropped: 0, window_start: now, window_bytes: 0 });
+                    let interactive = plan.interactive;
+                    self.launches.insert(
+                        req.launch_id,
+                        Launch { sent: 0, dropped: 0, window_start: now, window_bytes: 0, interactive, input_closed: false, gap: [0, 0] },
+                    );
                     let exe = s.exe.to_lowercase();
                     Reply {
                         log: vec![format!("launch {}: pid {} {} ({})", req.launch_id, s.pid, exe, s.how)],
@@ -364,6 +422,9 @@ impl Processes {
         if !req.working_dir.is_empty() {
             validate_path(&req.working_dir).map_err(|r| Refusal::invalid(format!("working_dir: {}", r.message)))?;
         }
+        if req.interactive && self.launches.values().filter(|l| l.interactive).count() >= MAX_INTERACTIVE {
+            return Err(Refusal { code: error::Code::Busy, message: format!("{MAX_INTERACTIVE} interactive launches running") });
+        }
         let wait_tree = launch_process::Wait::try_from(req.wait).unwrap_or(launch_process::Wait::Tree) == launch_process::Wait::Tree;
         let (path, mut args) = match &req.target {
             None => return Err(Refusal::invalid("LaunchProcess without a target")),
@@ -371,6 +432,7 @@ impl Processes {
             Some(launch_process::Target::AppKey(k)) => {
                 let id = listed(k).ok_or_else(|| Refusal::invalid("not a program from the last ListApps"))?;
                 match spawner.resolve(&id)? {
+                    Resolved::Package(_) if req.interactive => return Err(Refusal::invalid("interactive launches need a console program, not a packaged app")),
                     Resolved::Package(aumid) => {
                         let mut line = String::new();
                         for (i, a) in req.args.iter().enumerate() {
@@ -382,7 +444,7 @@ impl Processes {
                         if line.encode_utf16().count() > MAX_COMMAND_LINE {
                             return Err(Refusal::invalid("command line too long"));
                         }
-                        return Ok(Plan { launch_id: req.launch_id, program: Program::Package { aumid, args: line }, wait_tree, capture_output: false });
+                        return Ok(Plan { launch_id: req.launch_id, program: Program::Package { aumid, args: line }, wait_tree, capture_output: false, interactive: false });
                     }
                     Resolved::Exe { path, args } => (path, args),
                 }
@@ -393,7 +455,14 @@ impl Processes {
         args.extend(req.args.iter().cloned());
         validate_args(&args)?;
         let (exe, command_line) = command_line(&path, kind, &args, system32)?;
-        Ok(Plan { launch_id: req.launch_id, program: Program::Exe { exe, command_line, cwd: req.working_dir.clone() }, wait_tree, capture_output: req.capture_output })
+        let interactive = req.interactive;
+        Ok(Plan {
+            launch_id: req.launch_id,
+            program: Program::Exe { exe, command_line, cwd: req.working_dir.clone() },
+            wait_tree,
+            capture_output: req.capture_output || interactive,
+            interactive,
+        })
     }
 
     /// `TerminateProcess`.
@@ -422,9 +491,12 @@ impl Processes {
                     l.window_start = now;
                     l.window_bytes = 0;
                 }
-                let room = MAX_OUTPUT.saturating_sub(l.sent).min(MAX_OUTPUT_RATE.saturating_sub(l.window_bytes)) as usize;
+                // Interactive launches have no total cap (shell.v1).
+                let total_room = if l.interactive { u64::MAX } else { MAX_OUTPUT.saturating_sub(l.sent) };
+                let room = total_room.min(MAX_OUTPUT_RATE.saturating_sub(l.window_bytes)) as usize;
                 let keep = data.len().min(room);
                 let mut log = Vec::new();
+                let stream = usize::from(stderr);
                 if keep < data.len() {
                     if l.dropped == 0 {
                         log.push(format!("launch {launch_id}: output over the cap, dropping"));
@@ -433,7 +505,12 @@ impl Processes {
                 }
                 l.sent += keep as u64;
                 l.window_bytes += keep as u64;
-                let bodies = data[..keep].chunks(MAX_CHUNK).map(|c| Body::ProcessOutput(ProcessOutput { launch_id, stderr, data: c.to_vec() })).collect();
+                let mut bodies = Vec::new();
+                for c in data[..keep].chunks(MAX_CHUNK) {
+                    let dropped = std::mem::take(&mut l.gap[stream]);
+                    bodies.push(Body::ProcessOutput(ProcessOutput { launch_id, stderr, data: c.to_vec(), dropped }));
+                }
+                l.gap[stream] += (data.len() - keep) as u64;
                 (bodies, log)
             }
             Event::Exited { launch_id, exit_code, terminated, forced } => {
@@ -459,6 +536,8 @@ pub mod fake {
         pub detached: Vec<u64>,
         pub resolve_to: HashMap<String, Resolved>,
         pub fail: Option<Refusal>,
+        pub input: Vec<(u64, Vec<u8>, bool)>,
+        pub input_busy: bool,
     }
 
     impl Spawner for FakeSpawner {
@@ -482,6 +561,13 @@ pub mod fake {
         }
         fn detach(&mut self, id: u64) {
             self.detached.push(id);
+        }
+        fn write_input(&mut self, id: u64, data: Vec<u8>, close: bool) -> Result<(), Refusal> {
+            if self.input_busy {
+                return Err(Refusal { code: error::Code::Busy, message: "busy".into() });
+            }
+            self.input.push((id, data, close));
+            Ok(())
         }
     }
 }
@@ -737,6 +823,85 @@ mod tests {
         let (b, _) = p.event(Event::Exited { launch_id: 5, exit_code: 0, terminated: false, forced: false }, t);
         let Body::ProcessExited(e) = &b[0] else { panic!() };
         assert_eq!(e.output_dropped, 10_000 + 100_000 + 100 * MAX_OUTPUT_RATE - MAX_OUTPUT);
+    }
+
+    fn interactive(id: u64) -> LaunchProcess {
+        LaunchProcess { interactive: true, ..by_path(id, r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", &["-NoLogo", "-Command", "-"]) }
+    }
+
+    #[test]
+    fn interactive_launches_take_input() {
+        let now = Instant::now();
+        let mut s = FakeSpawner::default();
+        let mut p = Processes::default();
+        assert!(matches!(p.launch(&interactive(1), |_| None, &mut s, now).body, Body::ProcessStarted(ref st) if st.capturing));
+        assert!(s.started[0].interactive && s.started[0].capture_output);
+        let input = |data: &[u8], close| ProcessInput { launch_id: 1, data: data.to_vec(), close };
+        assert!(matches!(p.input(input(b"Get-Date\n", false), &mut s).body, Body::Ack(_)));
+        assert_eq!(code(&p.input(input(&[b'x'; MAX_INPUT + 1], false), &mut s).body), Some(error::Code::Invalid));
+        s.input_busy = true;
+        assert_eq!(code(&p.input(input(b"a", false), &mut s).body), Some(error::Code::Busy));
+        s.input_busy = false;
+        assert!(matches!(p.input(input(b"", true), &mut s).body, Body::Ack(_)));
+        assert_eq!(code(&p.input(input(b"late", false), &mut s).body), Some(error::Code::Invalid));
+        assert_eq!(s.input, vec![(1, b"Get-Date\n".to_vec(), false), (1, Vec::new(), true)]);
+        // Unknown and non-interactive launches refuse input.
+        assert_eq!(code(&p.input(ProcessInput { launch_id: 7, data: vec![], close: false }, &mut s).body), Some(error::Code::Invalid));
+        p.launch(&by_path(2, r"C:\x.exe", &[]), |_| None, &mut s, now);
+        assert_eq!(code(&p.input(ProcessInput { launch_id: 2, data: b"x".to_vec(), close: false }, &mut s).body), Some(error::Code::Invalid));
+    }
+
+    #[test]
+    fn interactive_limits() {
+        let now = Instant::now();
+        let mut s = FakeSpawner::default();
+        let mut p = Processes::default();
+        for id in 1..=MAX_INTERACTIVE as u64 {
+            assert!(matches!(p.launch(&interactive(id), |_| None, &mut s, now).body, Body::ProcessStarted(_)));
+        }
+        assert_eq!(code(&p.launch(&interactive(99), |_| None, &mut s, now).body), Some(error::Code::Busy));
+        // Packaged apps can't be interactive.
+        let mut p = Processes::default();
+        s.resolve_to.insert("k".into(), Resolved::Package("A!b".into()));
+        let req = LaunchProcess { launch_id: 50, target: Some(launch_process::Target::AppKey("k".into())), interactive: true, ..Default::default() };
+        assert_eq!(code(&p.launch(&req, |k| Some(k.to_string()), &mut s, now).body), Some(error::Code::Invalid));
+    }
+
+    #[test]
+    fn interactive_output_has_no_total_cap_and_reports_gaps() {
+        let t0 = Instant::now();
+        let mut s = FakeSpawner::default();
+        let mut p = Processes::default();
+        p.launch(&interactive(3), |_| None, &mut s, t0);
+        let mut t = t0;
+        let mut total = 0u64;
+        for _ in 0..80 {
+            t += Duration::from_secs(1);
+            let (b, _) = p.event(Event::Output { launch_id: 3, stderr: false, data: vec![b'c'; MAX_OUTPUT_RATE as usize] }, t);
+            total += b.iter().map(|b| if let Body::ProcessOutput(o) = b { o.data.len() as u64 } else { 0 }).sum::<u64>();
+        }
+        assert_eq!(total, 80 * MAX_OUTPUT_RATE);
+        assert!(total > MAX_OUTPUT);
+        // Over the rate: dropped bytes are reported on the stream's next chunk.
+        let (_, _) = p.event(Event::Output { launch_id: 3, stderr: false, data: vec![b'd'; 100] }, t);
+        let (b, _) = p.event(Event::Output { launch_id: 3, stderr: false, data: vec![b'e'; 10] }, t + Duration::from_secs(1));
+        let Body::ProcessOutput(o) = &b[0] else { panic!() };
+        assert_eq!(o.dropped, 100);
+        assert_eq!(o.data, vec![b'e'; 10]);
+    }
+
+    #[test]
+    fn host_change_ends_interactive_launches() {
+        let now = Instant::now();
+        let mut s = FakeSpawner::default();
+        let mut p = Processes::default();
+        p.launch(&interactive(1), |_| None, &mut s, now);
+        p.launch(&by_path(2, r"C:\x.exe", &[]), |_| None, &mut s, now);
+        let log = p.detach_all(&mut s);
+        assert_eq!(s.terminated, vec![(1, true, Duration::ZERO)]);
+        assert!(log[0].contains("interactive program ended"));
+        s.detached.sort();
+        assert_eq!(s.detached, vec![1, 2]);
     }
 
     #[test]

@@ -67,6 +67,25 @@ public struct ZenWindowInfo: Sendable, Equatable {
         default: return false
         }
     }
+
+    /// A menu, tooltip or popup (docs/05 "Transient"; Notepad's menus are
+    /// owned `PopupWindowSiteBridge` windows, kind popup). Zen shows it as a
+    /// non-activating window that never becomes key, so its owner keeps the
+    /// guest foreground, and a click on it goes to the guest without
+    /// `Activate` (Windows never makes such a window the foreground one).
+    /// Needed since the atlas (tier 1): its slots hold one window each, so a
+    /// menu is not inside its owner's picture as it is in a desktop crop
+    /// (owner, 2026-12-19: Notepad's File/Edit/View menus never appeared).
+    public var isTransient: Bool {
+        guard !rect.isEmpty, state != .minimized else { return false }
+        switch kind {
+        case .menu, .tooltip, .popup: return true
+        default: return false
+        }
+    }
+
+    /// Has a Zen window: an app window or dialog, or a transient.
+    public var isShown: Bool { isMirrored || isTransient }
 }
 
 extension ZenWindowInfo {
@@ -252,6 +271,8 @@ public struct ZenWindowModel: Sendable {
     }
 
     public var mirrored: [ZenWindowInfo] { order.compactMap { windows[$0] }.filter(\.isMirrored) }
+    /// Every window with a Zen window: `mirrored` plus transients.
+    public var shown: [ZenWindowInfo] { order.compactMap { windows[$0] }.filter(\.isShown) }
 
     /// True while some app window is open: mirrored, or minimised (the app
     /// still runs; it sits in the Dock). Drives `ZenLastWindowWatch`.

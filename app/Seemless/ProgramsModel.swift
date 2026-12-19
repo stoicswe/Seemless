@@ -65,7 +65,11 @@ extension AppModel {
     func setPageTab(_ name: String, _ tab: VMPageTab) {
         pageTabs[name] = tab
         guard let manager else { return }
-        do { try VMPagePreferences(tab: tab).save(manager.store.files(for: name)) } catch {
+        // Load-modify-save: page.json also keeps the Log view's settings.
+        let files = manager.store.files(for: name)
+        var p = VMPagePreferences.load(files)
+        p.tab = tab
+        do { try p.save(files) } catch {
             NSLog("Seemless %@: can't save page.json: %@", name, String(describing: error))
         }
     }

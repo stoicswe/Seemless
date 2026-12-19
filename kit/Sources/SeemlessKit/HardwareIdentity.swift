@@ -1,67 +1,38 @@
 import CryptoKit
 import Foundation
 
-/// "Present as a physical PC" (owner request, 2026-12-14): a per-VM option,
-/// off by default, that replaces the hardware identity QEMU reports with a
-/// generic, self-consistent PC, so developers can test their software as if
-/// it ran on a normal host. Survey and limits: docs/spikes/vm-identity.md.
+/// The VM's hardware identity: **always the Mac it runs on** (owner,
+/// 2026-12-19, D21: "It will ALWAYS be Mac hardware being reported, based
+/// on the mac hardware it is really running"; "The user will not be able to
+/// override this"). There is no setting: every start reads the host
+/// (`HostHardware`) and reports Apple, the Mac's model, chip, firmware,
+/// memory and SSD in SMBIOS, the ACPI OEM IDs and the disk's model. A VM
+/// moved to another Mac reports that Mac at its next start. Survey, values
+/// and limits: docs/spikes/vm-identity.md.
 ///
-/// It changes what the firmware tables and a few device strings say
-/// (SMBIOS, ACPI OEM IDs, the disk's model and serial, optionally the NIC's
-/// OUI). It is **not** undetectable: the virtio devices, the CPU, the
-/// guest drivers and timing still show a VM, and some software's terms
-/// forbid running in a VM. Changing it on an installed Windows can trigger
-/// reactivation.
+/// Only the serial numbers and the SMBIOS UUID are per VM: derived from
+/// `seed`, random once per VM, so they are stable across starts, differ
+/// between VMs and never are the Mac's own (which are never read).
 ///
-/// The values are fictional ("Contoso", Microsoft's documentation company)
-/// and never copy a real vendor's names or serials. Serials and the UUID are
-/// derived from `seed`, which is random once per VM, so they are stable
-/// across starts and different between VMs.
+/// It is **not** undetectable: the virtio devices, the guest drivers and
+/// timing still show a VM. Configs from before 2026-12-19 carried an
+/// on/off switch, a Contoso profile and overrides; they are ignored on
+/// load, only the seed is kept, so such a VM keeps its serials.
 public struct HardwareIdentity: Codable, Sendable, Equatable {
-    public enum Profile: String, Codable, Sendable, CaseIterable {
-        /// A thin ARM laptop (SMBIOS chassis "Notebook").
-        case laptop
-        /// A small ARM desktop (SMBIOS chassis "Desktop").
-        case desktop
-    }
-
-    public var enabled: Bool
-    public var profile: Profile
-    /// 32 lowercase hex digits, random once per VM (`withSeed()`); every
-    /// serial and the UUID are derived from it. Kept when the option is
-    /// switched off, so switching it on again gives the same machine.
+    /// 32 lowercase hex digits, random once per VM; every serial and the
+    /// UUID are derived from it. nil (a VM from before the identity
+    /// existed): `effectiveSeed` derives one from the VM's MAC address.
     public var seed: String?
-    /// Replaces the profile's manufacturer ("Contoso") everywhere it
-    /// appears (system, board, chassis, BIOS vendor, ACPI OEM ID).
-    public var manufacturer: String?
-    /// Replaces the profile's product name (SMBIOS system product).
-    public var model: String?
-    /// First three bytes of the NIC's MAC, six hex digits (e.g. `a1b2c3`),
-    /// universally administered. nil keeps the VM's locally administered
-    /// MAC (`02:…`): every real OUI belongs to some vendor, so Seemless
-    /// does not pick one; set one you are entitled to use.
-    public var macOUI: String?
 
-    public init(enabled: Bool = false, profile: Profile = .laptop, seed: String? = nil,
-                manufacturer: String? = nil, model: String? = nil, macOUI: String? = nil) {
-        self.enabled = enabled
-        self.profile = profile
+    public init(seed: String? = HardwareIdentity.randomSeed()) {
         self.seed = seed
-        self.manufacturer = manufacturer
-        self.model = model
-        self.macOUI = macOUI
     }
 
-    private enum CodingKeys: String, CodingKey { case enabled, profile, seed, manufacturer, model, macOUI }
+    private enum CodingKeys: String, CodingKey { case seed }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
-        profile = try c.decodeIfPresent(Profile.self, forKey: .profile) ?? .laptop
         seed = try c.decodeIfPresent(String.self, forKey: .seed)
-        manufacturer = try c.decodeIfPresent(String.self, forKey: .manufacturer)
-        model = try c.decodeIfPresent(String.self, forKey: .model)
-        macOUI = try c.decodeIfPresent(String.self, forKey: .macOUI)
     }
 
     /// A fresh random seed.
@@ -69,50 +40,32 @@ public struct HardwareIdentity: Codable, Sendable, Equatable {
         (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
     }
 
-    /// This identity with a seed: the existing one, or a new random one.
-    public func withSeed() -> HardwareIdentity {
-        var copy = self
-        if copy.seed == nil { copy.seed = Self.randomSeed() }
-        return copy
+    /// The seed the serials come from: `seed`, or for a VM without one a
+    /// stable value derived from its MAC address (random per VM, kept in
+    /// its config), so old VMs need no migration step.
+    public func effectiveSeed(macAddress: String) -> String {
+        if let seed { return seed }
+        let d = SHA256.hash(data: Data("seemless-identity-mac:\(macAddress.lowercased())".utf8))
+        return d.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// The user-facing description (app setting, `vm set --help`, docs).
+    /// The user-facing description (VM Settings, `vm show`, docs).
     public static let summary = """
-        Reports a generic PC's hardware identity instead of QEMU's: firmware \
-        tables (manufacturer, model, serial numbers, BIOS, chassis), ACPI \
-        OEM IDs and the disk's model and serial. For testing software as if \
-        it ran on a normal PC. It is not undetectable: virtual devices, \
-        drivers and timing still show a VM, and some software's terms \
-        forbid running in a VM. Changing it on an installed Windows may \
-        trigger reactivation: take a disk snapshot first.
+        Windows sees the Mac it runs on: Apple, this Mac's model, chip, \
+        firmware, memory and SSD, read again at every start. Serial numbers \
+        and the system UUID are made up once per VM, never the Mac's. If the \
+        VM moves to another Mac, Windows sees that Mac and may ask to be \
+        activated again. It does not hide that Windows runs in a VM: \
+        virtual devices, drivers and timing still show it.
         """
 
     // MARK: Validation
 
     public func validationErrors() -> [String] {
-        var errors: [String] = []
         if let seed, seed.wholeMatch(of: /[0-9a-f]{32}/) == nil {
-            errors.append("hardwareIdentity.seed must be 32 lowercase hex digits")
+            return ["hardwareIdentity.seed must be 32 lowercase hex digits"]
         }
-        if enabled, seed == nil {
-            errors.append("hardwareIdentity needs a seed when enabled")
-        }
-        for (field, value) in [("manufacturer", manufacturer), ("model", model)] {
-            guard let value else { continue }
-            if !Self.isValidSMBIOSString(value) {
-                errors.append("hardwareIdentity.\(field) must be 1-64 printable ASCII characters")
-            } else if field == "manufacturer", Self.acpiID(value, length: 6).trimmingCharacters(in: .whitespaces).isEmpty {
-                errors.append("hardwareIdentity.manufacturer needs at least one letter or digit")
-            }
-        }
-        if let macOUI {
-            if macOUI.wholeMatch(of: /[0-9a-f]{6}/) == nil {
-                errors.append("hardwareIdentity.macOUI must be six lowercase hex digits")
-            } else if let first = UInt8(macOUI.prefix(2), radix: 16), first & 0x03 != 0 {
-                errors.append("hardwareIdentity.macOUI must be a universally administered unicast OUI (low two bits of the first byte clear)")
-            }
-        }
-        return errors
+        return []
     }
 
     static func isValidSMBIOSString(_ s: String) -> Bool {
@@ -122,8 +75,7 @@ public struct HardwareIdentity: Codable, Sendable, Equatable {
 
     // MARK: Resolved values
 
-    /// Everything the identity puts on the command line, resolved from the
-    /// profile, the overrides and the seed.
+    /// Everything the identity puts on the command line.
     public struct Values: Sendable, Equatable {
         public var manufacturer: String
         public var product: String
@@ -135,9 +87,10 @@ public struct HardwareIdentity: Codable, Sendable, Equatable {
         public var boardProduct: String
         public var boardVersion: String
         public var boardSerial: String
-        /// SMBIOS type 3 chassis type: 0x0A Notebook, 0x03 Desktop.
+        /// SMBIOS type 3 chassis type (`HostHardware.chassisType`).
         public var chassisType: UInt8
         public var biosVersion: String
+        /// The running macOS build's date (`HostHardware.firmwareDate`), or empty.
         public var biosDate: String
         public var biosMajor: UInt8
         public var biosMinor: UInt8
@@ -149,81 +102,55 @@ public struct HardwareIdentity: Codable, Sendable, Equatable {
         public var diskFirmware: String
         public var cpuManufacturer: String
         public var cpuVersion: String
+        /// SMBIOS type 4 max/current speed in MHz; nil leaves QEMU's.
+        public var cpuMaxMHz: Int?
         public var memoryManufacturer: String
+        /// SMBIOS type 17 locator prefix ("LPDDR5" → "LPDDR5 0").
+        public var memoryLocator: String
     }
 
-    /// The resolved values. `cpuBrand` is the host's real chip name
-    /// (`hostCPUBrand`): `-cpu host` shows Windows the real CPU, so SMBIOS
-    /// says the same instead of QEMU's "virt-10.0".
-    public func values(cpuBrand: String) -> Values {
-        let hash = Self.digest(seed ?? "")
-        let maker = manufacturer ?? "Contoso"
-        let product: String
-        let family: String
-        let sku: String
-        let board: String
-        let chassis: UInt8
-        switch profile {
-        case .laptop:
-            product = model ?? "\(maker) Book 14"
-            family = "\(maker) Book"
-            sku = "CB14-A1"
-            board = "CB14-MB"
-            chassis = 0x0A
-        case .desktop:
-            product = model ?? "\(maker) Mini 5"
-            family = "\(maker) Mini"
-            sku = "CM5-A1"
-            board = "CM5-MB"
-            chassis = 0x03
-        }
-        let cpuMaker = cpuBrand.split(separator: " ").first.map(String.init) ?? "ARM"
+    /// The values for this host and this VM: what the Mac says about
+    /// itself (with fallbacks for anything it does not say), serials and
+    /// the UUID from the seed. The CPU is the host's real chip, which is
+    /// also what `-cpu host` shows Windows. The BIOS is the Mac's system
+    /// firmware version (the VM's UEFI runs on it), dated by the macOS
+    /// build that carries it.
+    public func values(host: HostHardware, macAddress: String) -> Values {
+        let hash = Self.digest(effectiveSeed(macAddress: macAddress))
+        let maker = "Apple Inc."
+        let identifier = host.modelIdentifier ?? "Mac"
+        let cpuMaker = host.cpuBrand.split(separator: " ").first.map(String.init) ?? "Apple"
+        // The SSD model without its capacity code ("APPLE SSD AP2048Z" →
+        // "APPLE SSD"): the VM's disk is not the Mac's size.
+        let diskModel = host.diskModel.map { $0.uppercased().hasPrefix("APPLE SSD") ? "APPLE SSD" : $0 } ?? "APPLE SSD"
         return Values(
             manufacturer: maker,
-            product: product,
-            version: "1.0",
-            family: family,
-            sku: sku,
+            product: host.marketingName ?? identifier,
+            version: identifier,
+            family: host.family ?? "Mac",
+            sku: identifier,
             systemSerial: Self.serial(hash, from: 0, length: 10),
             uuid: Self.uuid(hash),
-            boardProduct: board,
-            boardVersion: "A01",
+            boardProduct: host.boardID ?? identifier,
+            boardVersion: identifier,
             boardSerial: Self.serial(hash, from: 10, length: 15),
-            chassisType: chassis,
-            biosVersion: "1.4.2",
-            biosDate: "09/18/2026",
-            biosMajor: 1,
-            biosMinor: 4,
-            acpiOEMID: Self.acpiID(maker, length: 6),
-            acpiOEMTableID: Self.acpiID(sku.replacingOccurrences(of: "-", with: ""), length: 8),
-            diskModel: "\(maker) NVMe SSD",
+            chassisType: host.chassisType,
+            biosVersion: host.firmwareVersion ?? "1.0",
+            biosDate: host.firmwareDate ?? "",
+            biosMajor: 0xFF,
+            biosMinor: 0xFF,
+            // "APPLE ", as Apple's own ACPI tables say.
+            acpiOEMID: Self.acpiID("Apple", length: 6),
+            acpiOEMTableID: Self.acpiID(identifier, length: 8),
+            diskModel: diskModel,
             diskSerial: Self.hexSerial(hash, from: 25, length: 16),
-            diskFirmware: "41A0",
+            diskFirmware: host.diskFirmware.map { String($0.prefix(8)) } ?? "1.0",
             cpuManufacturer: cpuMaker,
-            cpuVersion: cpuBrand,
-            memoryManufacturer: maker)
+            cpuVersion: host.cpuBrand,
+            cpuMaxMHz: host.cpuMaxMHz,
+            memoryManufacturer: host.memoryVendor ?? maker,
+            memoryLocator: host.memoryType ?? "LPDDR5")
     }
-
-    /// The MAC the NIC gets: `macOUI` + the VM's own last three bytes.
-    public func macAddress(base: String) -> String {
-        guard enabled, let macOUI, macOUI.count == 6 else { return base }
-        let oui = stride(from: 0, to: 6, by: 2).map { i -> String in
-            let start = macOUI.index(macOUI.startIndex, offsetBy: i)
-            return String(macOUI[start..<macOUI.index(start, offsetBy: 2)])
-        }
-        let tail = base.split(separator: ":").suffix(3).map(String.init)
-        return (oui + tail).joined(separator: ":")
-    }
-
-    /// The host chip's name (`machdep.cpu.brand_string`, e.g. "Apple M4 Pro").
-    public static let hostCPUBrand: String = {
-        var size = 0
-        guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 1 else { return "ARM Processor" }
-        var buffer = [CChar](repeating: 0, count: size)
-        guard sysctlbyname("machdep.cpu.brand_string", &buffer, &size, nil, 0) == 0 else { return "ARM Processor" }
-        let s = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-        return isValidSMBIOSString(s) ? s : "ARM Processor"
-    }()
 
     // MARK: Derivation
 
@@ -274,12 +201,19 @@ public struct HardwareIdentity: Codable, Sendable, Equatable {
 public enum SMBIOSBlob {
     /// Type 0, BIOS Information (SMBIOS 2.4 layout, 24 bytes). Handle 0x0000
     /// like QEMU's own (T0_BASE).
+    /// An empty string is left out (string number 0).
     public static func type0(vendor: String, version: String, date: String, major: UInt8, minor: UInt8) -> Data {
+        var list: [String] = []
+        func index(_ s: String) -> UInt8 {
+            guard !s.isEmpty else { return 0 }
+            list.append(s)
+            return UInt8(list.count)
+        }
         var d = Data([0, 0x18, 0x00, 0x00])
-        d.append(1)                      // vendor string
-        d.append(2)                      // version string
+        d.append(index(vendor))          // vendor string
+        d.append(index(version))         // version string
         d.append(contentsOf: [0, 0])     // starting segment: 0 on UEFI systems
-        d.append(3)                      // release date string
+        d.append(index(date))            // release date string
         d.append(0x7F)                   // ROM size: (0x7F + 1) * 64 KiB = 8 MiB
         // Characteristics: PCI (bit 7), flash upgradeable (11), boot from CD
         // (15), selectable boot (16).
@@ -290,7 +224,7 @@ public enum SMBIOSBlob {
         d.append(major)
         d.append(minor)
         d.append(contentsOf: [0xFF, 0xFF]) // no embedded controller firmware
-        d.append(strings([vendor, version, date]))
+        d.append(strings(list))
         return d
     }
 

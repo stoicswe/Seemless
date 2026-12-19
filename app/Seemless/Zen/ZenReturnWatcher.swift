@@ -14,6 +14,10 @@ final class ZenReturnWatcher {
     var onProgramOpened: ((ZenReturnWatcher) -> Void)?
     /// Toast events for the app's notification bridge (notifications.v1).
     var onNotificationEvent: ((Seemless_V1_Envelope.OneOf_Body) -> Void)?
+    /// Windows events for the Log/Terminal page (events.v1).
+    var onConsoleEvent: ((Seemless_V1_Envelope.OneOf_Body) -> Void)?
+    /// The Log/Terminal page's PowerShell runs over this connection meanwhile.
+    let processFeed: GuestProcessFeed
     private(set) var closed: Task<Void, Never>?
     let agent: AgentClient
     // Bounds only clamp rectangles; "is a program open" does not depend on them.
@@ -29,7 +33,9 @@ final class ZenReturnWatcher {
         let agent = try await AgentClient.connect(
             socket: agentSocket,
             options: AgentClient.Options(capabilities: [AgentHandshake.Capability.core, AgentHandshake.Capability.windows,
-                                                        AgentHandshake.Capability.notifications]).holding(),
+                                                        AgentHandshake.Capability.notifications,
+                                                        AgentHandshake.Capability.process, AgentHandshake.Capability.events,
+                                                        AgentHandshake.Capability.shell]).holding(),
             connectTimeout: .seconds(3))
         return ZenReturnWatcher(vm: vm, agent: agent)
     }
@@ -37,6 +43,7 @@ final class ZenReturnWatcher {
     private init(vm: String, agent: AgentClient) {
         self.vm = vm
         self.agent = agent
+        processFeed = GuestProcessFeed(client: agent)
         started = clock.now
         tasks.append(Task { [weak self] in
             for await envelope in agent.events {
@@ -44,6 +51,10 @@ final class ZenReturnWatcher {
                 self?.handle(body)
             }
             self?.stop()       // agent gone (VM stopped, agent restarting): nothing to watch
+        })
+        let feed = processFeed
+        tasks.append(Task {
+            for await state in agent.states { if case .peerRestarted = state { feed.agentRestarted() } }
         })
     }
 
@@ -54,9 +65,13 @@ final class ZenReturnWatcher {
 
     private func handle(_ body: Seemless_V1_Envelope.OneOf_Body) {
         guard !stopped else { return }
+        if processFeed.feed(body) { return }
         switch body {
         case .notification, .notificationRemoved:
             onNotificationEvent?(body)
+            return
+        case .guestEvents:
+            onConsoleEvent?(body)
             return
         default: break
         }
@@ -79,6 +94,7 @@ final class ZenReturnWatcher {
         stopped = true
         check?.cancel()
         for t in tasks { t.cancel() }
+        processFeed.end("the connection to Windows ended")
         let agent = agent
         closed = Task { await agent.close() }
     }

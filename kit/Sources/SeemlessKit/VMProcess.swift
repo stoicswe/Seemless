@@ -84,7 +84,7 @@ public actor VMProcess {
 
     public var command: QEMUCommand {
         QEMUCommand(config: config, stack: stack, files: files, run: run, options: options,
-                    features: config.hardwareIdentity.enabled ? stack.qemuFeatures : [])
+                    features: stack.qemuFeatures)
     }
 
     public var qemuPID: Int32? { qemu?.processIdentifier }

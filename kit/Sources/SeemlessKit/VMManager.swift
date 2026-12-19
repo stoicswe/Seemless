@@ -366,9 +366,6 @@ public actor VMManager {
     @discardableResult
     public func update(_ config: VMConfig) async throws -> VMConfig {
         var config = config
-        // "Present as a physical PC" gets its random serials the first time
-        // it is switched on (HardwareIdentity.seed).
-        if config.hardwareIdentity.enabled { config.hardwareIdentity = config.hardwareIdentity.withSeed() }
         let errors = config.validationErrors()
         guard errors.isEmpty else { throw VMStore.StoreError.invalidConfig(errors) }
         try await requireStopped(config.name)

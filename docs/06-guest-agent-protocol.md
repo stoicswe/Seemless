@@ -76,7 +76,7 @@ runs it).
   Major mismatch → host offers to update guest tools; minor only informs.
   Features are gated on capability strings (`core.v1`, `system.v1`,
   `windows.v1`, `apps.v1`, `clipboard.v1`, `dragdrop.v1`, `atlas.v1`,
-  `notifications.v1`, `process.v1`, `channel.v1`), used only when
+  `notifications.v1`, `process.v1`, `channel.v1`, `events.v1`, `shell.v1`), used only when
   both sides list them. Hello limits (the guest is untrusted): build ≤ 256
   bytes, ≤ 64 capabilities, each 1–64 bytes of `[a-z0-9._-]`; the role must
   be the opposite of ours.
@@ -163,8 +163,9 @@ over unix sockets; only the `win` modules are Windows-only.
   started (pid N, elevated)` or why not. The pipe still admits it
   (interactive users, pid check). The elevated agent sees, activates and
   resizes normal windows as before; it starts no programs, so nothing
-  inherits the token. Clipboard and drag and drop are not built yet; when
-  they are, note that an elevated window cannot receive OLE drops from
+  inherits the token. The clipboard (Mac → Windows, 0.0.29) is set
+  directly, not by delayed rendering, so UIPI does not get in its way. Drag
+  and drop is not built yet; when it is, note that an elevated window cannot receive OLE drops from
   Explorer. Input goes through QEMU's USB devices, not the agent.
   Checked on "Windows 11" (2026-12-14): an elevated console and an elevated
   Notepad resized with `agent atlas --resize`; with `ElevateSession` = 0
@@ -357,8 +358,20 @@ guest's foreground window (docs/05 "Input model").
   a cursor not showing (`CURSOR_SHOWING` clear, e.g. while typing) is
   `HIDDEN`. Sent on change while a host is connected, and the current shape
   to every new host after its snapshot. Replacing the system cursors with
-  blank ones while Zen runs (docs/05 "Pointer") keeps the handles, so the
-  kinds still match.
+  blank ones while Zen runs (docs/05 "Pointer", `SetPointerHidden`) keeps
+  the handles, so the kinds still match.
+- **`SetPointerHidden { hidden }` → `Ack`** (agent 0.0.26, tag 58,
+  windows.v1, no new capability): Windows' pointer out of Zen's pixels.
+  A lease like `SetAtlas`: the host renews `hidden: true` every 2 s; the
+  session agent blanks the standard system cursors (`SetSystemCursor`
+  with transparent `CreateCursor` images) and restores the user's scheme
+  (`SystemParametersInfo(SPI_SETCURSORS)`) on `hidden: false`, 6 s after
+  the last renewal, on a new host `Hello`, on a new service pipe, on exit
+  or panic, and unconditionally at every start (a killed agent may have
+  left them blank). The service forwards it like `SetAtlas`; while no
+  session agent runs it answers `Error UNSUPPORTED` ("no session agent is
+  running"), as older agents do. The host then asks again after 5 s (at
+  once if the agent's build changed).
 - `PointerFocus` stays as it was (raise without activating). It did not
   bring a window above the active one on wp42; the host uses it only for
   agents without `Activate`.
@@ -515,7 +528,11 @@ Win32 side. Envelope 140–144.
   suspended process runs, with a completion port: `WAIT_TREE` (default)
   ends when the job is empty, `WAIT_PROCESS` when the first process exits.
   Processes started for it through COM or DDE are outside the job (except
-  package processes, above). At most 32 launches at once.
+  package processes, above), and so is a child started with
+  `CREATE_BREAKAWAY_FROM_JOB`: the job has `JOB_OBJECT_LIMIT_BREAKAWAY_OK`
+  (agent 0.0.25; without it Windows refuses that start with error 5, which
+  stopped Ubisoft's game starter from starting Ubisoft Connect). At most 32
+  launches at once.
 - **Output** (`capture_output`, console programs only): pipes duplicated
   into Explorer and handed over with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`;
   `ProcessOutput` chunks ≤ 4 KiB, ≤ 64 KiB/s and ≤ 4 MiB per launch, then
@@ -592,6 +609,93 @@ QEMU's socket and the guest program, past the agent. The agent's only part:
   channels have nothing to do with guest input (patch 0006 checks monitors,
   not serial ports).
 
+### Service: Windows event log (events.v1, agent 0.0.30)
+
+For the VM page's Log/Terminal view (docs/05 "Log/Terminal page"; owner
+2026-12-19) and `seemlessctl agent events`. The **service** reads the log,
+not the session agent: it runs from early in boot, before anyone signs in,
+which is when the log matters most. Read-only; nothing is written to the
+log or cleared. Envelope 150–151. `svc/src/events.rs` is sans-IO with
+tests (request checks, query text, level mapping, cutting, batching, the
+rate cap); `svc/src/win/eventlog.rs` is the Windows side.
+
+- **`WatchEvents { watch, min_level, channels[], since_boot, backlog }`**
+  (H→G, reply `Ack`, or `Error INVALID`): `watch` false stops. Channels
+  from a fixed list only: `System`, `Application`, `Setup`, and
+  `Seemless` (the service's own log lines); empty = `System` +
+  `Application`. Never `Security` (audit records of the user's sign-ins and
+  processes). `min_level` is the most verbose level wanted (`CRITICAL` 1 …
+  `VERBOSE` 5; 0 = `INFORMATION`). `since_boot`: first the events since
+  Windows started, newest `backlog` of them (default 1000, at most 5000),
+  then live ones. A new `WatchEvents` replaces the old watch; a new host
+  Hello or a host reset stops it.
+- **Reading** (`win/eventlog.rs`, a thread per watch): `EvtQuery` per
+  channel with an XPath filter on `Level` and `TimeCreated` (backlog,
+  reverse direction, newest first, then reordered), then every 500 ms a
+  forward query for `EventRecordID` greater than the last seen. Values by
+  `EvtRender` with the system context (provider, id, level, time, record
+  id, channel); the text by `EvtFormatMessage` with the provider's
+  metadata (cached per provider, at most 256), falling back to the event's
+  data strings. Windows level 0 (LogAlways) counts as `INFORMATION`.
+- **`GuestEvents { events[], dropped, backlog_done }`** (G→H): batches of
+  at most 64 events and 256 KiB. Per event: channel and provider ≤ 128
+  bytes, message ≤ 2048 bytes (cut on a character boundary, `…` added),
+  control characters other than line breaks and tabs replaced by spaces.
+  Live events are capped at 200 per second (the backlog is not); the rest
+  are counted in `dropped` of the next batch. `backlog_done` marks the end
+  of the backlog (sent once, also when it was empty).
+- **Host checks** (`GuestEventLog.validate`): the same caps again, levels
+  outside 1–5 read as `INFORMATION`, times more than a day in the future
+  read as now, channels outside the list dropped, bidi and zero-width
+  characters removed, at most 64 events per message. Shown as plain text.
+
+### Session agent: interactive programs (shell.v1, agent 0.0.30)
+
+The Log/Terminal view's PowerShell (docs/05 "Log/Terminal page"). An
+extension of `process.v1`, so the shell gets the same start as every host
+launch: **unelevated**, Explorer as parent, in its own job (D20). Envelope
+152 and two new fields.
+
+- **`LaunchProcess.interactive`** (field 8): the program also gets a stdin
+  pipe (handed over with the stdout/stderr pipes) and its output is
+  captured (`capture_output` implied). Console programs only (`INVALID`
+  otherwise); at most 4 interactive launches at once (`BUSY`). The 4 MiB
+  total output cap does not apply; the rate cap (64 KiB/s) does, and
+  **`ProcessOutput.dropped`** (field 4) says how many bytes were dropped
+  just before that chunk, so the terminal can say so where it happened.
+- **`ProcessInput { launch_id, data, close }`** (H→G, reply `Ack`, or
+  `Error`: `INVALID` for an unknown, ended or non-interactive launch or
+  data over 4 KiB; `BUSY` when more than 64 KiB is still waiting to be
+  written). Bytes go to the program's stdin in order; `close` closes stdin
+  after them (PowerShell exits at end of input). Input after `close` is
+  `INVALID`.
+- **Host gone:** a new host Hello ends interactive launches at once
+  (forced), unlike other launches, which are detached and keep running: a
+  shell without its terminal would wait on stdin forever.
+- **This is not input to Windows windows.** The bytes go to one pipe of a
+  process the host started; nothing is typed, posted or injected, so the
+  real-input-only rule (docs/spikes/real-input-only.md) is untouched. The
+  agent never elevates for a host: `Start-Process -Verb RunAs` inside the
+  shell brings up Windows' own UAC prompt, which the user answers.
+- **The host runs PowerShell this way** (`GuestShell`, SeemlessKit):
+  `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo
+  -NoProfile -NonInteractive -Command -`, then sets UTF-8 output once.
+  Each command the user enters goes over as one line,
+  `. ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('<base64 of the UTF-8 command>'))))`
+  plus a prompt line that prints `\x01SLP:<nonce>:<location>` (the current
+  location). Base64 keeps any character and multi-line input intact
+  whatever Windows' console input code page is; dot-sourcing keeps
+  variables and `cd` between commands; the marker ends the command and
+  gives the prompt (`PS C:\Users\…>`). The guest can forge markers: they
+  only change what the terminal shows. Errors come on stderr. There is no
+  Ctrl+C over pipes: Stop ends the shell (forced) and starts a new one.
+- **Host checks** (`TerminalText`): output is decoded as UTF-8 (invalid
+  bytes → U+FFFD) and shown as plain text: escape sequences (CSI, OSC, DCS,
+  others) and C0/C1 controls other than tab and line feed are removed,
+  carriage return rewinds the current line, backspace and bidi or
+  zero-width characters are dropped, lines are cut at 4096 characters and
+  the scrollback keeps the last 5000 lines.
+
 ## Message catalogue (v1)
 
 Direction: H→G host to guest, G→H guest to host. This table is the contract;
@@ -602,7 +706,7 @@ Direction: H→G host to guest, G→H guest to host. This table is the contract;
 | Message | Dir | Purpose |
 |---------|-----|---------|
 | `Hello`, `Ping`, `Pong` | both | Handshake, liveness |
-| `SessionState { logged_on, locked, user, secure_desktop }` | G→H | Host shows desktop mode when locked or on secure desktop |
+| `SessionState { logged_on, locked, user, secure_desktop, secure_prompt }` | G→H | Zen shows only the UAC prompt (`secure_prompt`, agent 0.0.28) while on the secure desktop |
 | `SetHostInfo { displays[], scale, work_area, locale, keyboard_layout, timezone, appearance(dark/light), system_sounds(off/on) }` | H→G | Agent applies resolution/DPI/work area/theme; the service applies Windows' own sounds |
 | `TimeSync { unix_nanos }` | H→G | After start and resume |
 | `Shutdown { mode: shutdown|restart|logoff|hibernate }` | H→G | Graceful power |
@@ -614,9 +718,37 @@ Direction: H→G host to guest, G→H guest to host. This table is the contract;
 - `SessionState`: the service polls the console session every 2 s
   (`WTSGetActiveConsoleSessionId` + `WTSQuerySessionInformationW
   (WTSSessionInfoEx)`: user name, lock flag) and sends it right after each
-  host Hello and on every change. `secure_desktop` is not detected yet
-  (always false). `logged_on` is true for any user, including OOBE's
-  temporary `defaultuser0`; the host decides what counts as a desktop.
+  host Hello and on every change. `logged_on` is true for any user,
+  including OOBE's temporary `defaultuser0`; the host decides what counts
+  as a desktop.
+- `secure_desktop` and `secure_prompt` (agent 0.0.28, D19, docs/05
+  "Elevated windows (UAC)"): session 0 cannot see the console's input
+  desktop, so the service starts a watcher in the console session,
+  `seemless-agent-svc desktop-watch`, as LocalSystem (its own token
+  duplicated, `SetTokenInformation(TokenSessionId)` with SeTcbPrivilege,
+  `CreateProcessAsUser` on `winsta0\default`; only SYSTEM may open the
+  `Winlogon` desktop). Every 150 ms it opens the input desktop
+  (`OpenInputDesktop`, read/enumerate only) and reads its name; on
+  `Winlogon` it lists that desktop's top-level windows
+  (`EnumDesktopWindows`; per-monitor DPI aware, so physical pixels; DWM's
+  frame bounds, else `GetWindowRect`) and picks the prompt: a visible
+  window of `consent.exe`, class `Credential Dialog Xaml Host` first, never
+  a `$$$Secure UAP…` window or one covering ≥ 90 % of the display (on
+  'Windows 11' consent.exe showed a 1512×934 window on a 1512×982 display
+  for 0.15 s before the prompt), at least 120×80.
+  While `GetSystemMetrics(SM_SHUTTINGDOWN)` is set it reports `secure 0`
+  (the shutdown/sign-out screen is not a prompt).
+  It prints `secure 0`, `secure 1` or `secure 1 x y w h` on every change
+  and every 2 s, takes no input, and ends when its pipe breaks (it is also
+  in a kill-on-close job). The service parses each line (lines over 128
+  bytes and anything else are dropped), keeps the latest, and sends a fresh
+  `SessionState` at once when it changes; the watcher is restarted when it
+  exits (backoff 1–30 s) or the console session changes. Sans-IO:
+  `svc/src/secure_desktop.rs` (tests). `secure_desktop` is also true on
+  Ctrl+Alt+Del and the lock or sign-in screen (no `secure_prompt` then).
+  Host validation: `ZenSecurePrompt` clips the rectangle to the display and
+  falls back to the whole display; `AgentLink` already treats the secure
+  desktop as not a signed-in desktop.
 - `TimeSync`: range-checked (2020–2200), then `SetSystemTime` with
   SeSystemtimePrivilege. `Ack`, or `Error INTERNAL` if Windows refused.
 - `Shutdown`: shutdown/restart via `InitiateSystemShutdownExW` (apps asked
@@ -769,6 +901,7 @@ ACPI power button and finally a forced stop. `seemlessctl agent shutdown
 | `WindowAdded/Updated { id, owner_id, class(kind), rect, title, app_key, pid, state(min/max/normal), flags(resizable, topmost, has_alpha), icon_id }` | G→H | Incremental; `Updated` is field-masked and coalesced to at most one per window per frame |
 | `WindowRemoved { id }` | G→H | |
 | `AtlasFrame { serial, entries[{ id, atlas_rect, content_size }], dropped[], atlas_size, shown }` | G→H | `atlas.v1` (WP5.4): the full atlas layout, sent when it or `shown` changes; `serial` only grows. A window is listed once its pixels are in both swapchain buffers, and stays valid until a newer frame: before a present that moves, resizes or clears it the agent sends a frame without it (agent 0.0.10), and `shown: false` before the overlay goes; `dropped`: captured windows that did not fit; `shown: false` (overlay down, entries empty): the scanout shows the desktop again (tier 2) |
+| `SetPointerHidden { hidden }` → `Ack` | H→G | windows.v1 (agent 0.0.26): blank Windows' system cursors while Zen holds the lease (renew every 2 s; restored 6 s after the last, on `hidden: false`, a new host `Hello`, agent start/exit). `Error UNSUPPORTED`: older agent (docs/05 "Pointer") |
 | `SetAtlas { enabled }` → `Ack` | H→G | `atlas.v1`: the atlas overlay on/off. On is a lease: the host renews it every 2 s; the agent takes the overlay down 6 s after the last renewal, on a new host `Hello` or on `enabled: false` (sent before the desktop window shows the scanout). `Error UNSUPPORTED`: no atlas in this guest |
 | `ForegroundChanged { id }` | G→H | Guest-initiated focus change → host orders that `NSWindow` front (subject to focus-stealing policy) |
 | `PointerFocus { id }` | H→G | Raise without activate |
@@ -812,14 +945,86 @@ Window ids are agent-assigned `u64`s, not raw HWNDs (HWNDs get reused).
 
 | Message | Dir | Purpose |
 |---------|-----|---------|
-| `ClipboardOffer { serial, formats[] }` | both | Lazy: announce formats on change, do not send data |
-| `ClipboardRequest { serial, format } → bulk transfer` | both | Fetch on paste (delayed rendering on Windows, promised data on macOS) |
+| `ClipboardData { serial, items[] { format, data } } → Ack` | H→G | Mac → Windows (clipboard.v1, agent 0.0.29, WP4.5a): the Mac clipboard's text and image, sent whole; the agent puts them on the Windows clipboard. See "Session agent: clipboard" |
+| `ClipboardOffer { serial, formats[] }` | G→H | Windows → Mac, later (WP4.5b): announce formats on change |
+| `ClipboardRequest { serial, format } → ClipboardData` or bulk transfer | H→G | Windows → Mac, later: fetch on paste (promised data on macOS) |
 | `DragEnter/Move/Leave/Drop { window_id, point, formats[] }` | H→G | Mac → Windows drag; agent runs an OLE drag source proxy |
 | `DragStart { formats[], preview_icon }` … | G→H | Windows → Mac drag (M6, harder) |
 
 Formats in v1: plain text (UTF-8 ↔ `CF_UNICODETEXT`), RTF, HTML, PNG image
-(↔ `CF_DIBV5`), file lists (via the shared folder: files are staged in a
-host temp directory that is visible to the guest, and vice versa).
+(↔ `CF_DIB` + the registered `PNG` format), file lists (via the shared
+folder: files are staged in a host temp directory that is visible to the
+guest, and vice versa). WP4.5a sends text and PNG; RTF, HTML and file
+lists come later.
+
+### Session agent: clipboard (clipboard.v1, agent 0.0.29, WP4.5a)
+
+Owner, 2026-12-19: "we also need to be able to bridge the clipboard from
+macOS to the Windows VM, so we can copy-paste from macOS into Windows".
+
+**Mac → Windows is a push, not a lazy fetch.** The earlier design
+announced formats and let Windows fetch on paste (delayed rendering). That
+cannot work: QEMU's agent chardev serves one client at a time, and a VM in
+its desktop window has no long connection, only the short ones the agent
+link and the notification bridge open every few seconds. At paste time
+there is often no host to answer `WM_RENDERFORMAT`. The elevated session
+agent (D16) would also need UIPI exceptions for the render messages. So the
+host sends the data:
+
+- **When.** The host watches `NSPasteboard.changeCount` every 250 ms while a
+  Seemless guest window is frontmost: the VM's desktop window, one of its
+  Zen windows, or one of its per-app host apps. It sends when the count
+  differs from the last one it sent to that VM: on a copy while the guest
+  window is frontmost, or when a guest window comes to the front after a
+  copy on the Mac. An unchanged Mac clipboard is never sent again, so
+  something copied in Windows is not overwritten when you come back from
+  the Mac. A send that failed (agent busy, no channel) is tried again on
+  the next tick while the window stays in front.
+- **What.** `ClipboardItem`s, each format at most once, at most 4:
+  `TEXT` = UTF-8 (`public.utf8-plain-text`), ≤ 512 KiB; `PNG` = a whole PNG
+  (signature to `IEND`), ≤ 768 KiB, from `public.png`, or `public.tiff`
+  converted with ImageIO, ≤ 16384 px a side. All items together ≤ 960 KiB,
+  so `ClipboardData` fits one control frame (1 MiB) until the bulk port
+  exists. Text that is too long is not sent, never cut. An image that is
+  too big is left out and the text still goes. A clipboard with neither
+  is not sent.
+- **Never sent.** Anything marked `org.nspasteboard.ConcealedType` or
+  `org.nspasteboard.TransientType` (password managers,
+  nspasteboard.org), when the VM's setting is off
+  (`display.json` `clipboard`, default on: `seemlessctl zen --clipboard
+  on|off`, VM ▸ Share Mac Clipboard with Windows), or when the VM is
+  quarantined without Clipboard Mac → Windows (`VMConfig.allows`). Kit:
+  `GuestClipboard` (rules, message), `ClipboardWatch` (when), `MacPasteboard`
+  (reads `NSPasteboard`); app: `ClipboardBridge`.
+- **Connection.** On the VM's long connection when one is open (Zen, the
+  per-app host broker, the return watcher), else a short one (Hello,
+  `ClipboardData`, close), like the notification bridge. Only agents that
+  list `clipboard.v1` get it.
+- **Agent (session agent).** `crates/clip` checks the message (sans-IO,
+  tested on the Mac): serial ≠ 0, 1–4 items, no format twice, only `TEXT`
+  and `PNG`, the size caps above, text valid UTF-8, a PNG signature and
+  `IEND` at the end; anything else is `Error INVALID` and the clipboard is
+  left alone. Text: cut at the first NUL, line endings normalised to CRLF
+  (lone `\n` and lone `\r`), stored as `CF_UNICODETEXT`. PNG: the bytes as
+  the registered format `PNG` (Office, browsers, Paint.NET read it), and
+  decoded with WIC into a 32-bit `CF_DIB` (Windows makes `CF_DIBV5` and
+  `CF_BITMAP` from it); an image WIC cannot decode is `Error INVALID`.
+  The agent owns a hidden message window for the clipboard
+  (`OpenClipboard` retried for 500 ms when another program holds it:
+  `Error BUSY`), and replies `Ack` when the clipboard is set.
+- **Echo.** The agent remembers `GetClipboardSequenceNumber` after its own
+  write. Windows → Mac (WP4.5b) will skip that sequence number, and the host
+  will skip the `changeCount` it wrote itself, so the two directions never
+  bounce one copy back and forth.
+- **Checks.** `seemlessctl agent clipboard --name <vm> --text '…' |
+  --png <file> | --from-pasteboard` sends once; `mock-agent` prints what it
+  got. In the guest, `seemless-agent-svc` is not involved: `Get-Clipboard`
+  in a program started by `seemlessctl agent launch` reads it back.
+
+Windows → Mac (WP4.5b, later): the session agent watches
+`AddClipboardFormatListener`, skips its own writes, and offers or sends the
+data to the host, which writes `NSPasteboard` only while a guest window is
+frontmost and marks what it wrote so `ClipboardWatch` does not send it back.
 
 ## Host-side validation rules (the guest is untrusted)
 
@@ -857,6 +1062,9 @@ host temp directory that is visible to the guest, and vice versa).
   before they are sent (`GuestProcessRules`), and the agent checks them
   again. The runner broker (WP6.9) re-validates every runner request and
   only launches app keys from the agent's latest `AppList`.
+- Event log (`GuestEventLog`, events.v1) and the terminal (`TerminalText`,
+  shell.v1): see those sections; everything is plain text, escape
+  sequences never reach a view.
 - Byte channels (`GuestChannels`, channel.v1): names are `[a-z0-9-]{1,32}`
   on the runner, in the broker and in the agent; at most 4 per VM; the
   socket folder must be the user's own, 0700 and no symlink; a quarantined

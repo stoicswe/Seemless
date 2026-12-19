@@ -29,14 +29,17 @@ public actor GuestProcesses {
         /// true: until the program and every process it started have ended.
         public var waitTree: Bool
         public var captureOutput: Bool
+        /// shell.v1: stdin over `input`, no total output cap (docs/06).
+        public var interactive: Bool
 
         public init(target: Target, args: [String] = [], workingDirectory: String = "", waitTree: Bool = true,
-                    captureOutput: Bool = true) {
+                    captureOutput: Bool = true, interactive: Bool = false) {
             self.target = target
             self.args = args
             self.workingDirectory = workingDirectory
             self.waitTree = waitTree
             self.captureOutput = captureOutput
+            self.interactive = interactive
         }
     }
 
@@ -50,6 +53,9 @@ public actor GuestProcesses {
 
     public enum Event: Sendable, Equatable {
         case output(stderr: Bool, Data)
+        /// Bytes of a stream the agent dropped over its rate cap, just
+        /// before the next `.output` of that stream (shell.v1).
+        case gap(stderr: Bool, bytes: UInt64)
         case exited(code: UInt32, terminated: Bool, forced: Bool, outputDropped: UInt64)
         /// The agent went away (or the host stopped following) before the exit.
         case lost(String)
@@ -60,9 +66,13 @@ public actor GuestProcesses {
     public static let maxOutput = 4 * 1024 * 1024
     public static let maxText = 1024
 
+    /// Bytes per `ProcessInput` (the agent's limit).
+    public static let maxInput = 4096
+
     private struct Entry {
         var sink: AsyncStream<Event>.Continuation
         var received = 0
+        var interactive = false
     }
 
     private let request: Request
@@ -100,11 +110,12 @@ public actor GuestProcesses {
         msg.args = l.args
         msg.workingDir = l.workingDirectory
         msg.wait = l.waitTree ? .tree : .process
-        msg.captureOutput = l.captureOutput
+        msg.captureOutput = l.captureOutput || l.interactive
+        msg.interactive = l.interactive
         // Registered before the request: the exit of a quick program can be
         // handled before the reply's continuation runs.
         let (stream, sink) = AsyncStream.makeStream(of: Event.self, bufferingPolicy: .unbounded)
-        entries[id] = Entry(sink: sink)
+        entries[id] = Entry(sink: sink, interactive: l.interactive)
         let reply: Seemless_V1_Envelope
         do {
             reply = try await request(.launchProcess(msg), timeout)
@@ -148,6 +159,22 @@ public actor GuestProcesses {
         _ = try await request(.terminateProcess(msg), .seconds(10))
     }
 
+    /// Sends bytes to an interactive launch's stdin, in pieces of at most
+    /// `maxInput`; `close` closes it after them.
+    public func input(_ id: UInt64, _ data: Data, close: Bool = false) async throws {
+        guard entries[id]?.interactive == true else { throw AgentError.remote(.invalid, "launch \(id) is not an interactive launch of this host") }
+        var pieces: [Data] = stride(from: 0, to: data.count, by: Self.maxInput).map { data.subdata(in: $0 ..< min(data.count, $0 + Self.maxInput)) }
+        if pieces.isEmpty { pieces = [Data()] }
+        for (i, piece) in pieces.enumerated() {
+            var msg = Seemless_V1_ProcessInput()
+            msg.launchID = id
+            msg.data = piece
+            msg.close = close && i == pieces.count - 1
+            if piece.isEmpty && !msg.close { continue }
+            _ = try await request(.processInput(msg), .seconds(10))
+        }
+    }
+
     /// Stops following a launch (its program keeps running in the guest).
     public func forget(_ id: UInt64) {
         entries.removeValue(forKey: id)?.sink.finish()
@@ -160,7 +187,8 @@ public actor GuestProcesses {
         switch body {
         case .processOutput(let o):
             guard var e = entries[o.launchID] else { return true }
-            let room = max(0, Self.maxOutput - e.received)
+            if o.dropped > 0 { e.sink.yield(.gap(stderr: o.stderr, bytes: o.dropped)) }
+            let room = e.interactive ? Int.max : max(0, Self.maxOutput - e.received)
             let data = o.data.prefix(min(Self.maxChunk, room))
             e.received += data.count
             entries[o.launchID] = e

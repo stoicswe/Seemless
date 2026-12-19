@@ -105,7 +105,8 @@ struct AgentTarget: ParsableArguments {
         var options = AgentClient.Options(capabilities: [AgentHandshake.Capability.core, AgentHandshake.Capability.system,
                                                          AgentHandshake.Capability.windows, AgentHandshake.Capability.apps,
                                                          AgentHandshake.Capability.clipboard, AgentHandshake.Capability.atlas,
-                                                         AgentHandshake.Capability.notifications, AgentHandshake.Capability.process])
+                                                         AgentHandshake.Capability.notifications, AgentHandshake.Capability.process,
+                                                         AgentHandshake.Capability.events, AgentHandshake.Capability.shell])
         options.helloTimeout = .milliseconds(Int(timeout * 1000))
         return try await AgentClient.connect(socket: url, options: options, connectTimeout: .seconds(2))
     }
@@ -115,7 +116,7 @@ struct AgentCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "agent",
         abstract: "Talk to the guest agent (docs/06).",
-        subcommands: [Hello.self, Info.self, Windows.self, Atlas.self, HitTest.self, Icon.self, Programs.self, AgentLaunchCommand.self, Notifications.self, Activate.self, Deactivate.self, Close.self, Sync.self, Shutdown.self])
+        subcommands: [Hello.self, Info.self, Windows.self, Atlas.self, HitTest.self, Icon.self, Programs.self, AgentLaunchCommand.self, Notifications.self, Activate.self, Deactivate.self, Close.self, AgentClipboardCommand.self, AgentEventsCommand.self, AgentShellCommand.self, Sync.self, Shutdown.self])
 
     struct Hello: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Exchange Hello and print what was negotiated.")
@@ -836,7 +837,7 @@ struct VMCommand: AsyncParsableCommand {
         abstract: "Create, run and control the VM.",
         subcommands: [Create.self, Show.self, Set.self, Run.self, Status.self, Pause.self, Resume.self, Restart.self,
                       Stop.self, Delete.self, Media.self, Firmware.self, Screendump.self, Open.self, Network.self, QuarantineCommand.self,
-                      ProbeIdentity.self]
+                      ProbeIdentity.self, VMBootLogCommand.self]
     )
 
     struct Create: AsyncParsableCommand {
@@ -1036,18 +1037,6 @@ struct VMCommand: AsyncParsableCommand {
         @Option(help: ArgumentHelp("Port forward proto:host:guest, e.g. tcp:3389:3389 (repeatable; replaces the list).", valueName: "fwd"))
         var forward: [String] = []
         @Flag(help: "Remove all port forwards.") var clearForwards = false
-        @Option(name: .customLong("physical-pc"),
-                help: ArgumentHelp("Present as a physical PC: on or off (default off). \(HardwareIdentity.summary)", valueName: "on|off"))
-        var physicalPC: String?
-        @Option(help: ArgumentHelp("Physical PC profile: laptop (default) or desktop.", valueName: "profile"))
-        var identityProfile: String?
-        @Option(help: ArgumentHelp("Physical PC manufacturer instead of the fictional \"Contoso\" (\"\" for the default).", valueName: "name"))
-        var identityManufacturer: String?
-        @Option(help: ArgumentHelp("Physical PC model name (\"\" for the profile's).", valueName: "name"))
-        var identityModel: String?
-        @Option(help: ArgumentHelp("NIC MAC OUI with the physical PC identity, six hex digits you may use (\"\" keeps the VM's 02:… MAC).", valueName: "hex"))
-        var identityMacOui: String?
-        @Flag(help: "New random serial numbers and UUID for the physical PC identity.") var identityNewSerials = false
         @Option(help: ArgumentHelp("Windows system sounds: on (Windows' default scheme) or off (default; only programs make sound). Works while the VM runs.", valueName: "on|off"))
         var systemSounds: String?
         @Option(help: ArgumentHelp("Windows' monitor resolution: auto (default; the Mac's built-in display, its points with standard scaling, its pixels with retina) or WIDTHxHEIGHT. Used from the next VM start and Zen start.", valueName: "auto|WxH"))
@@ -1108,27 +1097,8 @@ struct VMCommand: AsyncParsableCommand {
             if let firmwareTimeout { c.boot.firmwareTimeoutSeconds = firmwareTimeout }
             if clearForwards { c.portForwards = [] }
             if !forward.isEmpty { c.portForwards = try forward.map(parseForward) }
-            if let physicalPC {
-                guard physicalPC == "on" || physicalPC == "off" else { throw ValidationError("--physical-pc must be on or off") }
-                c.hardwareIdentity.enabled = physicalPC == "on"
-            }
-            if let identityProfile {
-                guard let p = HardwareIdentity.Profile(rawValue: identityProfile) else {
-                    throw ValidationError("--identity-profile must be laptop or desktop")
-                }
-                c.hardwareIdentity.profile = p
-            }
-            if let identityManufacturer { c.hardwareIdentity.manufacturer = identityManufacturer.isEmpty ? nil : identityManufacturer }
-            if let identityModel { c.hardwareIdentity.model = identityModel.isEmpty ? nil : identityModel }
-            if let identityMacOui { c.hardwareIdentity.macOUI = identityMacOui.isEmpty ? nil : identityMacOui.lowercased() }
-            if identityNewSerials { c.hardwareIdentity.seed = HardwareIdentity.randomSeed() }
-            let identityChanged = c.hardwareIdentity.enabled
-                && c.hardwareIdentity != (try? manager.store.load(vm.name))?.hardwareIdentity
             // Only --system-sounds or --resolution given: no stopped-VM update needed.
             if c != loaded || (systemSounds == nil && resolution == nil) { c = try await manager.update(c) }
-            if identityChanged {
-                print("note: Windows sees different hardware from the next start; an activated Windows may ask to reactivate. Snapshot the disk first (seemlessctl disk snapshot).")
-            }
             printConfig(c)
             printResolution(manager, vm.name)
         }
@@ -1166,7 +1136,8 @@ struct VMCommand: AsyncParsableCommand {
             let work = outURL.deletingPathExtension().appendingPathExtension("run")
             try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
             let say: @Sendable (String) -> Void = { print("[\(Date().formatted(date: .omitted, time: .standard))] \($0)") }
-            say("identity: \(config.hardwareIdentity.enabled ? "physical PC (\(config.hardwareIdentity.profile.rawValue))" : "QEMU (physical PC off)")")
+            let v = config.hardwareIdentity.values(host: .current, macAddress: config.macAddress)
+            say("identity: \(v.manufacturer) \(v.product) (\(v.version)), \(v.cpuVersion), serial \(v.systemSerial)")
             let driver = QEMUBenchGuestDriver(
                 config: config, stack: stack, files: vm.files, runDirectory: vm.layout.runDirectory(pid: getpid()),
                 diskImage: work.appending(path: "probe-disk.img"), scratch: work,
@@ -1770,14 +1741,10 @@ func printConfig(_ c: VMConfig) {
     if c.offlineUntilSetupDone { print("network  offline until Windows' first setup reaches the desktop") }
     if let w = c.wacos { print("shell    WacOS \(w.tag) (experimental; Zen mode off)") }
     print("sounds   Windows system sounds \(c.systemSounds ? "on (Windows default)" : "off (programs only)")")
-    let id = c.hardwareIdentity
-    if id.enabled {
-        let v = id.values(cpuBrand: HardwareIdentity.hostCPUBrand)
-        print("identity physical PC (\(id.profile.rawValue)): \(v.manufacturer) \(v.product), serial \(v.systemSerial), uuid \(v.uuid)")
-        if c.effectiveMACAddress != c.macAddress { print("         NIC MAC \(c.effectiveMACAddress)") }
-    } else {
-        print("identity QEMU (physical PC off)")
-    }
+    let v = c.hardwareIdentity.values(host: .current, macAddress: c.macAddress)
+    print("identity \(v.manufacturer) \(v.product) (\(v.version), this Mac), serial \(v.systemSerial), uuid \(v.uuid)")
+    let speed = v.cpuMaxMHz.map { " \($0) MHz" } ?? ""
+    print("         \(v.cpuVersion)\(speed), memory \(v.memoryManufacturer) \(v.memoryLocator), disk \(v.diskModel) \(v.diskFirmware), firmware \(v.biosVersion)")
 }
 
 func gib(_ bytes: UInt64) -> String { String(format: "%.2f GiB", Double(bytes) / 1_073_741_824) }

@@ -458,3 +458,68 @@ the host window `onscreen false` with per-app hosts: the host was started
 in the background, so macOS didn't switch to its Space (cooperative
 activation). One p2 `run-file` failed with "%1 is not a valid Win32
 application (os error 193)" and passed on retry (follow-up).
+
+## Windows' pointer in Zen — 2026-12-19, owner's 'Windows 11' (viogpu3d), agent 0.0.26
+
+Owner rule: docs/05 "Pointer". Setup: snapshot `pre-pointer-0.0.26`
+first; test app `build/pointer-app/Seemless.app` (= `build/app` with
+`Resources/guest-tools` = `build/pointer-tools-clean`, tools 0.0.26 built
+from HEAD + 0.0.25 + the pointer change only), which updated the agent
+0.0.25 → 0.0.26 at start in 11 s. Zen was entered through FineWine's
+runner (`launch` of Notepad; per-app hosts on). Pixels: `seemlessctl
+screenshot` (scanout 0; QMP `vm screendump` is black with viogpu3d).
+Windows' cursor images: a read-only PowerShell probe run through the
+runner (`LoadCursor` + `GetIconInfo` mask bits, `GetCursorInfo`). The
+owner moved the real Mac pointer over the windows (real input only):
+until a real mouse moves, Windows suppresses its cursor (`flags=2`), so
+no pointer is in any picture.
+
+| Check | Result |
+|-------|--------|
+| Zen entry, atlas on | ✅ agent log `pointer: Windows' cursors hidden (17)`; probe: arrow, I-beam, hand all `BLANK` (monochrome, AND all 1, XOR all 0) |
+| Pointer over Notepad, atlas on | ✅ `GetCursorInfo` flags=1 (showing), I-beam handle 65541 = the standard I-beam's (so `CursorShape` kinds still match), at 732,210; the scanout (atlas overlay) is plain Notepad background there |
+| Show Display (desktop mode) | ✅ agent log `overlay down` then `pointer: Windows' cursors restored`; the desktop scanout draws Windows' pointer (a cut-off cursor at the right edge where Windows clamped it when the display shrank 1512 → 1264) |
+| Zen again, atlas off (`zen --atlas off`, put back after) | ✅ `hidden (17)` again; pointer showing at 518,292 over Notepad's text, I-beam handle; the scanout tier 2 crops is plain background there |
+| Agent start | ✅ 0.0.26's first line `pointer: Windows' cursors restored` |
+| Quit during Zen | VM stopped by `guestShutdown` (agent) after 6 s. While the session agent was gone the service answered UNSUPPORTED; the host gave up on that build: fixed to retry every 5 s (`ZenPointerLease.retryAfterRefusal`, test updated) |
+
+Not run: the lease running out after a host crash (unit-tested only; not
+done on the owner's VM), the visible picture in the Mac windows by eye
+(scanout checked instead), a program with its own cursor. Seen
+alongside, not caused by this change: the owner couldn't use Notepad's
+window controls in Zen with the atlas on (they worked with the atlas off).
+Cause unknown: not the UAC session's input hold (it never fired, and its
+drops are logged); no Zen stats were on. Repeat with `developer
+--zen-stats on`. Followed up below ("Menus and window controls with the atlas on").
+
+## Menus and window controls with the atlas on — 2026-12-19, owner's 'Windows 11', agent 0.0.29
+
+Owner reports: Notepad's window controls did nothing with the atlas on;
+also "sub-windows of apps and sub-menus"; and the close button of a program
+elevated through UAC (upc.exe) didn't close it. Setup: snapshot
+`pre-caption-test`, `build/app` started from the shell (log captured),
+`developer --zen-stats on`, per-app hosts and atlas on, Notepad launched
+through FineWine's runner. Guest side: a read-only PowerShell probe
+(`WH_MOUSE_LL` observer, never blocks; WinEvents for foreground, capture,
+menu, move/size, minimise; then `EVENT_OBJECT_SHOW/HIDE` for top-level
+windows) run unelevated through the runner, files in `C:\Users\Public`
+(deleted after). The owner clicked (real input).
+
+| Check | Result |
+|-------|--------|
+| Session agent elevated? | ✅ `agent-svc.log`: `session agent started (pid 2528, elevated)`, 0.0.29 |
+| Minimise, maximise, close on Notepad, atlas on | ✅ owner: "The minimize close maximize buttons work"; probe: `LDOWN/LUP at 1154,129` on `[Notepad]`, `CAPTURESTART`, `MINIMIZESTART`. The first report did not reproduce |
+| File / Edit / View, before the fix | ❌ owner: menus never appear. Probe: clicks land on Notepad's menu bar (`DesktopChildSiteBridge` 980×33); each opens `Microsoft.UI.Content.PopupWindowSiteBridge` owned by Notepad (`ex 8200000`, 252×536 at 292,216), kind popup, which the host did not mirror and the atlas slot (Notepad alone) does not contain |
+| Same, after transients got their own Zen windows | ✅ owner: "Menus work", "they are just looking weird": screenshot shows the menu inside a thick black frame (the popup's transparent margin, alpha lost in the atlas) plus the Mac corner clip and shadow |
+| After `ZenTransientKey` (near-black transparent, no Mac clip/shadow) | ✅ owner: "Look right" |
+| Elevated cmd (`Start-Process cmd -Verb RunAs`, owner answered the prompt), its X | ✅ owner: "cmd closed"; probe: `CAPTURESTART` on `"Administrator: C:\Windows\system32\cmd.exe"`; no dropped click or failed WindowCommand in the log |
+| VM stop | ✅ Seemless quit: `guestShutdown (asked through the agent) after 9 s` |
+
+Not run: the atlas-off comparison (the controls already worked), Win32
+`#32768` menus and combo dropdowns, a tooltip by eye, upc.exe itself
+(Ubisoft Connect's X hides it to the tray by default). Most likely cause of
+the first "controls did nothing": an invisible open transient (a menu or
+the Snap Layouts flyout) taking the click to dismiss itself; not proven.
+Host processes' `NSLog` lines are not in the app's stderr (hosts start
+through Launch Services), so the per-click Zen stats of a per-app host were
+not readable here.

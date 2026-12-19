@@ -34,6 +34,10 @@ public enum AgentHandshake {
         /// MountGameDisk, UnmountGameDisk: the service shows a game disk at a
         /// folder and dismounts it (runner contract §2A.11; agent 0.0.21).
         public static let gameDisk = "gamedisk.v1"
+        /// Windows' event log, from the service (agent 0.0.30, docs/06).
+        public static let events = "events.v1"
+        /// Interactive launches with stdin (`ProcessInput`, agent 0.0.30).
+        public static let shell = "shell.v1"
     }
 
     public struct Negotiated: Sendable, Equatable {

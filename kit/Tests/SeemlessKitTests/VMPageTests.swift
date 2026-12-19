@@ -12,8 +12,8 @@ import Testing
     }
 
     @Test func tabsInToolbarOrder() {
-        #expect(VMPageTab.allCases == [.programs, .settings, .info])
-        #expect(VMPageTab.allCases.map(\.symbol) == ["square.grid.2x2", "slider.horizontal.3", "info.circle"])
+        #expect(VMPageTab.allCases == [.programs, .settings, .info, .log])
+        #expect(VMPageTab.allCases.map(\.symbol) == ["square.grid.2x2", "slider.horizontal.3", "info.circle", "terminal"])
         #expect(VMPageTab.allCases.filter(\.searches) == [.programs])
     }
 
@@ -26,6 +26,20 @@ import Testing
         #expect(VMPagePreferences.load(files).tab == .programs)
         try Data("not json".utf8).write(to: VMPagePreferences.file(for: files))
         #expect(VMPagePreferences.load(files).tab == .programs)
+    }
+
+    @Test func logSettingsAreRememberedAndChecked() throws {
+        let files = try scratch()
+        #expect(VMPagePreferences.load(files).logSeverity == .information)
+        #expect(VMPagePreferences.load(files).logChannels == ["System", "Application"])
+        var p = VMPagePreferences(tab: .log)
+        p.logSeverity = .warning
+        p.logChannels = ["System", "Setup"]   // canonical order, as the app saves it
+        try p.save(files)
+        #expect(VMPagePreferences.load(files) == p)
+        try Data(#"{"tab":"log","logSeverity":9,"logChannels":["Security","Seemless","System","System"]}"#.utf8).write(to: VMPagePreferences.file(for: files))
+        let q = VMPagePreferences.load(files)
+        #expect(q.tab == .log && q.logSeverity == .information && q.logChannels == ["System", "Seemless"])
     }
 
     @Test func chipsForTheRunningVM() {

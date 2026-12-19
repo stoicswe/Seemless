@@ -307,29 +307,30 @@ public struct QEMUCommand: Sendable {
     public var options: LaunchOptions
     /// What the QEMU binary supports beyond upstream (`HostStack.qemuFeatures`).
     public var features: QEMUFeatures
-    /// The host chip's name, for the hardware identity's SMBIOS processor.
-    public var hostCPUBrand: String
+    /// The Mac's hardware, for the hardware identity (the SMBIOS processor
+    /// in every profile, everything in the `mac` profile).
+    public var host: HostHardware
 
     public init(config: VMConfig, stack: HostStack, files: VMFiles, run: RunPaths, options: LaunchOptions,
-                features: QEMUFeatures = [], hostCPUBrand: String = HardwareIdentity.hostCPUBrand) {
+                features: QEMUFeatures = [], host: HostHardware = .current) {
         self.config = config
         self.stack = stack
         self.files = files
         self.run = run
         self.options = options
         self.features = features
-        self.hostCPUBrand = hostCPUBrand
+        self.host = host
     }
 
-    /// The hardware identity's values when "Present as a physical PC" is on.
-    public var identity: HardwareIdentity.Values? {
-        config.hardwareIdentity.enabled ? config.hardwareIdentity.values(cpuBrand: hostCPUBrand) : nil
+    /// The hardware identity: always this Mac (D21, `HardwareIdentity`).
+    public var identity: HardwareIdentity.Values {
+        config.hardwareIdentity.values(host: host, macAddress: config.macAddress)
     }
 
     /// Files QEMU reads that the launcher writes into the run directory
     /// first (`VMProcess`): the SMBIOS tables QEMU's options cannot express.
     public var supportFiles: [(url: URL, contents: Data)] {
-        guard let v = identity else { return [] }
+        let v = identity
         return [
             (run.smbiosType0, SMBIOSBlob.type0(vendor: v.manufacturer, version: v.biosVersion, date: v.biosDate,
                                                major: v.biosMajor, minor: v.biosMinor)),
@@ -341,18 +342,19 @@ public struct QEMUCommand: Sendable {
     /// `-smbios` and machine options for the hardware identity. QEMU option
     /// values double their commas.
     var identityArguments: [String] {
-        guard let v = identity else { return [] }
+        let v = identity
         let p = { (url: URL) in url.path(percentEncoded: false) }
         func q(_ s: String) -> String { s.replacingOccurrences(of: ",", with: ",,") }
         return [
             "-smbios", "file=\(p(run.smbiosType0))",
-            "-smbios", "type=1,manufacturer=\(q(v.manufacturer)),product=\(q(v.product)),version=\(v.version)"
-                + ",serial=\(v.systemSerial),uuid=\(v.uuid),sku=\(v.sku),family=\(q(v.family))",
-            "-smbios", "type=2,manufacturer=\(q(v.manufacturer)),product=\(v.boardProduct),version=\(v.boardVersion)"
+            "-smbios", "type=1,manufacturer=\(q(v.manufacturer)),product=\(q(v.product)),version=\(q(v.version))"
+                + ",serial=\(v.systemSerial),uuid=\(v.uuid),sku=\(q(v.sku)),family=\(q(v.family))",
+            "-smbios", "type=2,manufacturer=\(q(v.manufacturer)),product=\(q(v.boardProduct)),version=\(q(v.boardVersion))"
                 + ",serial=\(v.boardSerial)",
             "-smbios", "file=\(p(run.smbiosType3))",
-            "-smbios", "type=4,manufacturer=\(q(v.cpuManufacturer)),version=\(q(v.cpuVersion))",
-            "-smbios", "type=17,manufacturer=\(q(v.memoryManufacturer)),loc_pfx=LPDDR5",
+            "-smbios", "type=4,manufacturer=\(q(v.cpuManufacturer)),version=\(q(v.cpuVersion))"
+                + (v.cpuMaxMHz.map { ",max-speed=\($0),current-speed=\($0)" } ?? ""),
+            "-smbios", "type=17,manufacturer=\(q(v.memoryManufacturer)),loc_pfx=\(q(v.memoryLocator))",
         ]
     }
 
@@ -382,15 +384,13 @@ public struct QEMUCommand: Sendable {
             // does not have (Contents/Resources/qemu instead).
             a += ["-L", p(stack.dataDirectory)]
         }
-        if let v = identity {
-            // ACPI table headers say this machine's OEM, not "BOCHS"/"BXPC".
-            // With patch 0005 the FADT names no hypervisor vendor ("QEMU"),
-            // which is what makes Windows report "Virtual machine: Yes".
-            let hyp = features.contains(.hypervisorVendorID) ? ",x-hypervisor-vendor-id=" : ""
-            a += ["-machine", "virt,highmem=on,x-oem-id=\(v.acpiOEMID),x-oem-table-id=\(v.acpiOEMTableID)\(hyp)"]
-        } else {
-            a += ["-machine", "virt,highmem=on"]
-        }
+        let v = identity
+        // ACPI table headers say Apple and the Mac's model, not
+        // "BOCHS"/"BXPC". With patch 0005 the FADT names no hypervisor
+        // vendor ("QEMU"), which is what makes Windows report "Virtual
+        // machine: Yes".
+        let hyp = features.contains(.hypervisorVendorID) ? ",x-hypervisor-vendor-id=" : ""
+        a += ["-machine", "virt,highmem=on,x-oem-id=\(v.acpiOEMID),x-oem-table-id=\(v.acpiOEMTableID)\(hyp)"]
         a += ["-accel", "hvf,ipa-granule-size=0x1000"]
         a += ["-cpu", "host"]
         a += ["-smp", "cpus=\(config.cpuCount),sockets=1,cores=\(config.cpuCount),threads=1"]
@@ -425,14 +425,10 @@ public struct QEMUCommand: Sendable {
         let drives = removableDrives
         let removableFirst = config.boot.order == .removableFirst
         let diskIndex = removableFirst ? drives.count + 1 : 1
-        if let v = identity {
-            // The disk's name and serial (model and firmware revision need
-            // patches/qemu/0004; without it the disk still says "QEMU NVMe Ctrl").
-            let model = features.contains(.nvmeModel) ? ",model=\(v.diskModel.replacingOccurrences(of: ",", with: ",,")),firmware-rev=\(v.diskFirmware)" : ""
-            a += ["-device", "nvme,drive=sys,serial=\(v.diskSerial)\(model),bootindex=\(diskIndex)"]
-        } else {
-            a += ["-device", "nvme,drive=sys,serial=seemless0,bootindex=\(diskIndex)"]
-        }
+        // The disk's name and serial (model and firmware revision need
+        // patches/qemu/0004; without it the disk still says "QEMU NVMe Ctrl").
+        let model = features.contains(.nvmeModel) ? ",model=\(v.diskModel.replacingOccurrences(of: ",", with: ",,")),firmware-rev=\(v.diskFirmware.replacingOccurrences(of: ",", with: ",,"))" : ""
+        a += ["-device", "nvme,drive=sys,serial=\(v.diskSerial)\(model),bootindex=\(diskIndex)"]
         a += ["-drive", "if=none,id=sys,file=\(p(files.systemDisk)),format=qcow2,discard=unmap,cache=writethrough,aio=threads"]
         if config.boot.firmwareTimeoutSeconds > 0 {
             a += ["-boot", "menu=on,splash-time=\(config.boot.firmwareTimeoutSeconds * 1000)"]

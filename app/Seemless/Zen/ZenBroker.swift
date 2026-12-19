@@ -51,6 +51,12 @@ final class ZenBroker {
     private var gameMode = ZenGameMode()
     private var gameModeCheck: Task<Void, Never>?
     private let clockStart = ContinuousClock.now
+    /// The "User Account Control" window (docs/05 "Elevated windows (UAC)"):
+    /// the main app shows it; hosts hold their pictures and input.
+    private var securePrompt: ZenSecurePromptWindow?
+    /// Its input, in order, into the VM's input lease.
+    private enum PromptInput { case events([GuestInputEvent]), releaseAll }
+    private var promptInput: AsyncStream<PromptInput>.Continuation?
 
     private struct Host {
         var identity: AppHostIdentity
@@ -59,6 +65,8 @@ final class ZenBroker {
         var app: NSRunningApplication?
     }
     private var hosts: [String: Host] = [:]
+    /// Whether `pid` is one of this VM's per-app hosts (the clipboard bridge's "frontmost VM").
+    func hostsProcess(_ pid: pid_t) -> Bool { hosts.values.contains { $0.app?.processIdentifier == pid } }
     /// Launches in progress, so a quick quit/relaunch doesn't double up.
     private var launching: Set<String> = []
 
@@ -75,6 +83,8 @@ final class ZenBroker {
     var keepWhenEmpty: (() -> Bool)?
     /// Toast events for the app's notification bridge (notifications.v1).
     var onNotificationEvent: ((Seemless_V1_Envelope.OneOf_Body) -> Void)?
+    /// Windows events for the Log/Terminal page (events.v1).
+    var onConsoleEvent: ((Seemless_V1_Envelope.OneOf_Body) -> Void)?
     /// A host clicked (true) or dismissed (false) a toast it posted.
     var onHostNotificationAction: ((UInt64, Bool) -> Void)?
     /// Finishes once `stop()` has closed the QMP input connection.
@@ -140,6 +150,7 @@ final class ZenBroker {
 
     private func begin() {
         requestDisplaySize()
+        startSecurePrompt()
         let relay = agentRelay
         tasks.append(Task { [weak self] in
             for await e in relay.events {
@@ -157,6 +168,7 @@ final class ZenBroker {
                 case .unresponsive: self?.end("The Windows agent stopped responding.")
                 case .peerRestarted:
                     self?.processFeed.agentRestarted()
+                    self?.securePrompt?.reset()
                     self?.atlas.reset()
                     self?.lastWindowWatch.reset()
                     self?.lastWindowCheck?.cancel()
@@ -169,6 +181,11 @@ final class ZenBroker {
         if holdsAtlas {
             let agent = agent, vm = vm
             tasks.append(Task { [weak self] in await ZenSession.holdAtlasLease(agent, vm: vm) { self?.stopped ?? true } })
+        }
+        // ...and keeps Windows' pointer hidden, atlas on or off (docs/05 "Pointer").
+        do {
+            let agent = agent, vm = vm
+            tasks.append(Task { [weak self] in await ZenSession.holdPointerLease(agent, vm: vm) { self?.stopped ?? true } })
         }
         let qmp = qmp
         tasks.append(Task { [weak self] in
@@ -195,6 +212,36 @@ final class ZenBroker {
         })
     }
 
+    /// The app is stopping the VM (quit, Stop VM): no prompt window for
+    /// Windows' shutdown screen.
+    func guestStopping() { securePrompt?.guestStopping() }
+
+    private func startSecurePrompt() {
+        guard let renderer = ZenRenderer(display: display) else {
+            NSLog("Zen %@: no Metal renderer for the User Account Control window", vm)
+            return
+        }
+        let (stream, cont) = AsyncStream.makeStream(of: PromptInput.self, bufferingPolicy: .unbounded)
+        promptInput = cont
+        let input = GuestInput(qmp: qmp)
+        tasks.append(Task.detached {
+            for await op in stream {
+                switch op {
+                case .events(let e): await input.send(e)
+                case .releaseAll: await input.releaseAll()
+                }
+            }
+        })
+        let ppp = pointsPerPixel
+        securePrompt = ZenSecurePromptWindow(
+            vm: vm, display: display, renderer: renderer,
+            geometry: { [weak self] in
+                let b = self?.model.bounds ?? GuestRect(x: 0, y: 0, width: 0, height: 0)
+                return ZenGeometry(guestWidth: b.width, guestHeight: b.height, topLeft: ZenSession.guestTopLeft(), pointsPerPixel: ppp)
+            },
+            send: { cont.yield(.events($0)) }, releaseAll: { cont.yield(.releaseAll) })
+    }
+
     private var now: Double {
         let d = ContinuousClock.now - clockStart
         return Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
@@ -208,6 +255,12 @@ final class ZenBroker {
         switch body {
         case .notification, .notificationRemoved:
             onNotificationEvent?(body)
+            return
+        case .guestEvents:
+            onConsoleEvent?(body)
+            return
+        case .sessionState(let s):
+            securePrompt?.sessionState(s)
             return
         default: break
         }
@@ -436,6 +489,7 @@ final class ZenBroker {
               s.width != model.bounds.width || s.height != model.bounds.height else { return }
         if gameMode.isActive { NSLog("Zen %@: guest display %dx%d -> %dx%d (game mode)", vm, model.bounds.width, model.bounds.height, s.width, s.height) }
         _ = model.setBounds(GuestRect(x: 0, y: 0, width: s.width, height: s.height))
+        securePrompt?.displayChanged()
         updatePlan()
     }
 
@@ -524,6 +578,8 @@ final class ZenBroker {
         lastWindowCheck?.cancel()
         planCheck?.cancel()
         gameModeCheck?.cancel()
+        securePrompt?.stop()
+        promptInput?.finish()
         for t in tasks { t.cancel() }
         let apps = hosts.values.compactMap(\.app)
         hosts.removeAll()
@@ -532,6 +588,7 @@ final class ZenBroker {
         // shared with other VMs' brokers and stays.
         closed = Task {
             await ZenSession.releaseAtlas(agent)     // before the desktop window shows the scanout
+            await ZenPointerLease.release(agent)     // desktop mode shows Windows' pointer
             await qmpRelay.stop()
             await agentRelay.stop()
             await qmp.close()

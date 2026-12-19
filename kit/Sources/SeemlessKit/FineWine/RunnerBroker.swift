@@ -638,6 +638,7 @@ public actor RunnerBroker {
             switch e {
             case .output(let stderr, let data):
                 reply(["ev": "output", "stderr": .bool(stderr), "data": .string(data.base64EncodedString())])
+            case .gap: break
             case .exited(let code, let terminated, let forced, let dropped):
                 if dropped > 0 { progress("\(dropped) bytes of output dropped (over the 4 MiB cap)") }
                 var o: [String: JSONValue] = ["ev": "exited", "code": .number(Double(code)), "terminated": .bool(terminated), "forced": .bool(forced)]

@@ -4,18 +4,25 @@ import Testing
 
 @Suite struct QEMUCommandTests {
     static let host = HostInfo(performanceCores: 4, logicalCores: 8, memoryMiB: 24_576)
+    /// A fixed Mac, so the snapshot does not depend on the machine running the tests.
+    static let mac = HostHardware(modelIdentifier: "Mac15,3", marketingName: "MacBook Pro (14-inch, Nov 2023)",
+                                  boardID: "J504", cpuBrand: "Apple M3", cpuMaxMHz: 4056,
+                                  firmwareVersion: "mBoot-20457.80.49.0.1", firmwareDate: "12/04/2026", memoryType: "LPDDR5",
+                                  memoryVendor: "Micron", diskModel: "APPLE SSD AP2048Z", diskFirmware: "591.40.3")
 
     func command(display: LaunchOptions.Display = .cocoaWindow,
                  drives: [RemovableDrive] = [],
                  config: VMConfig? = nil) -> QEMUCommand {
-        let cfg = config ?? VMConfig(cpuCount: 4, memoryMiB: 8192, macAddress: "02:00:00:00:00:01")
+        let cfg = config ?? VMConfig(cpuCount: 4, memoryMiB: 8192, macAddress: "02:00:00:00:00:01",
+                                     hardwareIdentity: HardwareIdentity(seed: "00112233445566778899aabbccddeeff"))
         return QEMUCommand(
             config: cfg,
             stack: HostStack(prefix: URL(filePath: "/p", directoryHint: .isDirectory)),
             files: VMFiles(directory: URL(filePath: "/vm", directoryHint: .isDirectory)),
             run: RunPaths(directory: URL(filePath: "/r", directoryHint: .isDirectory)),
             options: LaunchOptions(display: display, removableDrives: drives, startPaused: true,
-                                   serialLog: URL(filePath: "/r/serial.log"))
+                                   serialLog: URL(filePath: "/r/serial.log")),
+            host: Self.mac
         )
     }
 
@@ -26,7 +33,7 @@ import Testing
         -name seemless-default
         -nodefaults
         -no-user-config
-        -machine virt,highmem=on
+        -machine virt,highmem=on,x-oem-id=APPLE ,x-oem-table-id=MAC153  
         -accel hvf,ipa-granule-size=0x1000
         -cpu host
         -smp cpus=4,sockets=1,cores=4,threads=1
@@ -35,7 +42,7 @@ import Testing
         -drive if=pflash,format=raw,unit=1,file=/vm/efi_vars.fd
         -device virtio-ramfb-gl,hostmem=8G,blob=true,venus=true,neptune=true,max_outputs=2
         -display cocoa,gl=es
-        -device nvme,drive=sys,serial=seemless0,bootindex=1
+        -device nvme,drive=sys,serial=551DC90E3609DD4D,bootindex=1
         -drive if=none,id=sys,file=/vm/system.qcow2,format=qcow2,discard=unmap,cache=writethrough,aio=threads
         -device qemu-xhci,id=usb
         -device usb-kbd,bus=usb.0
@@ -52,6 +59,12 @@ import Testing
         -device tpm-tis-device,tpmdev=tpm0
         -audiodev coreaudio,id=a0
         -device usb-audio,bus=usb.0,audiodev=a0
+        -smbios file=/r/smbios-type0.bin
+        -smbios type=1,manufacturer=Apple Inc.,product=MacBook Pro (14-inch,, Nov 2023),version=Mac15,,3,serial=HK54X0EQ0M,uuid=44412fc2-6e8b-4d72-9128-b8d69b2334a4,sku=Mac15,,3,family=MacBook Pro
+        -smbios type=2,manufacturer=Apple Inc.,product=J504,version=Mac15,,3,serial=YEK8TBS5MHVHUJH
+        -smbios file=/r/smbios-type3.bin
+        -smbios type=4,manufacturer=Apple,version=Apple M3,max-speed=4056,current-speed=4056
+        -smbios type=17,manufacturer=Micron,loc_pfx=LPDDR5
         -rtc base=localtime
         -serial file:/r/serial.log
         -qmp unix:/r/qmp.sock,server=on,wait=off

@@ -153,7 +153,7 @@ public enum GuestLaunch {
             for await e in events {
                 switch e {
                 case .output(let stderr, let d): if !stderr && out.count < 64 { out.append(d) }
-                case .exited: break
+                case .exited, .gap: break
                 case .lost(let r): throw RunnerBrokerError(.vm, r, agentLost: true)   // the connection, not Windows
                 }
             }

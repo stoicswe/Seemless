@@ -61,7 +61,9 @@ public enum ZenHostPolicy {
     public static func isForwardedEvent(_ body: Seemless_V1_Envelope.OneOf_Body?) -> Bool {
         switch body {
         case .windowSnapshot, .windowAdded, .windowUpdated, .windowRemoved, .foregroundChanged,
-             .cursorShape, .cursorState, .fullscreenState, .atlasFrame:
+             .cursorShape, .cursorState, .fullscreenState, .atlasFrame,
+             // The secure desktop (UAC): hosts hold their pictures and input.
+             .sessionState:
             return true
         default:
             return false

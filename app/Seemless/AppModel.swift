@@ -84,8 +84,14 @@ final class AppModel {
     /// there brings Zen back (owner, 2026-12-13).
     private var zenWanted: Set<String> = []
     private(set) var returnWatchers: [String: ZenReturnWatcher] = [:]
+    /// Log/Terminal pages by VM (`AppModel+Console`; docs/05 "Log/Terminal page").
+    @ObservationIgnored var consoles: [String: VMConsole] = [:]
+    /// No Zen starting or wanted: the Log/Terminal page may hold the channel.
+    func consoleMayConnect(_ name: String) -> Bool { !zenStarting.contains(name) && !zenWanted.contains(name) }
     /// Windows toasts as Mac notifications (notifications.v1, docs/05 "Notifications").
     @ObservationIgnored let notifications = NotificationBridge()
+    /// The Mac clipboard → Windows (WP4.5a).
+    @ObservationIgnored let clipboard = ClipboardBridge()
     /// The Programs grid per VM (ProgramsModel.swift).
     var programs: [String: ProgramsState] = [:]
     /// VM page tabs (`vms/<name>/page.json`), once read or changed.
@@ -162,6 +168,10 @@ final class AppModel {
             pendingSelection = vm
             selection = vm
         }
+        if case .log(let vm) = launch.open {
+            pendingSelection = vm
+            selection = vm
+        }
         let stack = HostStack.locate(explicit: locations.hostStackPrefix)
         if let stack, stack.missingFiles().isEmpty {
             environment = .ready(VMManager(layout: layout, stack: stack))
@@ -217,6 +227,8 @@ final class AppModel {
             await refresh()
             selection = vm
             if item(vm)?.status.isActive == false { start(vm) }
+        case .log(let vm):
+            pageTabs[vm] = .log    // shown, not saved
         default:
             break
         }
@@ -236,6 +248,7 @@ final class AppModel {
     func startPolling() {
         guard pollTask == nil, manager != nil else { return }
         startNotifications()
+        startClipboard()
         startRunnerBroker()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -273,6 +286,7 @@ final class AppModel {
             lastDiskRefresh[item.id] = Date()
             if let info = try? await manager.diskInfo(item.id) { diskInfo[item.id] = info }
         }
+        await tickConsoles()
     }
 
     private func shouldRefreshDisk(_ name: String) -> Bool {
@@ -354,9 +368,20 @@ final class AppModel {
 
     func pause(_ name: String) { perform(name, "Couldn’t pause “\(name)”") { try await $0.pause(name) } }
     func resume(_ name: String) { perform(name, "Couldn’t resume “\(name)”") { try await $0.resume(name) } }
-    func restart(_ name: String) { perform(name, "Couldn’t restart “\(name)”") { try await $0.reset(name) } }
+    func restart(_ name: String) {
+        guestStopping(name)
+        perform(name, "Couldn’t restart “\(name)”") { try await $0.reset(name) }
+    }
+
+    /// Windows' shutdown screen is on the secure desktop: Zen shows no
+    /// "User Account Control" window for it (docs/05 "Elevated windows").
+    private func guestStopping(_ name: String) {
+        zenSessions[name]?.guestStopping()
+        zenBrokers[name]?.guestStopping()
+    }
 
     func shutDown(_ name: String, force: Bool = false) {
+        guestStopping(name)
         perform(name, "Couldn’t shut down “\(name)”") { m in
             _ = try await m.stop(name, graceful: force ? .zero : .seconds(90))
         }
@@ -468,12 +493,15 @@ final class AppModel {
         // The return watcher holds the agent channel (one client at a time).
         let watcher = returnWatchers.removeValue(forKey: name)
         watcher?.stop()
+        // So does the Log/Terminal page's own connection.
+        let console = releaseConsoleConnection(name)
         zenWanted.insert(name)
         zenStarting.insert(name)
         Task {
             defer { zenStarting.remove(name) }
             await desktop?.closed?.value
             await watcher?.closed?.value
+            await console?.closed?.value
             if prefs.zenAppHosts {
                 do {
                     let input = try await manager.guestInput(name)
@@ -498,6 +526,7 @@ final class AppModel {
                     broker.keepWhenEmpty = { [weak self] in self?.runnerKeepsZen(name) ?? false }
                     zenBrokers[name] = broker
                     broker.onNotificationEvent = { [weak self] body in self?.notifications.event(name, body) }
+                    broker.onConsoleEvent = { [weak self] body in self?.consoleEvent(name, body) }
                     broker.onHostNotificationAction = { [weak self] id, _ in self?.notifications.hostHandled(name, id: id) }
                     notifications.attach(name, client: broker.agent)
                 } catch {
@@ -535,6 +564,7 @@ final class AppModel {
                 session.keepWhenEmpty = { [weak self] in self?.runnerKeepsZen(name) ?? false }
                 zenSessions[name] = session
                 session.onNotificationEvent = { [weak self] body in self?.notifications.event(name, body) }
+                session.onConsoleEvent = { [weak self] body in self?.consoleEvent(name, body) }
                 notifications.attach(name, client: session.agentClient)
                 #if SEEMLESS_INPUT_AUTOMATION
                 if let script = developer.testScript {
@@ -549,6 +579,42 @@ final class AppModel {
     }
 
     // MARK: Notifications
+
+    // MARK: Clipboard
+
+    private func startClipboard() {
+        clipboard.targets = { [weak self] in
+            guard let self, let manager = self.manager else { return [] }
+            let socketOverride = self.developerSettings().agentSocketOverride
+            return self.items.compactMap { item in
+                guard item.status.isActive, item.config.allows(.agent) || socketOverride != nil,
+                      item.config.allows(.clipboardToGuest),
+                      DisplayPreferences.load(manager.store.files(for: item.id)).clipboard,
+                      let remote = VMRemote.attach(manager.store.files(for: item.id)) else { return nil }
+                return ClipboardBridge.Target(vm: item.id, agentSocket: socketOverride ?? remote.record.run.agentSocket)
+            }
+        }
+        clipboard.frontmostVM = { [weak self] in self?.frontmostGuestVM() }
+        clipboard.owner = { [weak self] vm in
+            guard let self else { return nil }
+            return self.zenSessions[vm]?.agentClient ?? self.zenBrokers[vm]?.agent ?? self.returnWatchers[vm]?.agent
+                ?? self.consoles[vm]?.own?.client
+        }
+        clipboard.start()
+    }
+
+    /// The VM whose window is frontmost on the Mac: its desktop window or a
+    /// Zen window is key in Seemless, or one of its per-app host apps is
+    /// the active app.
+    func frontmostGuestVM() -> String? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        if front.processIdentifier == getpid() {
+            guard let key = NSApp.keyWindow else { return nil }
+            if let d = desktopSessions.first(where: { $0.value.window === key }) { return d.key }
+            return zenSessions.first(where: { $0.value.zenWindows.contains { $0 === key } })?.key
+        }
+        return zenBrokers.first(where: { $0.value.hostsProcess(front.processIdentifier) })?.key
+    }
 
     private func startNotifications() {
         notifications.targets = { [weak self] in
@@ -601,8 +667,10 @@ final class AppModel {
     /// for Zen; a program opening there goes back to Zen.
     private func startReturnWatcher(_ name: String, agentSocket: URL) {
         guard zenWanted.contains(name), returnWatchers[name] == nil else { return }
+        let console = releaseConsoleConnection(name)
         Task {
             do {
+                await console?.closed?.value
                 let watcher = try await ZenReturnWatcher.start(vm: name, agentSocket: agentSocket)
                 // Zen may have been left (or re-entered) while connecting.
                 guard self.zenWanted.contains(name), !self.isInZen(name), self.returnWatchers[name] == nil,
@@ -613,6 +681,7 @@ final class AppModel {
                 }
                 self.returnWatchers[name] = watcher
                 watcher.onNotificationEvent = { [weak self] body in self?.notifications.event(name, body) }
+                watcher.onConsoleEvent = { [weak self] body in self?.consoleEvent(name, body) }
                 self.notifications.attach(name, client: watcher.agent)
             } catch {
                 NSLog("Seemless %@: can't watch for programs to return to Zen: %@", name, String(describing: error))
@@ -1194,6 +1263,7 @@ final class AppModel {
 
     func shutDownOwned() async {
         await stopRunnerLaunches()
+        for name in Set(zenSessions.keys).union(zenBrokers.keys) { guestStopping(name) }
         let t0 = ContinuousClock.now
         for (name, how) in await manager?.stopOwned() ?? [:] {
             NSLog("Seemless: quit: %@ stopped: %@ after %d s", name, how, Int((ContinuousClock.now - t0).components.seconds))

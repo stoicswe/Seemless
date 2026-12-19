@@ -176,11 +176,15 @@ cropped to the extended frame so only the macOS shadow shows.
 
 ## Clipboard
 
-`NSPasteboard` change-count polling (250 ms while a guest window is key, plus
-on activation) ↔ `ClipboardOffer`. Data is fetched lazily on paste
-(`NSPasteboardItemDataProvider` on the Mac side, delayed rendering in the
-guest). Privacy rule from 06 applies. Honour
-`org.nspasteboard.ConcealedType` (password managers): never forward.
+Mac → Windows (WP4.5a, built 2026-12-19): `NSPasteboard` change-count
+polling (250 ms while a guest window is frontmost); a changed clipboard is
+pushed whole as `ClipboardData` (text, PNG), once per Mac copy and VM. Not
+a lazy fetch: the agent channel serves one client and desktop mode has no
+long connection to answer a paste (docs/06 "Session agent: clipboard").
+`org.nspasteboard.ConcealedType` and `TransientType` are never sent; per-VM
+switch VM ▸ Share Mac Clipboard with Windows (`zen --clipboard`). App:
+`ClipboardBridge`. Windows → Mac (WP4.5b) can still offer lazily
+(`NSPasteboardItemDataProvider`) while a connection is held.
 
 ## Files
 

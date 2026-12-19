@@ -45,9 +45,9 @@ public struct VMConfig: Codable, Sendable, Equatable {
     /// the release this VM's setup installs. nil for a normal VM. Zen mode
     /// is off for these VMs for now (docs/05).
     public var wacos: WacOSRelease?
-    /// "Present as a physical PC" (owner, 2026-12-14): off by default. A
-    /// generic PC's SMBIOS, ACPI OEM IDs and device strings instead of
-    /// QEMU's (`HardwareIdentity`, docs/spikes/vm-identity.md).
+    /// The per-VM part of the hardware identity: only the seed of its
+    /// serials and UUID. Windows always sees the Mac it runs on (owner,
+    /// 2026-12-19, D21; `HardwareIdentity`, docs/spikes/vm-identity.md).
     public var hardwareIdentity: HardwareIdentity
     /// "Windows system sounds" (owner, 2026-12-14): off by default, so the
     /// only sound from the VM is the programs' audio. Applied by the agent
@@ -119,13 +119,12 @@ public struct VMConfig: Codable, Sendable, Equatable {
         offlineUntilSetupDone = try c.decodeIfPresent(Bool.self, forKey: .offlineUntilSetupDone) ?? false
         quarantine = try c.decodeIfPresent(Quarantine.self, forKey: .quarantine)
         wacos = try c.decodeIfPresent(WacOSRelease.self, forKey: .wacos)
-        hardwareIdentity = try c.decodeIfPresent(HardwareIdentity.self, forKey: .hardwareIdentity) ?? HardwareIdentity()
+        hardwareIdentity = try c.decodeIfPresent(HardwareIdentity.self, forKey: .hardwareIdentity) ?? HardwareIdentity(seed: nil)
         systemSounds = try c.decodeIfPresent(Bool.self, forKey: .systemSounds) ?? false
     }
 
-    /// The NIC's MAC on the command line: `macAddress`, or the hardware
-    /// identity's OUI with the same last three bytes.
-    public var effectiveMACAddress: String { hardwareIdentity.macAddress(base: macAddress) }
+    /// The NIC's MAC on the command line.
+    public var effectiveMACAddress: String { macAddress }
 
     /// Firmware-level settings: what the UEFI firmware tries first and which
     /// platform devices exist.

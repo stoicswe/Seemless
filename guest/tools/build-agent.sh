@@ -82,7 +82,7 @@ if [[ -z "$OBJDUMP" ]]; then
   echo "error: llvm-objdump not found (LLVM-MinGW or Homebrew's llvm has it)" >&2
   exit 1
 fi
-SYSTEM_DLLS='^(api-ms-win-[a-z0-9-]+|kernel32|kernelbase|ntdll|user32|gdi32|advapi32|ws2_32|userenv|bcrypt|bcryptprimitives|secur32|shell32|shlwapi|ole32|oleaut32|combase|dwmapi|d3d11|dxgi|shcore|uxtheme|wtsapi32|powrprof|crypt32|rpcrt4|ucrtbase|synchronization|iphlpapi|imm32|version|winmm|setupapi|cfgmgr32|netapi32|propsys|windowscodecs)\.dll$'
+SYSTEM_DLLS='^(api-ms-win-[a-z0-9-]+|kernel32|kernelbase|ntdll|user32|gdi32|advapi32|ws2_32|userenv|bcrypt|bcryptprimitives|secur32|shell32|shlwapi|ole32|oleaut32|combase|dwmapi|d3d11|dxgi|shcore|uxtheme|wtsapi32|powrprof|crypt32|rpcrt4|ucrtbase|synchronization|iphlpapi|imm32|version|winmm|setupapi|cfgmgr32|netapi32|propsys|windowscodecs|wevtapi)\.dll$'
 for exe in seemless-agent-svc.exe seemless-agent.exe seemless-tools-setup.exe; do
   bad="$("$OBJDUMP" -p "$BIN/$exe" | sed -n 's/^ *DLL Name: //p' | grep -viE "$SYSTEM_DLLS" || true)"
   if [[ -n "$bad" ]]; then

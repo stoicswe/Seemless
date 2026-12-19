@@ -3,7 +3,8 @@ import SwiftUI
 
 /// A VM's page, laid out like FineWine's prefix page (owner, 2026-12-14):
 /// the name with a row of chips under it, and views switched by one
-/// segmented group in the toolbar: Programs (default), Settings, Info.
+/// segmented group in the toolbar: Programs (default), Settings, Info,
+/// Log and Terminal (docs/05 "Log/Terminal page").
 /// The tab is remembered per VM (`vms/<name>/page.json`). Search and the
 /// filter menu belong to Programs; actions are in the "…" menu.
 struct VMDetailView: View {
@@ -40,6 +41,8 @@ struct VMDetailView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             case .info:
                 page { InfoPage(item: item) { model.setPageTab(name, .settings) } }
+            case .log:
+                LogTerminalView(item: item)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

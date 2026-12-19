@@ -153,6 +153,8 @@ pub enum Input {
     /// A game disk job (`Output::GameDisk`) finished.
     /// `Some(code)`: a dependency installer's exit code.
     GameDiskDone { seq: u64, epoch: u64, result: Result<Option<u32>, String> },
+    /// Events the event log reader (`Output::WatchEvents`) read.
+    GuestEvents { epoch: u64, events: Vec<crate::events::RawEvent>, backlog_done: bool },
 }
 
 /// Game disk work for a worker thread (gamedisk.v1).
@@ -201,6 +203,9 @@ pub enum Output {
     /// Mount or unmount a game disk on a worker thread, then hand back
     /// `Input::GameDiskDone` with the same seq and epoch.
     GameDisk { seq: u64, epoch: u64, op: GameDiskOp },
+    /// Start reading the event log for `spec` (None: stop the reader),
+    /// handing back `Input::GuestEvents` with this epoch (events.v1).
+    WatchEvents { epoch: u64, spec: Option<crate::events::Spec> },
 }
 
 /// Longest `mount_at`, UTF-16 units (runner contract §2A.11).
@@ -303,6 +308,18 @@ pub struct Router {
     channel_jobs: usize,
     /// Game disk jobs still running.
     game_disk_jobs: usize,
+    /// The host's event log watch (events.v1), if any.
+    events: Option<EventsWatch>,
+    /// Counts watches: a reader's events carry its watch's number.
+    events_serial: u64,
+}
+
+/// A running `WatchEvents`.
+#[derive(Debug)]
+struct EventsWatch {
+    epoch: u64,
+    spec: crate::events::Spec,
+    pacer: crate::events::Pacer,
 }
 
 impl Router {
@@ -323,6 +340,8 @@ impl Router {
             host_epoch: 0,
             channel_jobs: 0,
             game_disk_jobs: 0,
+            events: None,
+            events_serial: 0,
         }
     }
 
@@ -343,6 +362,29 @@ impl Router {
     }
 
     pub fn handle(&mut self, input: Input) -> Vec<Output> {
+        let mut out = self.handle_input(input);
+        self.own_log_events(&mut out);
+        out
+    }
+
+    /// The service's log lines of this step as `Seemless` events, for a
+    /// host watching that channel (events.v1).
+    fn own_log_events(&mut self, out: &mut Vec<Output>) {
+        let Some(w) = self.events.as_mut().filter(|w| w.spec.own_log) else { return };
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let lines: Vec<crate::events::RawEvent> =
+            out.iter().filter_map(|o| if let Output::Log(l) = o { Some(crate::events::own_log_event(l, now_ms)) } else { None }).collect();
+        if lines.is_empty() || self.host_negotiated.is_none() {
+            return;
+        }
+        let batches = w.pacer.admit(lines, false, std::time::Instant::now());
+        for b in batches {
+            let env = self.host_envelope(0, Body::GuestEvents(b));
+            out.push(Output::Host(env));
+        }
+    }
+
+    fn handle_input(&mut self, input: Input) -> Vec<Output> {
         let mut out = Vec::new();
         match input {
             Input::Host(env) => self.on_host(env, &mut out),
@@ -384,13 +426,27 @@ impl Router {
                     self.reply_host(&mut out, seq, body);
                 }
             }
+            Input::GuestEvents { epoch, events, backlog_done } => {
+                let now = std::time::Instant::now();
+                let Some(w) = self.events.as_mut().filter(|w| w.epoch == epoch) else { return out };
+                let min = w.spec.min_level;
+                let events: Vec<_> = events.into_iter().filter(|e| crate::events::wanted(e.level, min)).collect();
+                let batches = w.pacer.admit(events, backlog_done, now);
+                if self.host_negotiated.is_some() {
+                    for b in batches {
+                        let env = self.host_envelope(0, Body::GuestEvents(b));
+                        out.push(Output::Host(env));
+                    }
+                }
+            }
             Input::Session(env) => self.on_session(env, &mut out),
             Input::SessionClosed => self.drop_session(&mut out, "session agent exited"),
             Input::SessionState(state) => {
                 if self.session_state.as_ref() != Some(&state) {
                     out.push(Output::Log(format!(
-                        "console session: logged_on={} locked={} user={:?}",
-                        state.logged_on, state.locked, state.user
+                        "console session: logged_on={} locked={} user={:?} secure_desktop={} prompt={:?}",
+                        state.logged_on, state.locked, state.user, state.secure_desktop,
+                        state.secure_prompt.as_ref().map(|r| (r.x, r.y, r.width, r.height))
                     )));
                     self.session_state = Some(state);
                     self.send_session_state(&mut out);
@@ -462,6 +518,10 @@ impl Router {
 
     /// Forgets everything tied to the host connection (seqs, mappings).
     fn drop_host_connection(&mut self, out: &mut Vec<Output>) {
+        if let Some(w) = self.events.take() {
+            out.push(Output::Log("event log watch stopped (host gone)".into()));
+            out.push(Output::WatchEvents { epoch: w.epoch, spec: None });
+        }
         self.host_epoch += 1;
         self.host_hello = None;
         self.host_negotiated = None;
@@ -574,6 +634,38 @@ impl Router {
                 self.reply_host(out, env.seq, reply);
             }
             Body::RunCommand(_) => self.reply_host(out, env.seq, Self::unsupported("RunCommand")),
+            Body::WatchEvents(w) => {
+                let negotiated = self.host_negotiated.as_ref().is_some_and(|n| n.capabilities.iter().any(|c| c == capability::EVENTS));
+                if !negotiated {
+                    self.reply_host(out, env.seq, Self::unsupported("WatchEvents without events.v1"));
+                    return;
+                }
+                match crate::events::validate(&w) {
+                    Err(why) => self.reply_host(out, env.seq, Body::Error(ProtoError { code: error::Code::Invalid as i32, message: why })),
+                    Ok(spec) => {
+                        // A new watch replaces the old one (its reader stops).
+                        self.events = None;
+                        // Distinct from earlier watches of this connection.
+                        self.events_serial += 1;
+                        let epoch = self.events_serial;
+                        match &spec {
+                            Some(s) => out.push(Output::Log(format!(
+                                "event log watch: {} level <= {}{}{}",
+                                s.channels.join("+"),
+                                s.min_level,
+                                if s.own_log { ", agent log" } else { "" },
+                                if s.since_boot { format!(", since boot (newest {})", s.backlog) } else { String::new() }
+                            ))),
+                            None => out.push(Output::Log("event log watch stopped".into())),
+                        }
+                        out.push(Output::WatchEvents { epoch, spec: spec.clone() });
+                        if let Some(spec) = spec {
+                            self.events = Some(EventsWatch { epoch, spec, pacer: crate::events::Pacer::new(std::time::Instant::now()) });
+                        }
+                        self.reply_host(out, env.seq, Body::Ack(Ack {}));
+                    }
+                }
+            }
             Body::PrepareChannel(p) => {
                 let negotiated = self.host_negotiated.as_ref().is_some_and(|n| n.capabilities.iter().any(|c| c == capability::CHANNEL));
                 if !negotiated {
@@ -811,6 +903,7 @@ fn base_capabilities() -> Vec<String> {
         capability::SYSTEM.to_owned(),
         capability::CHANNEL.to_owned(),
         capability::GAME_DISK.to_owned(),
+        capability::EVENTS.to_owned(),
     ];
     caps.sort();
     caps
@@ -818,7 +911,7 @@ fn base_capabilities() -> Vec<String> {
 
 /// Capabilities the session agent may claim. Others are not forwarded.
 fn session_capabilities() -> Vec<&'static str> {
-    vec![capability::WINDOWS, capability::APPS, capability::CLIPBOARD, capability::DRAG_DROP, capability::ATLAS, capability::NOTIFICATIONS, capability::PROCESS]
+    vec![capability::WINDOWS, capability::APPS, capability::CLIPBOARD, capability::DRAG_DROP, capability::ATLAS, capability::NOTIFICATIONS, capability::PROCESS, capability::SHELL]
 }
 
 /// Host requests the session agent answers.
@@ -832,6 +925,7 @@ fn is_session_request(body: &Body) -> bool {
             | Body::WindowCommand(_)
             | Body::HitTest(_)
             | Body::SetAtlas(_)
+            | Body::SetPointerHidden(_)
             | Body::ListApps(_)
             | Body::GetIcon(_)
             | Body::Launch(_)
@@ -841,8 +935,10 @@ fn is_session_request(body: &Body) -> bool {
             | Body::DismissNotification(_)
             | Body::LaunchProcess(_)
             | Body::TerminateProcess(_)
+            | Body::ProcessInput(_)
             | Body::ClipboardOffer(_)
             | Body::ClipboardRequest(_)
+            | Body::ClipboardData(_)
             | Body::DragEnter(_)
             | Body::DragMove(_)
             | Body::DragLeave(_)
@@ -909,7 +1005,7 @@ fn body_name(body: &Body) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proto::v1::{Ack, Appearance, GetGuestInfo, ListApps, OpenOnHost, Ping, Shutdown, WindowSnapshot};
+    use proto::v1::{Ack, Appearance, GetGuestInfo, GuestEvents, ListApps, OpenOnHost, Ping, Shutdown, WatchEvents, WindowSnapshot};
 
     fn info() -> GuestInfo {
         GuestInfo { os_build: "10.0.26300.1".into(), agent_version: "test".into(), ..Default::default() }
@@ -966,7 +1062,7 @@ mod tests {
         assert_eq!((h[0].seq, h[0].reply_to), (1, 1));
         let Some(Body::Hello(ours)) = &h[0].body else { panic!() };
         assert_eq!(ours.role, Role::GuestService as i32);
-        assert_eq!(ours.capabilities, ["channel.v1", "core.v1", "gamedisk.v1", "system.v1"]);
+        assert_eq!(ours.capabilities, ["channel.v1", "core.v1", "events.v1", "gamedisk.v1", "system.v1"]);
         assert_eq!(r.host().unwrap().capabilities, ["core.v1"]);
     }
 
@@ -1069,7 +1165,71 @@ mod tests {
         let mut r = router();
         let out = r.handle(Input::Host(env(1, 0, Body::Hello(host_hello()))));
         let Some(Body::Hello(h)) = &to_host(&out)[0].body else { panic!() };
-        assert_eq!(h.capabilities, vec!["channel.v1".to_owned(), "core.v1".to_owned(), "gamedisk.v1".to_owned(), "system.v1".to_owned()]);
+        assert_eq!(h.capabilities, vec!["channel.v1".to_owned(), "core.v1".to_owned(), "events.v1".to_owned(), "gamedisk.v1".to_owned(), "system.v1".to_owned()]);
+    }
+
+    fn events_host() -> Router {
+        let mut r = router();
+        let hello = handshake::hello(Role::Host, "host", &[capability::CORE, capability::EVENTS]);
+        r.handle(Input::Host(env(1, 0, Body::Hello(hello))));
+        r
+    }
+
+    fn watch_outputs(out: &[Output]) -> Vec<(u64, Option<crate::events::Spec>)> {
+        out.iter().filter_map(|o| if let Output::WatchEvents { epoch, spec } = o { Some((*epoch, spec.clone())) } else { None }).collect()
+    }
+
+    fn raw_event(id: u64, level: u8) -> crate::events::RawEvent {
+        crate::events::RawEvent { record_id: id, channel: "System".into(), provider: "P".into(), event_id: 1, level, time_unix_ms: 0, message: "m".into(), backlog: false }
+    }
+
+    #[test]
+    fn event_watch_starts_filters_and_stops() {
+        let mut r = events_host();
+        let w = WatchEvents { watch: true, min_level: proto::v1::EventLevel::Warning as i32, channels: vec![], since_boot: true, backlog: 0 };
+        let out = r.handle(Input::Host(env(2, 0, Body::WatchEvents(w))));
+        let started = watch_outputs(&out);
+        assert_eq!(started.len(), 1);
+        let (epoch, spec) = started[0].clone();
+        assert_eq!(spec.unwrap().min_level, 3);
+        assert!(matches!(to_host(&out).last().unwrap().body, Some(Body::Ack(_))));
+        // Events of this watch go out, too verbose ones are dropped.
+        let out = r.handle(Input::GuestEvents { epoch, events: vec![raw_event(1, 2), raw_event(2, 4), raw_event(3, 0)], backlog_done: true });
+        let sent: Vec<&GuestEvents> = to_host(&out).iter().filter_map(|e| if let Some(Body::GuestEvents(g)) = &e.body { Some(g) } else { None }).collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].events.iter().map(|e| e.record_id).collect::<Vec<_>>(), vec![1]);
+        assert!(sent[0].backlog_done);
+        // An old watch's events are ignored.
+        assert!(to_host(&r.handle(Input::GuestEvents { epoch: epoch + 9, events: vec![raw_event(4, 1)], backlog_done: false })).is_empty());
+        // A new host connection stops the reader.
+        let out = r.handle(Input::HostReset);
+        assert_eq!(watch_outputs(&out), vec![(epoch, None)]);
+    }
+
+    #[test]
+    fn event_watch_needs_the_capability_and_valid_channels() {
+        let mut r = router();
+        r.handle(Input::Host(env(1, 0, Body::Hello(host_hello()))));
+        let w = WatchEvents { watch: true, ..Default::default() };
+        let out = r.handle(Input::Host(env(2, 0, Body::WatchEvents(w))));
+        assert!(matches!(&to_host(&out)[0].body, Some(Body::Error(e)) if e.code == error::Code::Unsupported as i32));
+        let mut r = events_host();
+        let w = WatchEvents { watch: true, channels: vec!["Security".into()], ..Default::default() };
+        let out = r.handle(Input::Host(env(2, 0, Body::WatchEvents(w))));
+        assert!(matches!(&to_host(&out)[0].body, Some(Body::Error(e)) if e.code == error::Code::Invalid as i32));
+        assert!(watch_outputs(&out).is_empty());
+    }
+
+    #[test]
+    fn own_log_lines_become_events() {
+        let mut r = events_host();
+        let w = WatchEvents { watch: true, channels: vec!["Seemless".into()], ..Default::default() };
+        let out = r.handle(Input::Host(env(2, 0, Body::WatchEvents(w))));
+        // The watch's own "event log watch" line comes back as an event.
+        let g: Vec<&GuestEvents> = to_host(&out).iter().filter_map(|e| if let Some(Body::GuestEvents(g)) = &e.body { Some(g) } else { None }).collect();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].events[0].channel, "Seemless");
+        assert!(g[0].events[0].message.starts_with("event log watch"));
     }
 
     #[test]
@@ -1141,7 +1301,7 @@ mod tests {
     #[test]
     fn session_state_reaches_each_host_and_changes_are_sent_once() {
         let mut r = router();
-        let state = SessionState { logged_on: true, locked: false, user: "Seemless".into(), secure_desktop: false };
+        let state = SessionState { logged_on: true, locked: false, user: "Seemless".into(), ..Default::default() };
         // Before any host: kept, nothing sent.
         let out = r.handle(Input::SessionState(state.clone()));
         assert!(to_host(&out).is_empty());
@@ -1155,7 +1315,12 @@ mod tests {
         assert!(to_host(&r.handle(Input::SessionState(state.clone()))).is_empty());
         let locked = SessionState { locked: true, ..state };
         let out = r.handle(Input::SessionState(locked.clone()));
-        assert_eq!(to_host(&out)[0].body, Some(Body::SessionState(locked)));
+        assert_eq!(to_host(&out)[0].body, Some(Body::SessionState(locked.clone())));
+        // A UAC prompt on the secure desktop, then it moves: each is sent.
+        let uac = SessionState { secure_desktop: true, secure_prompt: Some(proto::v1::Rect { x: 660, y: 290, width: 600, height: 500 }), ..locked };
+        assert_eq!(to_host(&r.handle(Input::SessionState(uac.clone())))[0].body, Some(Body::SessionState(uac.clone())));
+        let moved = SessionState { secure_prompt: Some(proto::v1::Rect { x: 600, y: 290, width: 600, height: 500 }), ..uac };
+        assert_eq!(to_host(&r.handle(Input::SessionState(moved.clone())))[0].body, Some(Body::SessionState(moved)));
     }
 
     struct Updater(std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>, Result<(), String>);
@@ -1326,7 +1491,7 @@ mod tests {
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].reply_to, 0);
         let Some(Body::Hello(again)) = &h[0].body else { panic!() };
-        assert_eq!(again.capabilities, ["channel.v1", "core.v1", "gamedisk.v1", "system.v1", "windows.v1"]);
+        assert_eq!(again.capabilities, ["channel.v1", "core.v1", "events.v1", "gamedisk.v1", "system.v1", "windows.v1"]);
     }
 
     #[test]
@@ -1358,6 +1523,33 @@ mod tests {
         assert_eq!(h[0].body, Some(Body::AppList(Default::default())));
         // A second reply to the same request is dropped.
         assert!(r.handle(Input::Session(env(6, fwd.seq, Body::Ack(Ack {})))).is_empty());
+    }
+
+    #[test]
+    fn set_pointer_hidden_reaches_the_session_agent() {
+        use proto::v1::SetPointerHidden;
+        let mut r = with_session(&[capability::WINDOWS]);
+        let body = Body::SetPointerHidden(SetPointerHidden { hidden: true });
+        let out = r.handle(Input::Host(env(4, 0, body.clone())));
+        let fwd = to_session(&out)[0].clone();
+        assert_eq!(fwd.body, Some(body));
+        let out = r.handle(Input::Session(env(2, fwd.seq, Body::Ack(Ack {}))));
+        assert_eq!(to_host(&out)[0].reply_to, 4);
+    }
+
+    #[test]
+    fn clipboard_data_reaches_the_session_agent() {
+        use proto::v1::{ClipboardData, ClipboardItem};
+        let mut r = with_session(&[capability::CLIPBOARD]);
+        let data = Body::ClipboardData(ClipboardData { serial: 1, items: vec![ClipboardItem { format: 1, data: b"hi".to_vec() }] });
+        let out = r.handle(Input::Host(env(9, 0, data.clone())));
+        let fwd = to_session(&out)[0].clone();
+        assert_eq!(fwd.body, Some(data));
+        let out = r.handle(Input::Session(env(4, fwd.seq, Body::Ack(Ack {}))));
+        assert_eq!(to_host(&out)[0].reply_to, 9);
+        // The session agent may not push clipboard data at the host (WP4.5b decides how).
+        let out = r.handle(Input::Session(env(5, 0, Body::ClipboardData(ClipboardData::default()))));
+        assert!(to_host(&out).is_empty());
     }
 
     #[test]
@@ -1404,7 +1596,7 @@ mod tests {
             assert_eq!(to_host(&out)[0].reply_to, seq);
             assert_eq!(to_host(&out)[0].body, Some(reply));
         }
-        for body in [Body::ProcessOutput(ProcessOutput { launch_id: 1, stderr: false, data: b"hi".to_vec() }), Body::ProcessExited(ProcessExited { launch_id: 1, exit_code: 7, ..Default::default() })] {
+        for body in [Body::ProcessOutput(ProcessOutput { launch_id: 1, stderr: false, data: b"hi".to_vec(), dropped: 0 }), Body::ProcessExited(ProcessExited { launch_id: 1, exit_code: 7, ..Default::default() })] {
             let out = r.handle(Input::Session(env(40, 0, body.clone())));
             assert_eq!(to_host(&out)[0].body, Some(body));
         }
@@ -1422,7 +1614,7 @@ mod tests {
         assert_eq!(h[0].reply_to, 7);
         assert!(matches!(&h[0].body, Some(Body::Error(e)) if e.code == error::Code::Internal as i32));
         let Some(Body::Hello(hello)) = &h[1].body else { panic!("capabilities changed: fresh Hello") };
-        assert_eq!(hello.capabilities, ["channel.v1", "core.v1", "gamedisk.v1", "system.v1"]);
+        assert_eq!(hello.capabilities, ["channel.v1", "core.v1", "events.v1", "gamedisk.v1", "system.v1"]);
     }
 
     #[test]

@@ -310,6 +310,13 @@ pub const STANDARD_CURSORS: [(u16, CursorKind); 14] = [
     (32651, CursorKind::Help),
 ];
 
+/// The system cursors (`OCR_*` = `IDC_*` ids) blanked while Zen holds the
+/// `SetPointerHidden` lease (docs/05 "Pointer"): every standard kind, plus
+/// pen, pin and person. Apps' own cursors cannot be blanked this way.
+pub fn blanked_cursor_ids() -> impl Iterator<Item = u32> {
+    STANDARD_CURSORS.iter().map(|&(id, _)| id as u32).chain([32631, 32671, 32672])
+}
+
 /// The kind for a cursor handle, given the loaded standard handles
 /// (`(handle, kind)`); `showing` false (`CURSOR_SHOWING` clear) is hidden.
 pub fn cursor_kind(handle: u64, showing: bool, standard: &[(u64, CursorKind)]) -> CursorKind {

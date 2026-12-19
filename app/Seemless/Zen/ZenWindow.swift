@@ -49,6 +49,26 @@ final class ZenWindow: NSWindow {
         isMovable = true                       // only performDrag moves it: there is no title bar to grab
         animationBehavior = .documentWindow
         minSize = Self.baseMinSize
+        if info.isTransient { becomeTransient() }
+    }
+
+    /// A menu, tooltip or popup (`ZenWindowInfo.isTransient`): above app
+    /// windows, never key or main (its owner keeps the Mac focus and the
+    /// guest foreground; a menu closes when its owner loses it), not in the
+    /// window cycle or Mission Control, and not resizable or minimisable.
+    private(set) var transient = false
+    private func becomeTransient() {
+        transient = true
+        styleMask = [.borderless]
+        level = .popUpMenu
+        collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        animationBehavior = .none
+        minSize = CGSize(width: 1, height: 1)
+        // Windows draws the menu's corners and its shadow sits in the margin
+        // the view keys out (ZenTransientKey): no Mac corner clip or shadow.
+        hasShadow = false
+        (contentView as? ZenRoundedContainer)?.radius = 0
+        view.keysBlack = true
     }
 
     static let baseMinSize = CGSize(width: 160, height: 80)
@@ -57,8 +77,8 @@ final class ZenWindow: NSWindow {
     var appMinimum = ZenMinimumSize()
 
     // A borderless window cannot become key unless it says so.
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeKey: Bool { !transient }
+    override var canBecomeMain: Bool { !transient }
 
     // MARK: Game mode (WP7.1, docs/05 "Game mode")
 
@@ -136,8 +156,11 @@ final class ZenWindow: NSWindow {
         // No larger than the guest can show (its work area).
         let area = geometry.assumedWorkArea
         maxSize = CGSize(width: CGFloat(area.width) * geometry.pointsPerPixel, height: CGFloat(area.height) * geometry.pointsPerPixel)
-        let wanted: NSWindow.Level = info.topmost ? .floating : .normal
+        let wanted: NSWindow.Level = transient ? .popUpMenu : info.topmost ? .floating : .normal
         if level != wanted { level = wanted }
+        // A menu or popup goes wherever Windows puts it, at its owner's
+        // offset (an app window keeps the place the user gave it).
+        if transient { followGuestFrame(geometry) }
     }
 
     private func followGuestFrame(_ geometry: ZenGeometry) {
@@ -219,6 +242,8 @@ final class ZenRenderer {
     let device: MTLDevice
     let queue: MTLCommandQueue
     let pipeline: MTLRenderPipelineState
+    /// Transients: near-black drawn transparent (`ZenTransientKey`).
+    let keyPipeline: MTLRenderPipelineState
     /// Compares a window's crop of the frame with the pixels it last
     /// presented (`ZenCropView` change check).
     let compare: MTLComputePipelineState
@@ -234,6 +259,8 @@ final class ZenRenderer {
         self.queue = queue
         self.display = display
         let src = """
+        #define KEY_CLEAR \(ZenTransientKey.clear)
+        #define KEY_OPAQUE \(ZenTransientKey.opaque)
         #include <metal_stdlib>
         using namespace metal;
         struct V { float4 p [[position]]; float2 uv; };
@@ -246,6 +273,15 @@ final class ZenRenderer {
                               constant float4 &crop [[buffer(0)]]) {
             constexpr sampler s(filter::linear, address::clamp_to_edge);
             return float4(t.sample(s, crop.xy + v.uv * crop.zw).rgb, 1);
+        }
+        // A menu or popup: its black (alpha-less) margin becomes transparent
+        // (ZenTransientKey); premultiplied for the non-opaque layer.
+        fragment float4 fkey(V v [[stage_in]], texture2d<float> t [[texture(0)]],
+                             constant float4 &crop [[buffer(0)]]) {
+            constexpr sampler s(filter::linear, address::clamp_to_edge);
+            float3 c = t.sample(s, crop.xy + v.uv * crop.zw).rgb;
+            float a = saturate((max(c.r, max(c.g, c.b)) - KEY_CLEAR) / (KEY_OPAQUE - KEY_CLEAR));
+            return float4(c * a, a);
         }
         // r = (x, y, width, height) of the crop in `cur`, in pixels; `last`
         // holds what the window presented. Any difference sets *changed.
@@ -264,10 +300,14 @@ final class ZenRenderer {
         pd.vertexFunction = lib.makeFunction(name: "vmain")
         pd.fragmentFunction = lib.makeFunction(name: "fmain")
         pd.colorAttachments[0].pixelFormat = .bgra8Unorm
+        let kd = pd.copy() as! MTLRenderPipelineDescriptor
+        kd.fragmentFunction = lib.makeFunction(name: "fkey")
         guard let p = try? device.makeRenderPipelineState(descriptor: pd),
+              let k = try? device.makeRenderPipelineState(descriptor: kd),
               let cf = lib.makeFunction(name: "cmain"),
               let c = try? device.makeComputePipelineState(function: cf) else { return nil }
         pipeline = p
+        keyPipeline = k
         compare = c
     }
 
@@ -410,6 +450,10 @@ final class ZenCropView: NSView {
     /// with MetalFX when the game renders below the screen's resolution.
     var gameMode = false {
         didSet { if gameMode != oldValue { lastSerial = 0; shown = nil; shownRect = nil; render() } }
+    }
+    /// A transient's view: near-black is transparent, no gap colour.
+    var keysBlack = false {
+        didSet { if keysBlack != oldValue { lastSerial = 0; render() } }
     }
     /// The guest display in pixels (the letterbox's input).
     var guestDisplaySize: (width: Int, height: Int) = (0, 0)
@@ -565,7 +609,7 @@ final class ZenCropView: NSView {
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = drawable.texture
         rp.colorAttachments[0].loadAction = .clear
-        rp.colorAttachments[0].clearColor = gapColor
+        rp.colorAttachments[0].clearColor = keysBlack ? MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0) : gapColor
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return false }
         let scale = Double(window.backingScaleFactor)
@@ -573,7 +617,7 @@ final class ZenCropView: NSView {
                                     width: min(Double(fit.size.width) * scale, Double(drawable.texture.width)),
                                     height: min(Double(fit.size.height) * scale, Double(drawable.texture.height)),
                                     znear: 0, zfar: 1))
-        enc.setRenderPipelineState(renderer.pipeline)
+        enc.setRenderPipelineState(keysBlack ? renderer.keyPipeline : renderer.pipeline)
         enc.setFragmentTexture(texture, index: 0)
         var c = SIMD4<Float>(Float(crop.u), Float(crop.v), Float(crop.width), Float(crop.height))
         enc.setFragmentBytes(&c, length: MemoryLayout<SIMD4<Float>>.size, index: 0)

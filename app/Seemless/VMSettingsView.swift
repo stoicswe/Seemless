@@ -93,6 +93,17 @@ struct VMSettingsView: View {
                     }
                 }
                 .disabled(locked)
+                Section("Clipboard") {
+                    // display.json; applied at once, also while the VM runs.
+                    Toggle(isOn: Binding(get: { model.displayPreferences(original.name).clipboard }, set: { on in
+                        var p = model.displayPreferences(original.name)
+                        p.clipboard = on
+                        model.setDisplayPreferences(original.name, p)
+                    })) {
+                        Text("Share Mac clipboard with Windows")
+                        Text("Text and images you copy on the Mac go to Windows’ clipboard when one of this VM’s windows comes to the front. Items password managers mark as concealed are never sent. Windows → Mac comes later.")
+                    }
+                }
                 Section("Sound") {
                     // Applied at once, also while the VM runs.
                     Toggle(isOn: Binding(get: { systemSounds }, set: { on in
@@ -125,9 +136,7 @@ struct VMSettingsView: View {
                         Text("Match follows the Mac’s built-in display: its points with Standard scaling, its pixels with Retina (Display ▸ Scaling). Used when the VM starts and in Zen; the desktop window then sizes Windows to itself. A picked resolution stays put and the window scales it.")
                     }
                 }
-                HardwareIdentityFields(identity: $config.hardwareIdentity,
-                                       changed: config.hardwareIdentity != original.hardwareIdentity)
-                    .disabled(locked)
+                HardwareIdentitySummary(config: config)
                 QuarantineFields(config: $config)
                     .disabled(locked)
                 let errors = config.validationErrors()
@@ -255,53 +264,23 @@ private struct PortForwardsEditor: View {
     }
 }
 
-/// "Present as a physical PC" (`HardwareIdentity`, docs/spikes/vm-identity.md).
-struct HardwareIdentityFields: View {
-    @Binding var identity: HardwareIdentity
-    /// True when the edit differs from the saved identity (warn about reactivation).
-    var changed: Bool
+/// What Windows sees as its hardware: always this Mac (owner, D21; no
+/// setting, `HardwareIdentity`, docs/spikes/vm-identity.md). Read-only.
+struct HardwareIdentitySummary: View {
+    var config: VMConfig
 
     var body: some View {
+        let v = config.hardwareIdentity.values(host: .current, macAddress: config.macAddress)
         Section("Hardware Identity") {
-            Toggle(isOn: Binding(get: { identity.enabled }, set: { on in
-                identity.enabled = on
-                if on { identity = identity.withSeed() }
-            })) {
-                Text("Present as a physical PC")
-                Text(HardwareIdentity.summary)
+            LabeledContent("Computer", value: "\(v.manufacturer) \(v.product)")
+            LabeledContent("Model", value: v.version)
+            LabeledContent("Chip", value: v.cpuVersion + (v.cpuMaxMHz.map { ", \($0) MHz" } ?? ""))
+            LabeledContent("Memory and disk", value: "\(v.memoryManufacturer) \(v.memoryLocator), \(v.diskModel)")
+            LabeledContent("Firmware", value: v.biosVersion)
+            LabeledContent("Serial number") {
+                Text(v.systemSerial).font(.body.monospaced()).textSelection(.enabled)
             }
-            if identity.enabled {
-                Picker("Kind of PC", selection: $identity.profile) {
-                    Text("Laptop").tag(HardwareIdentity.Profile.laptop)
-                    Text("Desktop").tag(HardwareIdentity.Profile.desktop)
-                }
-                TextField("Manufacturer", text: optional($identity.manufacturer), prompt: Text("Contoso"))
-                TextField("Model", text: optional($identity.model),
-                          prompt: Text(identity.profile == .laptop ? "Contoso Book 14" : "Contoso Mini 5"))
-                let values = identity.values(cpuBrand: HardwareIdentity.hostCPUBrand)
-                LabeledContent("Serial number") {
-                    HStack {
-                        Text(values.systemSerial).font(.body.monospaced()).textSelection(.enabled)
-                        Button("New") { identity.seed = HardwareIdentity.randomSeed() }
-                            .help("New random serial numbers and UUID")
-                    }
-                }
-                TextField(text: optional($identity.macOUI), prompt: Text("keep the 02:… MAC")) {
-                    Text("Network card OUI")
-                    Text("Six hex digits of a vendor prefix you may use. Seemless picks none: every real one belongs to a vendor.")
-                }
-                .font(.body.monospaced())
-            }
-            if changed && identity.enabled {
-                Label("Windows sees different hardware at the next start and may ask to be activated again. Take a disk snapshot first.",
-                      systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            Text(HardwareIdentity.summary).font(.caption).foregroundStyle(.secondary)
         }
-    }
-
-    private func optional(_ value: Binding<String?>) -> Binding<String> {
-        Binding(get: { value.wrappedValue ?? "" },
-                set: { value.wrappedValue = $0.isEmpty ? nil : $0 })
     }
 }

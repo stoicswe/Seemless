@@ -62,7 +62,7 @@ test must pin it.
 ```
 qemu-system-aarch64
   -name seemless -nodefaults -no-user-config
-  -machine virt,highmem=on
+  -machine virt,highmem=on,x-oem-id=APPLE,x-oem-table-id=<hw.model>[,x-hypervisor-vendor-id=]   # identity, D21; vendor id with patch 0005
   -accel hvf,ipa-granule-size=0x1000
   -cpu host
   -smp cpus=N,sockets=1,cores=N,threads=1
@@ -71,7 +71,7 @@ qemu-system-aarch64
   -drive if=pflash,format=raw,unit=1,file=<vm>/efi_vars.fd
   -device virtio-ramfb-gl,hostmem=8G,blob=true,venus=true,neptune=true,max_outputs=2
   -display seemless,gl=es,service=app.seemless.display.<hash of run dir>   # patches/qemu/0001; `cocoa,gl=es` until WP3.2
-  -device nvme,drive=sys,serial=seemless0
+  -device nvme,drive=sys,serial=<seeded>[,model=APPLE SSD,firmware-rev=<Mac SSD's>]   # model with patch 0004
   -drive if=none,id=sys,file=<vm>/system.qcow2,format=qcow2,discard=unmap,cache=writethrough,aio=threads
   -device qemu-xhci,id=usb
   -device usb-kbd -device usb-tablet                   # see input notes
@@ -85,6 +85,8 @@ qemu-system-aarch64
   -chardev socket,id=tpm,path=<run>/swtpm.sock
   -tpmdev emulator,id=tpm0,chardev=tpm -device tpm-tis-device,tpmdev=tpm0
   -audiodev coreaudio,id=a0 -device usb-audio,audiodev=a0   # or virtio-sound, see below
+  -smbios file=<run>/smbios-type0.bin -smbios type=1,… -smbios type=2,… -smbios file=<run>/smbios-type3.bin
+  -smbios type=4,… -smbios type=17,…               # this Mac's identity (HardwareIdentity, D21)
   -rtc base=localtime
   -qmp unix:<run>/qmp.sock,server=on,wait=off       # owner (VMProcess)
   -qmp unix:<run>/ctl.sock,server=on,wait=off       # other controllers (VMRemote)
@@ -133,7 +135,7 @@ VM runs, grows the disk when `diskSizeGiB` rises and refuses to shrink it.
 | Firmware menu wait | 0–30 s (default 0) | `-boot menu=on,splash-time=<ms>`; shows edk2's "Start boot option" countdown (checked by screendump, 2026-11-23) |
 | TPM 2.0 | on (default) / off | off drops the TPM devices and swtpm is not started (`RunningVM.swtpmPID` = 0) |
 | Attached media | ISOs (USB CD-ROM) and raw images (USB disk), absolute paths | persisted drives `m0`, `m1`… come before per-launch drives |
-| Present as a physical PC | off (default) / on, profile `laptop`/`desktop`, optional manufacturer, model, NIC OUI (`HardwareIdentity`, docs/spikes/vm-identity.md) | `-smbios type=1,2,4,17` + `-smbios file=` for types 0 and 3 (written into the run directory), `-machine virt,x-oem-id=…,x-oem-table-id=…`, `nvme,serial=…` and, when QEMU has `patches/qemu/0004`, `model=…,firmware-rev=…`; with `patches/qemu/0005`, `virt,x-hypervisor-vendor-id=` (Windows then reports no hypervisor); MAC with the OUI. Serials and UUID come from a per-VM seed. May trigger Windows reactivation |
+| Hardware identity | **No setting** (owner, 2026-12-19, D21): always the Mac it runs on, read at every start (`HostHardware`; `HardwareIdentity`, docs/spikes/vm-identity.md). Only a per-VM seed for serials/UUID is stored | `-smbios type=1,2,4,17` + `-smbios file=` for types 0 and 3 (written into the run directory), `-machine virt,x-oem-id=APPLE,x-oem-table-id=<model>`, `nvme,serial=…` and, when QEMU has `patches/qemu/0004`, `model=APPLE SSD,firmware-rev=…`; with `patches/qemu/0005`, `virt,x-hypervisor-vendor-id=` (Windows then reports no hypervisor). Serials and UUID from the seed (or, for a VM without one, from its MAC). Another Mac or a firmware update changes what Windows sees; another Mac may trigger reactivation |
 | Shared folders | later (S7) | |
 
 Per-launch only (`LaunchOptions.bootKeys`): **firmware setup** presses Escape

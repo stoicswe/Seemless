@@ -114,6 +114,30 @@ private func window(_ id: UInt64, _ x: Int32, _ y: Int32, _ w: UInt32, _ h: UInt
         ] }))
         #expect(m.mirrored.map(\.id) == [1, 2])
     }
+
+    // Owner, 2026-12-19: with the atlas on, Notepad's File/Edit/View menus
+    // (owned `PopupWindowSiteBridge` windows, kind popup) never appeared:
+    // each atlas slot holds one window, so transients need their own.
+    @Test func transientsGetTheirOwnZenWindows() {
+        var m = ZenWindowModel(bounds: display)
+        _ = m.apply(.windowSnapshot(.with { $0.windows = [
+            window(1, 0, 0, 900, 600),
+            window(2, 10, 70, 252, 536, title: "", kind: .popup, owner: 1),
+            window(3, 0, 0, 100, 30, kind: .tooltip),
+            window(4, 0, 0, 100, 100, kind: .menu, state: .minimized),
+            window(5, 0, 0, 0, 0, kind: .popup),
+            window(6, 0, 0, 100, 100, kind: .dialog, owner: 1),
+        ] }))
+        #expect(m.mirrored.map(\.id) == [1, 6])
+        #expect(m.shown.map(\.id) == [1, 2, 3, 6])
+        #expect(m.windows[2]!.isTransient && !m.windows[2]!.isMirrored)
+        #expect(!m.windows[1]!.isTransient && !m.windows[6]!.isTransient)
+        // A transient is not an open app window: closing the last app
+        // window still hands over to the desktop.
+        _ = m.apply(.windowRemoved(.with { $0.id = 1 }))
+        _ = m.apply(.windowRemoved(.with { $0.id = 6 }))
+        #expect(!m.hasOpenAppWindows)
+    }
 }
 
 @Suite struct ZenGeometryTests {
@@ -728,6 +752,31 @@ private func window(_ id: UInt64, _ x: Int32, _ y: Int32, _ w: UInt32, _ h: UInt
         let sent = f.press("right", .send)
         let up = f.release("right")
         #expect(sent && up)
+    }
+
+    /// A menu or popup is never Windows' foreground window: activating it
+    /// would be refused and the click on its item dropped (2026-12-19).
+    @Test func pressesOnTransientsNeverActivate() {
+        var f = ZenFocus()
+        f.activation(21, .activated)                 // the owner, Notepad
+        #expect(!f.needsActivation(30, transient: true))
+        #expect(f.needsActivation(30), "an app window would")
+        #expect(f.guestForeground == 21, "the owner keeps the foreground")
+        f.deactivated()
+        #expect(!f.needsActivation(30, transient: true))
+    }
+
+    /// The black margin of a WinUI menu (alpha lost in the atlas) is drawn
+    /// transparent; menu backgrounds and text stay opaque (2026-12-19).
+    @Test func transientsKeyOutTheirBlackMargin() {
+        #expect(ZenTransientKey.alpha(r: 0, g: 0, b: 0) == 0, "the margin")
+        #expect(ZenTransientKey.alpha(r: 0.02, g: 0.02, b: 0.02) == 0, "the shadow's faint part")
+        let soft = ZenTransientKey.alpha(r: 0.06, g: 0.06, b: 0.06)
+        #expect(soft > 0 && soft < 1, "the shadow's dark part stays as a soft edge")
+        let dark: Float = 44 / 255                     // Windows' dark-mode menu background
+        #expect(ZenTransientKey.alpha(r: dark, g: dark, b: dark) == 1)
+        #expect(ZenTransientKey.alpha(r: 1, g: 1, b: 1) == 1, "light mode")
+        #expect(ZenTransientKey.alpha(r: 0, g: 0, b: 0.5) == 1, "a coloured pixel counts by its brightest channel")
     }
 
     @Test func agentsWithoutActivateFallBackToRaising() {

@@ -39,7 +39,7 @@ import Testing
         var c = base()
         c.media = [.init(path: "/a/win.iso")]
         let args = command(c, drives: [RemovableDrive(id: "x", file: URL(filePath: "/a/x.img"), isCDROM: false)])
-        #expect(args.contains("nvme,drive=sys,serial=seemless0,bootindex=1"))
+        #expect(args.contains { $0.hasPrefix("nvme,drive=sys,serial=") && $0.hasSuffix(",bootindex=1") })
         #expect(args.contains("if=none,id=m0,file=/a/win.iso,format=raw,media=cdrom,readonly=on"))
         #expect(args.contains("usb-storage,bus=usb.0,drive=m0,removable=on,bootindex=2"))
         #expect(args.contains("usb-storage,bus=usb.0,drive=x,removable=on,bootindex=3"))
@@ -53,7 +53,7 @@ import Testing
         let args = command(c)
         #expect(args.contains("usb-storage,bus=usb.0,drive=m0,removable=on,bootindex=1"))
         #expect(args.contains("usb-storage,bus=usb.0,drive=m1,removable=on,bootindex=2"))
-        #expect(args.contains("nvme,drive=sys,serial=seemless0,bootindex=3"))
+        #expect(args.contains { $0.hasPrefix("nvme,drive=sys,serial=") && $0.hasSuffix(",bootindex=3") })
     }
 
     @Test func tpmOffRemovesTPMDevices() {
