@@ -163,9 +163,10 @@ public struct BootMonitor: Sendable {
         return out
     }
 
-    /// "0.0.30" from "0.0.30 (abc+dirty)".
+    /// "0.0.30" from "seemless-agent-svc 0.0.30 (abc+dirty)" (or "0.0.30 (…)").
     static func version(_ build: String) -> String {
-        let first = build.split(separator: " ").first.map(String.init) ?? build
+        let words = build.split(separator: " ")
+        let first = (words.first { $0.first?.isNumber == true } ?? words.first).map(String.init) ?? build
         let v = ConsoleText.clean(first, maxBytes: 64, lines: false)
         return v.isEmpty ? "agent" : "agent \(v)"
     }

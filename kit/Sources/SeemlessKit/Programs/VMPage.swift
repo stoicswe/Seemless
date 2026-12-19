@@ -187,7 +187,9 @@ public enum VMChips {
 
     /// "Agent 0.0.18": the version without its build id.
     public static func agentText(_ version: String?) -> String? {
-        guard let v = version.flatMap(clean), let first = v.split(separator: " ").first else { return nil }
+        // "seemless-agent-svc 0.0.30 (…)" (the service's build string) or "0.0.30 (…)".
+        guard let v = version.flatMap(clean), let first = v.split(separator: " ").first(where: { $0.first?.isNumber == true })
+                ?? v.split(separator: " ").first else { return nil }
         return "Agent \(first)"
     }
 

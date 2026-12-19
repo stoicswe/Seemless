@@ -24,9 +24,11 @@ public enum ShellScript {
         "[Console]::Out.Write([string][char]1 + 'SLP:\(nonce):' + (Get-Location).Path + [char]10); [Console]::Out.Flush()"
     }
 
-    /// The first line: UTF-8 output, no progress bars, the first prompt.
+    /// The first line: UTF-8 output, no progress bars, the user's home
+    /// (a launch starts in the program's folder), the first prompt.
     public static func setup(nonce: String) -> String {
         "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}; $ProgressPreference = 'SilentlyContinue'; "
+            + "try { Set-Location -LiteralPath $HOME } catch {}; "
             + promptStatement(nonce: nonce) + "\n"
     }
 

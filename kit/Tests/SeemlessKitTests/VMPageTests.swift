@@ -42,6 +42,11 @@ import Testing
         #expect(q.tab == .log && q.logSeverity == .information && q.logChannels == ["System", "Seemless"])
     }
 
+    @Test func agentChipSkipsTheProgramName() {
+        #expect(VMChips.agentText("seemless-agent-svc 0.0.30 (3d32a56ce642+dirty)") == "Agent 0.0.30")
+        #expect(VMChips.agentText("0.0.18 (fcc6280004e3+dirty)") == "Agent 0.0.18")
+    }
+
     @Test func chipsForTheRunningVM() {
         var f = VMChipFacts(state: .running)
         f.inZen = true

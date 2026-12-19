@@ -158,6 +158,7 @@ private func shellScript() throws -> MockAgentScript {
         var m = BootMonitor()
         let lines = m.update(.init(state: .running, agent: .session(build: "0.0.30")), now: Date()).map(\.text)
         #expect(lines == ["Windows' kernel started", "Windows services are up (agent 0.0.30)", "Signed in: the session agent answered. Ready"])
+        #expect(BootMonitor.version("seemless-agent-svc 0.0.30 (3d32a56ce642+dirty)") == "agent 0.0.30")
         let crash = m.update(.init(state: .crashed("QEMU exited with status 1")), now: Date())
         #expect(crash.first?.severity == .error)
     }
