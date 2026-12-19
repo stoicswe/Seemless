@@ -39,11 +39,62 @@ public enum RunnerSocket {
 public struct RunnerBrokerError: Error, Equatable, CustomStringConvertible {
     public var failure: RunnerContract.Failure
     public var reason: String
-    public init(_ failure: RunnerContract.Failure, _ reason: String) {
+    /// The step failed because the agent connection went away under it
+    /// (`RunnerAgentLoss`), not because the guest refused: repeatable steps
+    /// are tried again on a fresh connection.
+    public var agentLost = false
+    public init(_ failure: RunnerContract.Failure, _ reason: String, agentLost: Bool = false) {
         self.failure = failure
         self.reason = reason
+        self.agentLost = agentLost
     }
     public var description: String { "\(failure.rawValue): \(reason)" }
+}
+
+/// The agent connection a runner request holds can go away before its
+/// program starts: it is Zen's, and Zen ends when the user shows the
+/// desktop window, when its last window closes, or when the agent restarts
+/// (owner's Rainbow Six Siege Play, 2026-12-19: `run-file` failed with
+/// "agent connection closed: Zen mode ended", then `play` with "Windows did
+/// not mount the game disk …: agent connection closed: closed by the
+/// host"). Steps that start nothing in Windows (staging a launch drive,
+/// preparing a channel, mounting a game disk) are repeated on a fresh
+/// connection; starting the program is not (it may have started).
+public enum RunnerAgentLoss {
+    /// How many times a repeatable step runs in all.
+    public static let attempts = 3
+    /// The runner's note when it reconnects (`seemless: ` is added).
+    public static let note = "the connection to the Windows agent was interrupted; reconnecting"
+
+    /// True when `error` means the connection was lost, not refused.
+    public static func isLoss(_ error: Error) -> Bool {
+        switch error {
+        case AgentError.disconnected, AgentError.peerRestarted: return true
+        case let e as RunnerBrokerError: return e.agentLost
+        case let e as GamePlayFailure: return isLoss(e.error)
+        default: return false
+        }
+    }
+
+    /// Runs `body` with `agent`; when it fails with a lost connection, gets
+    /// a fresh agent from `reacquire` and runs it again (at most `attempts`
+    /// times in all). Returns the result and the agent it succeeded with.
+    public static func retrying<T: Sendable>(_ agent: RunnerAgent, attempts: Int = RunnerAgentLoss.attempts,
+                                             lost: @Sendable (Error) -> Void = { _ in },
+                                             reacquire: () async throws -> RunnerAgent,
+                                             _ body: (RunnerAgent) async throws -> T) async throws -> (T, RunnerAgent) {
+        var agent = agent
+        var attempt = 1
+        while true {
+            do {
+                return (try await body(agent), agent)
+            } catch where isLoss(error) && attempt < attempts {
+                lost(error)
+                attempt += 1
+                agent = try await reacquire()
+            }
+        }
+    }
 }
 
 /// What the broker needs from the app (or a test): a VM's agent, ready.
@@ -347,6 +398,10 @@ public actor RunnerBroker {
         case .failure(let e):
             reply(Self.failed(e))
         case .success(let command):
+            // Every request that uses a VM keeps its Zen from giving way
+            // until it ends (and a moment after: `RunnerZenHold.linger`).
+            let using = Self.vm(of: command)
+            if let using { await beginUse(using) }
             switch command {
             case .launch, .runFile, .tool:
                 await run(command, reply: reply, progress: progress, rest: it)
@@ -362,12 +417,41 @@ public actor RunnerBroker {
                 reply(["ev": "result", "value": RunnerContract.runningJSON(r)])
             case .channel(let prefix, let target, let name):
                 do {
-                    let c = try await backend.channel(vm: target, name: name, progress: progress)
+                    // Adding a channel is idempotent: a lost connection
+                    // while Windows prepares it is simply tried again.
+                    let c = try await repeatingOnAgentLoss(vm: target, progress: progress) {
+                        try await self.backend.channel(vm: target, name: name, progress: progress)
+                    }
                     log("runner: channel \(name) of \(target) for \(prefix): \(c.socket)")
                     reply(["ev": "result", "value": RunnerContract.channelJSON(c)])
                 } catch { reply(Self.failed(Self.brokerError(error))) }
             case .hello, .targets, .check:
                 reply(Self.failed(RunnerBrokerError(.usage, "not a broker request")))
+            }
+            if let using { await endUse(using) }
+        }
+    }
+
+    /// The VM a request uses (nil: none, e.g. `running`).
+    static func vm(of command: RunnerContract.Command) -> String? {
+        switch command {
+        case .launch(let l): return l.target
+        case .runFile(_, let t, _, _, _, _), .tool(_, let t, _, _), .programs(_, let t, _), .channel(_, let t, _): return t
+        case .stop, .running, .hello, .targets, .check: return nil
+        }
+    }
+
+    /// Runs a step that starts nothing in Windows, again (up to
+    /// `RunnerAgentLoss.attempts` in all) when the agent connection was lost
+    /// under it: the backend gets a fresh connection for the next try.
+    private nonisolated func repeatingOnAgentLoss<T: Sendable>(vm: String, progress: @escaping @Sendable (String) -> Void,
+                                                              _ body: () async throws -> T) async throws -> T {
+        var attempt = 1
+        while true {
+            do { return try await body() } catch where RunnerAgentLoss.isLoss(error) && attempt < RunnerAgentLoss.attempts {
+                attempt += 1
+                log("runner: \(vm): agent connection lost (\(error)); trying again (\(attempt)/\(RunnerAgentLoss.attempts))")
+                progress(RunnerAgentLoss.note)
             }
         }
     }
@@ -427,7 +511,11 @@ public actor RunnerBroker {
             vm = t; prefix = p
             do {
                 let keep = await activeLaunches.contains { $0.vm == t && $0.runFile }
-                let path = try await backend.stage(file: URL(fileURLWithPath: file), vm: t, keepDrives: keep, progress: progress)
+                // A fresh launch drive per try: an earlier one stays plugged
+                // until the 120 s rule (or its program) lets it go.
+                let path = try await repeatingOnAgentLoss(vm: t, progress: progress) {
+                    try await self.backend.stage(file: URL(fileURLWithPath: file), vm: t, keepDrives: keep, progress: progress)
+                }
                 launch = .init(target: .path(path), args: args, waitTree: wait == .tree)
                 name = (file as NSString).lastPathComponent
             } catch {
@@ -448,7 +536,7 @@ public actor RunnerBroker {
         default:
             return
         }
-        let agent: RunnerAgent
+        var agent: RunnerAgent
         do {
             agent = try await backend.agent(for: vm, progress: progress)
         } catch {
@@ -461,7 +549,19 @@ public actor RunnerBroker {
         var game: GameDiskSession?
         if let p = playing {
             do {
-                game = try await backend.plugGame(folder: URL(fileURLWithPath: p.folder), mountAt: p.mountAt, vm: vm, agent: agent, deps: p.deps == .auto, progress: progress)
+                // Lost while Windows mounts it (the disk is unplugged again
+                // by then, nothing ran): plugged and mounted anew on a fresh
+                // connection. A lost dependency install is not repeated.
+                let (g, a) = try await RunnerAgentLoss.retrying(agent, lost: { [log] e in
+                    log("runner: \(vm): agent connection lost while mounting the game disk (\(e)); trying again")
+                    progress(RunnerAgentLoss.note)
+                },
+                                                                    reacquire: { try await self.backend.agent(for: vm, progress: progress) }) { a in
+                    try await self.backend.plugGame(folder: URL(fileURLWithPath: p.folder), mountAt: p.mountAt, vm: vm, agent: a,
+                                                    deps: p.deps == .auto, progress: progress)
+                }
+                game = g
+                agent = a
             } catch let f as GamePlayFailure {
                 var o = Self.failed(Self.brokerError(f.error))
                 if case .object(var d) = o {
@@ -483,7 +583,24 @@ public actor RunnerBroker {
                 return
             }
         }
-        let endGame: @Sendable (Bool) async -> [String: JSONValue] = { [backend, game] processAlive in
+        // Nothing started yet: a connection lost since (Zen ended) is
+        // replaced rather than failing the launch on it.
+        if await !agent.client.isConnected {
+            log("runner: \(vm): agent connection lost before the launch; reconnecting")
+            do { agent = try await backend.agent(for: vm, progress: progress) } catch {
+                var f = Self.failed(Self.brokerError(error))
+                if let game, case .object(var o) = f {
+                    let out = await backend.unplugGame(game, vm: vm, agent: nil)
+                    await playEnded()
+                    o["writes"] = .string(out.writes.rawValue)
+                    o["writesReason"] = out.reason.map { .string($0) } ?? .null
+                    f = .object(o)
+                }
+                reply(f)
+                return
+            }
+        }
+        let endGame: @Sendable (Bool) async -> [String: JSONValue] = { [backend, game, agent] processAlive in
             guard let game else { return [:] }
             let o = await backend.unplugGame(game, vm: vm, agent: processAlive ? agent : nil)
             await self.playEnded()
@@ -565,6 +682,23 @@ public actor RunnerBroker {
         t.cancel()
     }
     private func releasePlayWaiters() { playWaiters.forEach { $0.resume() }; playWaiters = [] }
+
+    private var inUse: [String: Int] = [:]
+    private var usingChanged: (@Sendable (Set<String>) -> Void)?
+    private func beginUse(_ vm: String) {
+        inUse[vm, default: 0] += 1
+        if inUse[vm] == 1 { usingChanged?(vmsInUse) }
+    }
+    private func endUse(_ vm: String) {
+        guard let n = inUse[vm] else { return }
+        if n <= 1 { inUse[vm] = nil; usingChanged?(vmsInUse) } else { inUse[vm] = n - 1 }
+    }
+    /// VMs a runner request is using now (from its arrival until it ends,
+    /// a launch's whole run included).
+    public var vmsInUse: Set<String> { Set(inUse.keys) }
+    /// Called when `vmsInUse` changes (the app holds Zen for them,
+    /// `RunnerZenHold`).
+    public func onUsingChange(_ body: (@Sendable (Set<String>) -> Void)?) { usingChanged = body }
 
     private func register(_ key: String, _ info: LaunchInfo, _ p: GuestProcesses) {
         launches[key] = (info, p)

@@ -216,7 +216,10 @@ public final class GameDiskSession: @unchecked Sendable {
         }
         var m = Seemless_V1_MountGameDisk(); m.serial = record.serial; m.mountAt = mountAt
         do { _ = try await client.request(.mountGameDisk(m), timeout: timeout) } catch {
-            throw RunnerBrokerError(.vm, "Windows did not mount the game disk at \(mountAt): \(error)")
+            // A lost connection is retried on a fresh one (RunnerAgentLoss):
+            // the guest's mount replaces a mount point it left (prepare_folder).
+            throw RunnerBrokerError(.vm, "Windows did not mount the game disk at \(mountAt): \(error)",
+                                    agentLost: RunnerAgentLoss.isLoss(error))
         }
     }
 

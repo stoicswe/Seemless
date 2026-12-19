@@ -154,7 +154,7 @@ public enum GuestLaunch {
                 switch e {
                 case .output(let stderr, let d): if !stderr && out.count < 64 { out.append(d) }
                 case .exited: break
-                case .lost(let r): throw RunnerBrokerError(.vm, r)
+                case .lost(let r): throw RunnerBrokerError(.vm, r, agentLost: true)   // the connection, not Windows
                 }
             }
             let text = String(decoding: out.prefix(64), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)

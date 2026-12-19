@@ -40,7 +40,8 @@ private final class Rig: @unchecked Sendable {
     let server: Task<Void, Error>
     let mockLog = LogBox()
 
-    init(grace: Duration = .seconds(1), agentDelay: Duration? = nil) async throws {
+    init(grace: Duration = .seconds(1), agentDelay: Duration? = nil,
+         wrap: ((DirectRunnerBackend) -> RunnerBackend)? = nil) async throws {
         let id = UUID().uuidString.prefix(8)
         dir = URL(filePath: NSTemporaryDirectory()).appending(path: "fw-contract-\(id)", directoryHint: .isDirectory)
         root = dir.appending(path: "root", directoryHint: .isDirectory)
@@ -83,7 +84,8 @@ private final class Rig: @unchecked Sendable {
         let direct = backend
         let slowed = agentDelay.map { SlowBackend(inner: direct, delay: $0) }
         slow = slowed
-        broker = RunnerBroker(backend: slowed ?? direct, socketPath: RunnerMain.socketPath(storageRoot: root), grace: grace)
+        let chosen: RunnerBackend = wrap?(direct) ?? slowed.map { $0 as RunnerBackend } ?? direct
+        broker = RunnerBroker(backend: chosen, socketPath: RunnerMain.socketPath(storageRoot: root), grace: grace)
         try await broker.start()
     }
 
@@ -116,6 +118,51 @@ struct SlowBackend: RunnerBackend {
     func plugGame(folder: URL, mountAt: String, vm: String, agent: RunnerAgent, deps: Bool,
                   progress: @escaping @Sendable (String) -> Void) async throws -> GameDiskSession {
         try await inner.plugGame(folder: folder, mountAt: mountAt, vm: vm, agent: agent, deps: deps, progress: progress)
+    }
+    func unplugGame(_ session: GameDiskSession, vm: String, agent: RunnerAgent?) async -> GameDiskSession.Outcome {
+        await inner.unplugGame(session, vm: vm, agent: agent)
+    }
+}
+
+/// Zen ending under a request (owner's Rainbow Six Siege Play,
+/// 2026-12-19): the agent connection a step holds closes before its program
+/// starts. The first `stage`, `channel` and `plugGame` each lose it; the
+/// first agent handed out for a `launch` is closed right after.
+actor LosingBackend: RunnerBackend {
+    let inner: DirectRunnerBackend
+    private(set) var lost: [String] = []
+    private var agents = 0
+    init(inner: DirectRunnerBackend) { self.inner = inner }
+
+    private func loseOnce(_ what: String) -> Bool {
+        if lost.contains(what) { return false }
+        lost.append(what)
+        return true
+    }
+
+    func agent(for vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> RunnerAgent {
+        let a = try await inner.agent(for: vm, progress: progress)
+        agents += 1
+        if agents == 1, loseOnce("agent") { await a.client.close() }      // Zen ended right after
+        return a
+    }
+    func stage(file: URL, vm: String, keepDrives: Bool, progress: @escaping @Sendable (String) -> Void) async throws -> String {
+        // As the app's probe sees it: "agent connection closed: Zen mode ended".
+        if loseOnce("stage") { throw AgentError.disconnected("Zen mode ended") }
+        return try await inner.stage(file: file, vm: vm, keepDrives: keepDrives, progress: progress)
+    }
+    func showSettings(vm: String) async throws { try await inner.showSettings(vm: vm) }
+    func channel(vm: String, name: String, progress: @escaping @Sendable (String) -> Void) async throws -> GuestChannels.Channel {
+        if loseOnce("channel") {
+            throw RunnerBrokerError(.vm, "Windows did not make channel \(name) usable: agent connection closed: closed by the host", agentLost: true)
+        }
+        return try await inner.channel(vm: vm, name: name, progress: progress)
+    }
+    func plugGame(folder: URL, mountAt: String, vm: String, agent: RunnerAgent, deps: Bool,
+                  progress: @escaping @Sendable (String) -> Void) async throws -> GameDiskSession {
+        // Zen stops (the desktop window opens) as Windows mounts the disk.
+        if loseOnce("plug") { await agent.client.close() }
+        return try await inner.plugGame(folder: folder, mountAt: mountAt, vm: vm, agent: agent, deps: deps, progress: progress)
     }
     func unplugGame(_ session: GameDiskSession, vm: String, agent: RunnerAgent?) async -> GameDiskSession.Outcome {
         await inner.unplugGame(session, vm: vm, agent: agent)
@@ -279,6 +326,55 @@ struct FineWineRunnerContractTests {
     /// §2A.12: a slow boot prints the vm steps; FineWine's Cancel (SIGTERM)
     /// while the VM boots ends the runner at once (143, `terminated`), and
     /// the program is never started when the VM is up.
+    @Test func commandsSurviveTheAgentConnectionClosingBeforeTheProgramStarts() async throws {
+        guard let exe = runnerExecutable() else { Issue.record("runner not built"); return }
+        var losing: LosingBackend?
+        let rig = try await Rig(wrap: { d in let l = LosingBackend(inner: d); losing = l; return l })
+        defer { Task { await rig.close() } }
+        let p = rig.prefix.path(percentEncoded: false), r = rig.root.path(percentEncoded: false), d = rig.dir.path(percentEncoded: false)
+        let note = "seemless: the connection to the Windows agent was interrupted; reconnecting"
+
+        // launch: the agent it was given is already closed; a fresh one runs it.
+        let launch = try await runRunner(exe, ["launch", "--prefix", p, "--target", "Windows 11",
+            "--path", #"C:\Windows\System32\cmd.exe"#, "--arg", "/c", "--arg", "exit 7", "--root", r], cwd: rig.prefix)
+        #expect(launch.status == 7, "\(launch.stderr)")
+
+        // FineWine's Steam Play order: channel, run-file, channel, play.
+        let ch = try await runRunner(exe, ["channel", "--prefix", p, "--target", "Windows 11", "--name", "files", "--root", r], cwd: rig.prefix)
+        #expect(ch.status == 0, "\(ch.stderr)")
+        #expect(ch.stderr.contains(note), "\(ch.stderr)")
+        #expect(ch.stdout.contains(#""port":"app.seemless.chan.files""#), "\(ch.stdout)")
+
+        let rf = try await runRunner(exe, ["run-file", "--prefix", p, "--target", "Windows 11", "--file", "\(d)/fwsteam.exe", "--root", r],
+                                     cwd: rig.prefix)
+        #expect(rf.stderr.contains(note), "\(rf.stderr)")
+        #expect(rf.stderr.contains("seemless: started "), "\(rf.stderr)")
+        #expect(!rf.finalLine.hasPrefix("seemless: failed"), "\(rf.stderr)")
+
+        let result = rig.dir.appending(path: "r-lost-play.json").path(percentEncoded: false)
+        let play = try await runRunner(exe, ["play", "--prefix", p, "--target", "Windows 11", "--folder", "\(d)/Game",
+            "--mount-at", #"C:\Games\Test"#, "--path", #"{game}\Game.exe"#, "--cwd", "{game}", "--arg", "{{game}}",
+            "--result", result, "--root", r], cwd: rig.prefix)
+        #expect(play.status == 9, "\(play.stderr)")
+        #expect(play.stderr.contains(note), "\(play.stderr)")
+        #expect(play.stdout.contains("played"))
+        let res = (try? Data(contentsOf: URL(filePath: result))).flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
+        #expect(res?["status"]?.stringValue == "exited" && res?["writes"]?.stringValue == "none", "\(String(describing: res))")
+        let lost = await losing?.lost ?? []
+        #expect(Set(lost) == ["agent", "channel", "stage", "plug"], "\(lost)")
+    }
+
+    /// A step that keeps losing the connection fails with the last error.
+    @Test func agentLossIsRetriedOnlyForLostConnections() async throws {
+        #expect(RunnerAgentLoss.isLoss(AgentError.disconnected("Zen mode ended")))
+        #expect(RunnerAgentLoss.isLoss(AgentError.peerRestarted))
+        #expect(RunnerAgentLoss.isLoss(RunnerBrokerError(.vm, "x", agentLost: true)))
+        #expect(!RunnerAgentLoss.isLoss(RunnerBrokerError(.vm, "x")))
+        #expect(!RunnerAgentLoss.isLoss(AgentError.timeout("Launch")))
+        #expect(!RunnerAgentLoss.isLoss(AgentError.remote(.invalid, "no")))
+        #expect(RunnerAgentLoss.isLoss(GamePlayFailure(error: RunnerBrokerError(.vm, "m", agentLost: true), outcome: .init(writes: .none))))
+    }
+
     @Test func vmStepsAndCancelWhileTheVMStarts() async throws {
         guard let exe = runnerExecutable() else { Issue.record("runner not built"); return }
         let rig = try await Rig(agentDelay: .seconds(2))

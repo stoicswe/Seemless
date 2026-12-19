@@ -735,7 +735,10 @@ In the app (`app/Seemless/RunnerHost.swift`): the broker listens from
 launch (a socket only this user can reach); a runner that finds no app
 starts it with `--runner-broker` (no window brought forward). Zen stays
 open with no window while a runner launch runs in the VM, or after the
-runner started the VM. Quitting with FineWine programs running asks first
+runner started the VM, and while any runner request uses the VM (10 s
+more after the last). A runner step that loses Zen's agent connection
+before its program starts gets a fresh one and is tried again (spike
+§2.6, `RunnerAgentLoss`). Quitting with FineWine programs running asks first
 and ends them gracefully. Settings ▸ General ▸ FineWine ("Run FineWine
 programs in a VM", off by default) writes or removes FineWine's runtime
 file; at launch the app repoints a registration whose app copy is gone.

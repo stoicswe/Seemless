@@ -267,6 +267,32 @@ struct FineWineRegistrationTests {
         hold.vmStopped("w")
         #expect(hold == RunnerZenHold())
     }
+
+    /// Owner's Rainbow Six Siege Play (2026-12-19): Zen gave way between
+    /// FineWine's commands and closed the connection `play` was mounting on.
+    /// A request in flight holds Zen, whoever entered it, and so does the
+    /// gap to the next command (`linger`).
+    @Test func zenHoldsWhileARequestIsInFlightAndBrieflyAfter() {
+        var hold = RunnerZenHold()
+        let t0 = ContinuousClock.now
+        #expect(!hold.keepsZen("w", runnerProgramRunning: false, now: t0))    // the user's own Zen
+        #expect(hold.runnerUsing(["w"], now: t0).isEmpty)
+        #expect(hold.keepsZen("w", runnerProgramRunning: false, now: t0))
+        #expect(!hold.keepsZen("other", runnerProgramRunning: false, now: t0))
+        // The request ends (run-file's program exited): `play` comes next.
+        #expect(hold.runnerUsing([], now: t0 + .seconds(1)) == ["w"])
+        #expect(hold.keepsZen("w", runnerProgramRunning: false, now: t0 + .seconds(5)))
+        #expect(!hold.keepsZen("w", runnerProgramRunning: false, now: t0 + .seconds(1) + RunnerZenHold.linger))
+        // A new request clears the linger; ending it starts a new one.
+        hold.runnerUsing(["w"], now: t0 + .seconds(2))
+        #expect(hold.lingerUntil["w"] == nil)
+        hold.runnerUsing([], now: t0 + .seconds(3))
+        // The user taking over doesn't end a request's hold; a stopped VM does.
+        hold.userTookOver("w")
+        #expect(hold.keepsZen("w", runnerProgramRunning: false, now: t0 + .seconds(4)))
+        hold.vmStopped("w")
+        #expect(hold == RunnerZenHold())
+    }
 }
 
 /// §2A.12 `seemless: vm: …` lines: the transcripts FineWine's loading

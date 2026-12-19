@@ -309,7 +309,25 @@ S7 lands. Under A:
    closes then (Zen and it share the input connection). Zen the runner
    entered or whose VM it started stays on with no window: runner work
    never opens the desktop window by itself (`RunnerZenHold`, docs/05
-   "Mode transitions"; owner's first real Play, 2026-12-15).
+   "Mode transitions"; owner's first real Play, 2026-12-15). Any Zen also
+   holds while a runner request uses its VM and for 10 s after the last
+   one (`RunnerZenHold.linger`: the gap between FineWine's `channel`,
+   `run-file`, `channel`, `play`).
+   The agent connection is Zen's, so it closes whenever Zen ends (the user
+   shows the desktop window or leaves Zen, the agent restarts). Steps
+   before the program starts that start nothing in Windows are repeated on
+   a fresh connection, up to 3 tries (`RunnerAgentLoss`, owner's Rainbow
+   Six Siege Play, 2026-12-19: `run-file` failed with "agent connection
+   closed: Zen mode ended", then `play` with "Windows did not mount the
+   game disk …: agent connection closed: closed by the host"): staging a
+   `run-file` drive (a new drive per try), adding and preparing a channel,
+   plugging and mounting a game disk (unplugged again in between; the
+   guest replaces a mount point it left), and a connection lost before
+   `LaunchProcess`. Getting the fresh connection enters Zen again, which
+   closes a desktop window the user opened meanwhile. Not repeated: a lost
+   dependency install and `LaunchProcess` itself (either may have run).
+   The runner prints the note `seemless: the connection to the Windows
+   agent was interrupted; reconnecting` per retry.
 3. The broker sends `LaunchProcess` (§2.7) and replies to the runner with
    `Started{launch_id, pid}`. With per-app hosts on, the program's windows
    become their own Mac app named after its exe (D14). FineWine's shortcut

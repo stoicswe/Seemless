@@ -22,6 +22,9 @@ extension AppModel {
             await broker.onChange { [weak self] launches in
                 Task { @MainActor in self?.runnerLaunchesChanged(launches) }
             }
+            await broker.onUsingChange { [weak self] vms in
+                Task { @MainActor in self?.runnerUsingChanged(vms) }
+            }
             do { try await broker.start() } catch {
                 NSLog("Seemless runner: can't listen on %@: %@", path, String(describing: error))
             }
@@ -49,6 +52,22 @@ extension AppModel {
         for vm in before.subtracting(now) {
             zenBrokers[vm]?.recheckLastWindow()
             zenSessions[vm]?.recheckLastWindow()
+        }
+    }
+
+    /// Runner requests in flight hold Zen (`RunnerZenHold.runnerUsing`); a
+    /// VM's last one ending lets Zen give way after the linger, if it is
+    /// still empty then.
+    private func runnerUsingChanged(_ vms: Set<String>) {
+        let left = runnerZenHold.runnerUsing(vms)
+        guard !left.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: RunnerZenHold.linger + .milliseconds(200))
+            guard let self else { return }
+            for vm in left where !self.runnerKeepsZen(vm) {
+                self.zenBrokers[vm]?.recheckLastWindow()
+                self.zenSessions[vm]?.recheckLastWindow()
+            }
         }
     }
 

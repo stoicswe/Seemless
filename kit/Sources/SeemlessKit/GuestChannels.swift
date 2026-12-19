@@ -177,7 +177,8 @@ extension GuestChannels {
         do {
             _ = try await client.request(.prepareChannel(msg), timeout: timeout)
         } catch {
-            throw RunnerBrokerError(.vm, "Windows did not make channel \(name) usable: \(error)")
+            throw RunnerBrokerError(.vm, "Windows did not make channel \(name) usable: \(error)",
+                                    agentLost: RunnerAgentLoss.isLoss(error))
         }
     }
 }
