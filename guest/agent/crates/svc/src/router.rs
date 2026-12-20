@@ -169,21 +169,46 @@ pub enum GameDiskOp {
 /// Longest dependency installer command line.
 pub const MAX_DEPENDENCY_ARGS: usize = 4096;
 
-/// A dependency installer path: `C:\…\x.exe|.msi`, no `.`/`..`/empty
-/// components, no control or wildcard characters. Whether it is below a
-/// game disk mount is the service's check.
+/// A dependency installer path: `C:\…\x.exe|.msi|.bat|.cmd`, no `.`/`..`/empty
+/// components, no control or wildcard characters (and for a batch file
+/// no `%`, `!`, `^`, which cmd.exe expands even inside quotes). Whether it
+/// is below a game disk mount is the service's check.
 pub fn validate_dependency_path(path: &str) -> Result<(), String> {
     if path.encode_utf16().count() > 400 {
         return Err("installer path too long".into());
     }
     let lower = path.to_ascii_lowercase();
-    if !lower.starts_with("c:\\") || !(lower.ends_with(".exe") || lower.ends_with(".msi")) {
-        return Err("installer must be an .exe or .msi on C:".into());
+    let batch = is_batch(&lower);
+    if !lower.starts_with("c:\\") || !(lower.ends_with(".exe") || lower.ends_with(".msi") || batch) {
+        return Err("installer must be an .exe, .msi, .bat or .cmd on C:".into());
     }
     for c in lower[3..].split('\\') {
         if c.is_empty() || c == "." || c == ".." || c.chars().any(|ch| (ch as u32) < 0x20 || "<>:\"/|?*".contains(ch)) {
             return Err(format!("bad installer path component {c:?}"));
         }
+    }
+    if batch && lower.chars().any(|ch| matches!(ch, '%' | '!' | '^')) {
+        return Err("batch installer path may not contain %, ! or ^".into());
+    }
+    Ok(())
+}
+
+/// A batch-file installer (`.bat`, `.cmd`): run through `cmd.exe`.
+pub fn is_batch(lower_path: &str) -> bool {
+    lower_path.ends_with(".bat") || lower_path.ends_with(".cmd")
+}
+
+/// A dependency installer's command line: at most `MAX_DEPENDENCY_ARGS`
+/// bytes, no NUL; for a batch file none of cmd.exe's metacharacters (it
+/// would run them: refused rather than escaped, as `LaunchProcess` does).
+pub fn validate_dependency_command_line(path: &str, command_line: &str) -> Result<(), String> {
+    if command_line.len() > MAX_DEPENDENCY_ARGS || command_line.contains('\0') {
+        return Err("bad installer command line".into());
+    }
+    if is_batch(&path.to_ascii_lowercase())
+        && command_line.chars().any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '(' | ')' | '"' | '\n' | '\r'))
+    {
+        return Err("batch installer arguments may not contain cmd.exe metacharacters".into());
     }
     Ok(())
 }
@@ -684,10 +709,9 @@ impl Router {
             Body::MountGameDisk(m) => self.game_disk(env.seq, m.mount_at, |mount_at| GameDiskOp::Mount { serial: m.serial, mount_at }, out),
             Body::UnmountGameDisk(m) => self.game_disk(env.seq, m.mount_at, |mount_at| GameDiskOp::Unmount { serial: m.serial, mount_at }, out),
             Body::InstallDependency(d) => {
-                let bad = validate_dependency_path(&d.path).err().or_else(|| {
-                    (d.command_line.len() > MAX_DEPENDENCY_ARGS || d.command_line.contains('\0'))
-                        .then(|| "bad installer command line".to_string())
-                });
+                let bad = validate_dependency_path(&d.path)
+                    .and_then(|_| validate_dependency_command_line(&d.path, &d.command_line))
+                    .err();
                 if let Some(why) = bad {
                     self.reply_host(out, env.seq, Body::Error(ProtoError { code: error::Code::Invalid as i32, message: why }));
                 } else {
@@ -936,6 +960,7 @@ fn is_session_request(body: &Body) -> bool {
             | Body::LaunchProcess(_)
             | Body::TerminateProcess(_)
             | Body::ProcessInput(_)
+            | Body::AdoptProcess(_)
             | Body::ClipboardOffer(_)
             | Body::ClipboardRequest(_)
             | Body::ClipboardData(_)
@@ -1335,12 +1360,33 @@ mod tests {
     }
 
     #[test]
-    fn dependency_installers_are_exe_or_msi_on_c() {
+    fn dependency_installers_are_exe_msi_or_batch_on_c() {
         assert!(validate_dependency_path(r"C:\FineWine\steam\games\620\_CommonRedist\vcredist\2019\VC_redist.x64.exe").is_ok());
         assert!(validate_dependency_path(r"C:\G\x\dotNetFx40_Full_x86_x64.MSI").is_ok());
-        for bad in [r"C:\G\x\..\..\Windows\System32\cmd.exe", r"D:\x\a.exe", r"C:\G\x\a.bat", r"C:\G\.\a.exe", r"\\srv\s\a.exe", r"C:\G\a*.exe", r"C:\G\\a.exe"] {
+        // Rainbow Six Siege's Easy Anti-Cheat entry
+        assert!(validate_dependency_path(r"C:\FineWine\steam\games\359550\EasyAntiCheat\install.bat").is_ok());
+        assert!(validate_dependency_path(r"C:\G\x\setup.CMD").is_ok());
+        for bad in [
+            r"C:\G\x\..\..\Windows\System32\cmd.exe", r"D:\x\a.exe", r"C:\G\x\a.ps1", r"C:\G\.\a.exe", r"\\srv\s\a.exe",
+            r"C:\G\a*.exe", r"C:\G\\a.exe", r"C:\G\%TEMP%\a.bat", r"C:\G\a!b\a.cmd", r"C:\G\a^b.bat",
+        ] {
             assert!(validate_dependency_path(bad).is_err(), "{bad:?} accepted");
         }
+        // % in an .exe path is only a file name character
+        assert!(validate_dependency_path(r"C:\G\100%\a.exe").is_ok());
+    }
+
+    #[test]
+    fn batch_installer_arguments_have_no_cmd_metacharacters() {
+        let bat = r"C:\G\EasyAntiCheat\install.bat";
+        assert!(validate_dependency_command_line(bat, "").is_ok());
+        assert!(validate_dependency_command_line(bat, "/S verify-and-install prod-carnation").is_ok());
+        for bad in ["a & calc", "a|b", "> x", "%PATH%", "!x!", "^", "(a)", "\"q\"", "a\nb"] {
+            assert!(validate_dependency_command_line(bat, bad).is_err(), "{bad:?} accepted");
+        }
+        // an .exe gets its command line as is
+        assert!(validate_dependency_command_line(r"C:\G\setup.exe", "/q \"a b\" & x").is_ok());
+        assert!(validate_dependency_command_line(r"C:\G\setup.exe", &"a".repeat(MAX_DEPENDENCY_ARGS + 1)).is_err());
     }
 
     #[test]
@@ -1580,7 +1626,7 @@ mod tests {
 
     #[test]
     fn processes_pass_both_ways() {
-        use proto::v1::{LaunchProcess, ProcessExited, ProcessOutput, ProcessStarted, TerminateProcess};
+        use proto::v1::{AdoptProcess, LaunchProcess, ProcessExited, ProcessOutput, ProcessStarted, TerminateProcess};
         let mut r = with_session(&[capability::PROCESS]);
         let out = r.handle(Input::Host(env(3, 0, Body::Hello(host_hello()))));
         let caps: Vec<String> = to_host(&out).iter().filter_map(|e| if let Some(Body::Hello(h)) = &e.body { Some(h.capabilities.clone()) } else { None }).flatten().collect();
@@ -1588,6 +1634,7 @@ mod tests {
         for (seq, body, reply) in [
             (7, Body::LaunchProcess(LaunchProcess { launch_id: 1, ..Default::default() }), Body::ProcessStarted(ProcessStarted { launch_id: 1, pid: 9, ..Default::default() })),
             (8, Body::TerminateProcess(TerminateProcess { launch_id: 1, force: true, grace_ms: 0 }), Body::Ack(Ack {})),
+            (9, Body::AdoptProcess(AdoptProcess { launch_id: 1 }), Body::ProcessStarted(ProcessStarted { launch_id: 1, pid: 9, ..Default::default() })),
         ] {
             let out = r.handle(Input::Host(env(seq, 0, body.clone())));
             let fwd = to_session(&out)[0].clone();

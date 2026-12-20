@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use proto::v1::envelope::Body;
-use proto::v1::{error, launch_process, Error as ProtoError, LaunchProcess, ProcessExited, ProcessInput, ProcessOutput, ProcessStarted};
+use proto::v1::{error, launch_process, AdoptProcess, Error as ProtoError, LaunchProcess, ProcessExited, ProcessInput, ProcessOutput, ProcessStarted};
 
 /// Longest path, in UTF-16 units.
 pub const MAX_PATH_UNITS: usize = 1024;
@@ -42,6 +42,8 @@ pub const MAX_INPUT: usize = 4096;
 pub const MAX_INPUT_QUEUED: usize = 64 * 1024;
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(10);
 pub const MAX_GRACE: Duration = Duration::from_secs(60);
+/// Longest `hold_ms` (agent 0.0.31): a launch kept for another connection.
+pub const MAX_HOLD: Duration = Duration::from_secs(600);
 
 /// Extensions a path may name, and how each is started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +315,15 @@ struct Launch {
     input_closed: bool,
     /// Bytes dropped per stream (stdout, stderr) since its last chunk.
     gap: [u64; 2],
+    /// `hold_ms`: kept this long for `AdoptProcess` when its host goes.
+    hold: Duration,
+    /// Held (its host went, or its exit may not have reached it) until then.
+    held_until: Option<Instant>,
+    /// Not adopted in time: its job is being ended.
+    ending: bool,
+    /// Its exit, kept for an adopter.
+    exited: Option<ProcessExited>,
+    started: ProcessStarted,
 }
 
 /// The launches of the connected host.
@@ -336,22 +347,82 @@ impl Processes {
         self.launches.is_empty()
     }
 
+    /// Launches held for another connection (the loop must keep ticking).
+    pub fn holding(&self) -> bool {
+        self.launches.values().any(|l| l.held_until.is_some())
+    }
+
     /// The host changed: stop following every launch (the programs go on
     /// running in Windows; a launch id belongs to one host connection).
     /// Interactive launches are ended instead: a shell without its
-    /// terminal would wait on stdin forever.
-    pub fn detach_all(&mut self, spawner: &mut dyn Spawner) -> Vec<String> {
-        let mut all: Vec<(u64, bool)> = self.launches.drain().map(|(id, l)| (id, l.interactive)).collect();
-        all.sort();
+    /// terminal would wait on stdin forever. Launches with `hold_ms` are
+    /// held for `AdoptProcess` instead, and ended if nobody adopts them
+    /// in time ([`Processes::tick`]).
+    pub fn detach_all(&mut self, spawner: &mut dyn Spawner, now: Instant) -> Vec<String> {
+        let mut ids: Vec<u64> = self.launches.keys().copied().collect();
+        ids.sort();
         let mut log = Vec::new();
-        for (id, interactive) in all {
-            if interactive {
+        for id in ids {
+            let Some(l) = self.launches.get_mut(&id) else { continue };
+            if l.interactive {
+                self.launches.remove(&id);
                 let r = spawner.terminate(id, true, Duration::ZERO);
                 spawner.detach(id);
                 log.push(format!("launch {id}: host gone, interactive program ended{}", r.err().map(|e| format!(" (failed: {e})")).unwrap_or_default()));
+            } else if l.hold > Duration::ZERO {
+                if l.held_until.is_none() {
+                    l.held_until = Some(now + l.hold);
+                    log.push(format!("launch {id}: host gone, held {} s for another connection", l.hold.as_secs()));
+                }
             } else {
+                self.launches.remove(&id);
                 spawner.detach(id);
                 log.push(format!("launch {id}: host gone, detached (the program keeps running)"));
+            }
+        }
+        log
+    }
+
+    /// `AdoptProcess` (agent 0.0.31): the reply, then the held exit if the
+    /// launch ended while held.
+    pub fn adopt(&mut self, req: &AdoptProcess) -> (Reply, Option<Body>) {
+        let id = req.launch_id;
+        let refuse = |m: String| (Reply { body: Refusal::invalid(m).body(), log: Vec::new() }, None);
+        let Some(l) = self.launches.get_mut(&id) else { return refuse(format!("no launch {id}")) };
+        if l.held_until.is_none() {
+            return refuse(format!("launch {id} is followed by this connection already"));
+        }
+        if l.ending && l.exited.is_none() {
+            return refuse(format!("launch {id} was not adopted in time and is being ended"));
+        }
+        l.held_until = None;
+        let started = l.started.clone();
+        let exited = l.exited.take();
+        if exited.is_some() {
+            self.launches.remove(&id);
+        }
+        let line = format!("launch {id}: adopted{}", if exited.is_some() { " (had exited)" } else { "" });
+        (Reply { body: Body::ProcessStarted(started), log: vec![line] }, exited.map(Body::ProcessExited))
+    }
+
+    /// Time passed: held launches nobody adopted in time are ended (their
+    /// exit is then dropped); kept exits are forgotten.
+    pub fn tick(&mut self, now: Instant, spawner: &mut dyn Spawner) -> Vec<String> {
+        let mut ids: Vec<u64> = self.launches.iter().filter(|(_, l)| l.held_until.is_some_and(|t| t <= now)).map(|(id, _)| *id).collect();
+        ids.sort();
+        let mut log = Vec::new();
+        for id in ids {
+            let Some(l) = self.launches.get_mut(&id) else { continue };
+            if l.exited.is_some() {
+                self.launches.remove(&id);
+            } else if !l.ending {
+                l.ending = true;
+                let r = spawner.terminate(id, false, DEFAULT_GRACE);
+                log.push(format!(
+                    "launch {id}: not adopted within {} s, ending its programs{}",
+                    l.hold.as_secs(),
+                    r.err().map(|e| format!(" (failed: {e})")).unwrap_or_default()
+                ));
             }
         }
         log
@@ -394,15 +465,27 @@ impl Processes {
                 Err(r) => Reply { log: vec![format!("launch {}: failed: {}", req.launch_id, r.message)], body: r.body() },
                 Ok(s) => {
                     let interactive = plan.interactive;
+                    let hold = if interactive { Duration::ZERO } else { Duration::from_millis(u64::from(req.hold_ms)).min(MAX_HOLD) };
+                    let exe = s.exe.to_lowercase();
+                    let started = ProcessStarted { launch_id: req.launch_id, pid: s.pid, exe: exe.clone(), capturing: s.capturing };
                     self.launches.insert(
                         req.launch_id,
-                        Launch { sent: 0, dropped: 0, window_start: now, window_bytes: 0, interactive, input_closed: false, gap: [0, 0] },
+                        Launch {
+                            sent: 0,
+                            dropped: 0,
+                            window_start: now,
+                            window_bytes: 0,
+                            interactive,
+                            input_closed: false,
+                            gap: [0, 0],
+                            hold,
+                            held_until: None,
+                            ending: false,
+                            exited: None,
+                            started: started.clone(),
+                        },
                     );
-                    let exe = s.exe.to_lowercase();
-                    Reply {
-                        log: vec![format!("launch {}: pid {} {} ({})", req.launch_id, s.pid, exe, s.how)],
-                        body: Body::ProcessStarted(ProcessStarted { launch_id: req.launch_id, pid: s.pid, exe, capturing: s.capturing }),
-                    }
+                    Reply { log: vec![format!("launch {}: pid {} {} ({})", req.launch_id, s.pid, exe, s.how)], body: Body::ProcessStarted(started) }
                 }
             },
         }
@@ -415,7 +498,7 @@ impl Processes {
         if self.launches.contains_key(&req.launch_id) {
             return Err(Refusal::invalid("launch_id in use"));
         }
-        if self.launches.len() >= MAX_LAUNCHES {
+        if self.launches.values().filter(|l| l.exited.is_none()).count() >= MAX_LAUNCHES {
             return Err(Refusal { code: error::Code::Busy, message: format!("{MAX_LAUNCHES} launches running") });
         }
         validate_args(&req.args)?;
@@ -487,6 +570,10 @@ impl Processes {
             Event::Log(l) => (Vec::new(), vec![l]),
             Event::Output { launch_id, stderr, data } => {
                 let Some(l) = self.launches.get_mut(&launch_id) else { return (Vec::new(), Vec::new()) };
+                // Held: nobody to send it to.
+                if l.held_until.is_some() {
+                    return (Vec::new(), Vec::new());
+                }
                 if now.duration_since(l.window_start) >= Duration::from_secs(1) {
                     l.window_start = now;
                     l.window_bytes = 0;
@@ -514,11 +601,22 @@ impl Processes {
                 (bodies, log)
             }
             Event::Exited { launch_id, exit_code, terminated, forced } => {
-                let Some(l) = self.launches.remove(&launch_id) else { return (Vec::new(), Vec::new()) };
-                (
-                    vec![Body::ProcessExited(ProcessExited { launch_id, exit_code, terminated, output_dropped: l.dropped, forced })],
-                    vec![format!("launch {launch_id}: exit 0x{exit_code:08X}{}", if forced { " (terminated, forced)" } else if terminated { " (terminated)" } else { "" })],
-                )
+                let Some(l) = self.launches.get_mut(&launch_id) else { return (Vec::new(), Vec::new()) };
+                let exited = ProcessExited { launch_id, exit_code, terminated, output_dropped: l.dropped, forced };
+                let line = format!("launch {launch_id}: exit 0x{exit_code:08X}{}", if forced { " (terminated, forced)" } else if terminated { " (terminated)" } else { "" });
+                if l.hold.is_zero() || l.ending {
+                    self.launches.remove(&launch_id);
+                    return (vec![Body::ProcessExited(exited)], vec![line]);
+                }
+                if l.held_until.is_some() {
+                    l.exited = Some(exited);
+                    return (Vec::new(), vec![format!("{line}, kept for an adopter")]);
+                }
+                // Sent; also kept a while, in case its host is already gone
+                // (the service tells nobody) and another adopts it.
+                l.exited = Some(exited.clone());
+                l.held_until = Some(now + l.hold);
+                (vec![Body::ProcessExited(exited)], vec![line])
             }
         }
     }
@@ -897,7 +995,7 @@ mod tests {
         let mut p = Processes::default();
         p.launch(&interactive(1), |_| None, &mut s, now);
         p.launch(&by_path(2, r"C:\x.exe", &[]), |_| None, &mut s, now);
-        let log = p.detach_all(&mut s);
+        let log = p.detach_all(&mut s, now);
         assert_eq!(s.terminated, vec![(1, true, Duration::ZERO)]);
         assert!(log[0].contains("interactive program ended"));
         s.detached.sort();
@@ -916,10 +1014,120 @@ mod tests {
         assert!(matches!(p.terminate(1, false, 999_999, &mut s).body, Body::Ack(_)));
         assert_eq!(s.terminated, vec![(1, false, DEFAULT_GRACE), (2, true, DEFAULT_GRACE), (1, false, MAX_GRACE)]);
         assert_eq!(code(&p.terminate(9, true, 0, &mut s).body), Some(error::Code::Invalid));
-        let log = p.detach_all(&mut s);
+        let log = p.detach_all(&mut s, now);
         assert_eq!(log.len(), 2);
         s.detached.sort();
         assert_eq!(s.detached, vec![1, 2]);
         assert!(p.is_empty());
+    }
+
+    fn held(id: u64, secs: u32) -> LaunchProcess {
+        LaunchProcess { hold_ms: secs * 1000, ..by_path(id, r"C:\Games\x.exe", &[]) }
+    }
+
+    fn adopt(p: &mut Processes, id: u64) -> (Body, Option<Body>) {
+        let (r, then) = p.adopt(&AdoptProcess { launch_id: id });
+        (r.body, then)
+    }
+
+    #[test]
+    fn held_launch_is_adopted_by_the_next_connection() {
+        let now = Instant::now();
+        let mut s = FakeSpawner::default();
+        let mut p = Processes::default();
+        p.launch(&held(7, 120), |_| None, &mut s, now);
+        p.launch(&by_path(8, r"C:\x.exe", &[]), |_| None, &mut s, now);
+        // Followed by this connection: nothing to adopt.
+        assert_eq!(code(&adopt(&mut p, 7).0), Some(error::Code::Invalid));
+        let log = p.detach_all(&mut s, now);
+        assert!(log.iter().any(|l| l.contains("launch 7: host gone, held 120 s")), "{log:?}");
+        assert_eq!(s.detached, vec![8]);
+        assert!(p.holding());
+        // Output while held goes nowhere; the id stays in use.
+        let (b, _) = p.event(Event::Output { launch_id: 7, stderr: false, data: b"x".to_vec() }, now);
+        assert!(b.is_empty());
+        assert_eq!(code(&p.launch(&by_path(7, r"C:\x.exe", &[]), |_| None, &mut s, now).body), Some(error::Code::Invalid));
+        let (body, then) = adopt(&mut p, 7);
+        let Body::ProcessStarted(st) = body else { panic!("{body:?}") };
+        assert_eq!((st.launch_id, st.pid, st.exe.as_str()), (7, 4242, r"c:\games\x.exe"));
+        assert!(then.is_none());
+        assert!(!p.holding());
+        // Followed again: output and exit reach the host.
+        let (b, _) = p.event(Event::Output { launch_id: 7, stderr: false, data: b"y".to_vec() }, now);
+        assert_eq!(b.len(), 1);
+        let (b, _) = p.event(Event::Exited { launch_id: 7, exit_code: 3, terminated: false, forced: false }, now);
+        assert!(matches!(&b[0], Body::ProcessExited(x) if x.exit_code == 3));
+        assert!(s.terminated.is_empty());
+    }
+
+    #[test]
+    fn exit_while_held_is_kept_for_the_adopter() {
+        let now = Instant::now();
+        let mut s = FakeSpawner::default();
+        let mut p = Processes::default();
+        p.launch(&held(7, 120), |_| None, &mut s, now);
+        p.detach_all(&mut s, now);
+        let (b, log) = p.event(Event::Exited { launch_id: 7, exit_code: 42, terminated: false, forced: false }, now);
+        assert!(b.is_empty());
+        assert!(log[0].contains("kept for an adopter"));
+        let (body, then) = adopt(&mut p, 7);
+        assert!(matches!(body, Body::ProcessStarted(_)));
+        assert!(matches!(then, Some(Body::ProcessExited(x)) if x.exit_code == 42 && x.launch_id == 7));
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn exit_sent_to_a_gone_host_can_still_be_adopted() {
+        // The service says nothing when a host goes: the exit was sent into
+        // the void; the next connection adopts it and gets it.
+        let now = Instant::now();
+        let mut s = FakeSpawner::default();
+        let mut p = Processes::default();
+        p.launch(&held(7, 120), |_| None, &mut s, now);
+        let (b, _) = p.event(Event::Exited { launch_id: 7, exit_code: 5, terminated: false, forced: false }, now);
+        assert_eq!(b.len(), 1);
+        p.detach_all(&mut s, now + Duration::from_secs(1));
+        let (_, then) = adopt(&mut p, 7);
+        assert!(matches!(then, Some(Body::ProcessExited(x)) if x.exit_code == 5));
+        // Not adopted: forgotten after the hold, nothing ended.
+        p.launch(&held(9, 120), |_| None, &mut s, now);
+        p.event(Event::Exited { launch_id: 9, exit_code: 0, terminated: false, forced: false }, now);
+        assert!(p.tick(now + Duration::from_secs(121), &mut s).is_empty());
+        assert!(p.is_empty());
+        assert!(s.terminated.is_empty());
+    }
+
+    #[test]
+    fn held_launch_nobody_adopts_is_ended() {
+        let now = Instant::now();
+        let mut s = FakeSpawner::default();
+        let mut p = Processes::default();
+        p.launch(&held(7, 120), |_| None, &mut s, now);
+        p.detach_all(&mut s, now);
+        // A second host change does not restart the clock.
+        p.detach_all(&mut s, now + Duration::from_secs(60));
+        assert!(p.tick(now + Duration::from_secs(119), &mut s).is_empty());
+        let log = p.tick(now + Duration::from_secs(120), &mut s);
+        assert!(log[0].contains("not adopted within 120 s"), "{log:?}");
+        assert_eq!(s.terminated, vec![(7, false, DEFAULT_GRACE)]);
+        // Once: later ticks don't ask again; adopting it now is refused.
+        assert!(p.tick(now + Duration::from_secs(125), &mut s).is_empty());
+        assert_eq!(code(&adopt(&mut p, 7).0), Some(error::Code::Invalid));
+        let (_, log) = p.event(Event::Exited { launch_id: 7, exit_code: 1, terminated: true, forced: false }, now + Duration::from_secs(126));
+        assert!(!log[0].contains("kept"));
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn hold_is_capped_and_ignored_for_interactive_launches() {
+        let now = Instant::now();
+        let mut s = FakeSpawner::default();
+        let mut p = Processes::default();
+        p.launch(&held(7, 100_000), |_| None, &mut s, now);
+        p.launch(&LaunchProcess { hold_ms: 60_000, ..interactive(8) }, |_| None, &mut s, now);
+        let log = p.detach_all(&mut s, now);
+        assert!(log.iter().any(|l| l.contains("held 600 s")), "{log:?}");
+        assert!(log.iter().any(|l| l.contains("launch 8: host gone, interactive program ended")), "{log:?}");
+        assert_eq!(code(&adopt(&mut p, 8).0), Some(error::Code::Invalid));
     }
 }

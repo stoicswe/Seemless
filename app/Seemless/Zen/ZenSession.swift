@@ -67,6 +67,10 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// desktop window can take `input.sock` over.
     private(set) var closed: Task<Void, Never>?
     private var stopped = false
+    /// Mac keys to guest keys (docs/07 "Keyboard"), as in the desktop window.
+    private var translator = KeyboardTranslator()
+    /// AppKit delivers no key-up to the window while Command is held.
+    private var keyUpMonitor: Any?
     /// Last hover hit test per window: the guest point it was taken at and
     /// the answer. A mouse-down uses it synchronously (docs/05, host-driven move).
     private var lastHit: [UInt64: (point: CGPoint, area: ZenHitArea)] = [:]
@@ -124,6 +128,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// Windows apps draw themselves inactive (docs/05 "Input model" 4).
     private func focusLeftZen() {
         guard !stopped else { return }
+        translator.reset()
         sendInput.yield(.releaseAll)
         sendInput.yield(.deactivate)
     }
@@ -197,6 +202,11 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         /// auto: the built-in display, docs/05 "Monitor resolution").
         var resolution = DisplayResolution.auto
         var scaling = DisplayScaling.standard
+        /// The VM's keyboard (`DisplayPreferences.keyboard`, `.windowsKey`;
+        /// docs/07 "Keyboard"): Mac style by default, ⌘ shortcuts as Ctrl,
+        /// and a lone ⌘ tap sends nothing.
+        var keyboard = KeyboardStyle.mac
+        var windowsKey = false
     }
     /// What the session asks the agent for.
     nonisolated static let capabilities = [AgentHandshake.Capability.core, AgentHandshake.Capability.windows,
@@ -257,6 +267,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
                  renderer: ZenRenderer, geometry: ZenGeometry, options: Options) {
         self.vm = vm
         self.options = options
+        translator = KeyboardTranslator(style: options.keyboard, windowsKey: options.windowsKey)
         self.focusOnFirstWindow = options.activateOnFirstWindow
         self.display = display
         self.agent = agent
@@ -398,6 +409,18 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.focusLeftZen() }
         })
+        // AppKit does not deliver key-ups to the window while Command is
+        // held; catch them here so ⌘ shortcuts release in the guest.
+        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] e in
+            let code = e.keyCode, physical = e.modifierFlags.contains(.command) && e.admittedForGuest
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard let self, physical, !self.stopped, let w = NSApp.keyWindow as? ZenWindow,
+                      self.windows[w.guestID] === w, w.firstResponder is ZenCropView else { return false }
+                self.key(code: code, down: false)
+                return true
+            }
+            return handled ? nil : e
+        }
     }
 
     /// How long the input queue waits for `Activate`/`Deactivate`. The agent
@@ -1215,6 +1238,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
         if ZenDiagnostics.stats { logStats() }
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
+        if let m = keyUpMonitor { NSEvent.removeMonitor(m); keyUpMonitor = nil }
         for t in pendingMoves.values { t.cancel() }
         for t in hoverRetry.values { t.cancel() }
         pendingMoves.removeAll()
@@ -1392,25 +1416,46 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
     /// is the guest's foreground window (Windows may have moved it, or the
     /// activation on becoming key may have failed), and is dropped with its
     /// key-up if Windows refuses, so typing never lands in another program.
+    /// Keys go through the VM's keyboard translator (Mac style: ⌘V is
+    /// Ctrl-V, docs/07 "Keyboard"); the gate keys on the Mac key.
     func key(code: UInt16, down: Bool) {
         guard let q = GuestKeyMap.qcode(forKeyCode: Int(code)), !stopped else { return }
-        let events: [GuestInputEvent] = [.key(qcode: q, down: down)]
         let name = "key:" + q
-        if !down { sendInput.yield(.release(button: name, events: events)); return }
+        if !down {
+            let events = translator.keyUp(keyCode: Int(code))
+            if !events.isEmpty { sendInput.yield(.release(button: name, events: events)) }
+            return
+        }
         guard !inputHeld else { return }
+        let events = translator.keyDown(keyCode: Int(code))
+        guard !events.isEmpty else { return }
         guard let id = ((NSApp.keyWindow as? ZenWindow) ?? lastPressed)?.guestID, windows[id] != nil else { enqueue(events); return }
         sendInput.yield(.press(id, button: name, events: events))
     }
 
     func modifiers(code: UInt16, flags: NSEvent.ModifierFlags) {
         guard !inputHeld else { return }
-        enqueue(GuestKeyMap.modifierEvents(keyCode: Int(code), flags: flags.rawValue))
+        enqueue(translator.flagsChanged(keyCode: Int(code), flags: flags.rawValue))
+    }
+
+    /// ⌘ shortcuts: macOS's own (⌘Q, ⌘H, ⌘M, ⌘`, ⌃⌘F, …) and ⌘W (close
+    /// the window) stay with the menus; with the Mac keyboard the rest go
+    /// to Windows as Ctrl shortcuts. With the PC keyboard ⌘ is the Windows key and the
+    /// shortcut goes to Windows as it is.
+    func keyEquivalent(_ e: NSEvent) -> Bool {
+        if KeyboardTranslator.isReservedForMacInZen(keyCode: Int(e.keyCode), flags: e.modifierFlags.rawValue) {
+            translator.noteReservedShortcut()
+            return false
+        }
+        if !e.isARepeat { key(code: e.keyCode, down: true) }
+        return true
     }
 
     /// Keys held in the guest are released when the Mac focus leaves Zen
     /// (another app, another window), so no modifier sticks (docs/05).
     func lostFocus() {
         guard !stopped else { return }
+        translator.reset()
         sendInput.yield(.releaseAll)
     }
 

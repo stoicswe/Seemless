@@ -242,14 +242,19 @@ public struct AppHostLaunch: Codable, Sendable, Equatable {
     public var minimizeTest: Double?
     /// Zen bench sample folder (the main app's `--zen-bench-out`).
     public var zenBenchOut: String?
+    /// The VM's keyboard settings (`DisplayPreferences.keyboard`, `.windowsKey`);
+    /// missing: Mac style, no Windows key.
+    public var keyboard: KeyboardStyle?
+    public var windowsKey: Bool?
 
     public init(vm: String, appKey: String, runDirectory: String, agentSocket: String, qmpSocket: String,
                 pointsPerPixel: Double, activate: Bool, parentPID: Int32, zenStats: Bool = false, minimizeTest: Double? = nil,
-                zenBenchOut: String? = nil) {
+                zenBenchOut: String? = nil, keyboard: KeyboardStyle? = nil, windowsKey: Bool? = nil) {
         self.vm = vm; self.appKey = appKey; self.runDirectory = runDirectory
         self.agentSocket = agentSocket; self.qmpSocket = qmpSocket
         self.pointsPerPixel = pointsPerPixel; self.activate = activate; self.parentPID = parentPID
         self.zenStats = zenStats; self.minimizeTest = minimizeTest; self.zenBenchOut = zenBenchOut
+        self.keyboard = keyboard; self.windowsKey = windowsKey
     }
 
     public var arguments: [String] {

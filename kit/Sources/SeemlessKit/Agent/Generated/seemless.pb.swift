@@ -1035,6 +1035,16 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     set {_uniqueStorage()._body = .processInput(newValue)}
   }
 
+  /// Launches that outlive their host connection (process.v1, agent
+  /// 0.0.31; docs/06 "Session agent: processes"): 153.
+  public var adoptProcess: Seemless_V1_AdoptProcess {
+    get {
+      if case .adoptProcess(let v)? = _storage._body {return v}
+      return Seemless_V1_AdoptProcess()
+    }
+    set {_uniqueStorage()._body = .adoptProcess(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Body: Equatable, Sendable {
@@ -1123,6 +1133,9 @@ public nonisolated struct Seemless_V1_Envelope: @unchecked Sendable {
     case watchEvents(Seemless_V1_WatchEvents)
     case guestEvents(Seemless_V1_GuestEvents)
     case processInput(Seemless_V1_ProcessInput)
+    /// Launches that outlive their host connection (process.v1, agent
+    /// 0.0.31; docs/06 "Session agent: processes"): 153.
+    case adoptProcess(Seemless_V1_AdoptProcess)
 
   }
 
@@ -2784,6 +2797,15 @@ public nonisolated struct Seemless_V1_LaunchProcess: Sendable {
   /// otherwise), at most 4 at once (BUSY). Ended (forced) when the host goes.
   public var interactive: Bool = false
 
+  /// Agent 0.0.31: when the host connection that started it goes (a new
+  /// host's Hello), the launch is held for another connection to take over
+  /// with AdoptProcess, for this many ms (at most 600000); not adopted by
+  /// then, its job is ended (graceful, 10 s). An exit meanwhile is kept for
+  /// the adopter. 0: detached as before (the program runs on, unfollowed).
+  /// Ignored for interactive launches. Launch ids of held launches stay in
+  /// use, so a host picks ids unique across its connections.
+  public var holdMs: UInt32 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Target: Equatable, Sendable {
@@ -2831,6 +2853,23 @@ public nonisolated struct Seemless_V1_LaunchProcess: Sendable {
     ]
 
   }
+
+  public init() {}
+}
+
+/// Request (agent 0.0.31): follow a held launch (LaunchProcess.hold_ms) on
+/// this connection, under the id it was started with. Reply ProcessStarted
+/// (as for the launch; output while it was held is dropped), then its events as for a launch of this connection; one that ended
+/// while held gets its ProcessExited right after the reply. Error INVALID:
+/// no such launch, or not held (followed by this connection already).
+public nonisolated struct Seemless_V1_AdoptProcess: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var launchID: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 }
@@ -3005,9 +3044,10 @@ public nonisolated struct Seemless_V1_UnmountGameDisk: Sendable {
 
 /// Host → service: run one of a mounted game's dependency installers (Steam's
 /// installscript.vdf "Run Process", e.g. _CommonRedist\vcredist) as SYSTEM,
-/// hidden, and wait (bounded, 20 min). `path` must be an .exe or .msi below a
-/// game disk mount folder the service recorded; `command_line` is passed to
-/// it as is (an .msi runs as `msiexec /i "<path>" <command_line>`). Reply:
+/// hidden, and wait (bounded, 20 min). `path` must be an .exe, .msi, .bat or
+/// .cmd below a game disk mount folder the service recorded; `command_line` is
+/// passed to it as is (an .msi runs as `msiexec /i "<path>" <command_line>`, a
+/// batch file through cmd.exe, with cmd's metacharacters refused). Reply:
 /// DependencyResult, or Error (INVALID for a refused path, INTERNAL when it
 /// couldn't start or timed out).
 public nonisolated struct Seemless_V1_InstallDependency: Sendable {
@@ -3313,7 +3353,7 @@ nonisolated extension Seemless_V1_EventLevel: SwiftProtobuf._ProtoNameProviding 
 
 nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Envelope"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}reply_to\0\u{2}\u{8}hello\0\u{1}ping\0\u{1}pong\0\u{1}error\0\u{1}ack\0\u{4}\u{6}session_state\0\u{3}set_host_info\0\u{3}time_sync\0\u{1}shutdown\0\u{3}get_guest_info\0\u{3}guest_info\0\u{3}update_tools\0\u{4}\u{e}window_snapshot\0\u{3}window_added\0\u{3}window_updated\0\u{3}window_removed\0\u{3}atlas_frame\0\u{3}foreground_changed\0\u{3}pointer_focus\0\u{1}activate\0\u{1}activated\0\u{1}deactivate\0\u{3}set_window_rect\0\u{3}window_command\0\u{3}hit_test\0\u{3}hit_test_result\0\u{3}cursor_state\0\u{3}fullscreen_state\0\u{3}cursor_shape\0\u{3}set_atlas\0\u{3}set_pointer_hidden\0\u{4}\u{c}list_apps\0\u{3}app_list\0\u{3}apps_changed\0\u{3}get_icon\0\u{3}bulk_offer\0\u{1}launch\0\u{3}open_on_host\0\u{1}notification\0\u{3}tray_items\0\u{3}tray_invoke\0\u{3}run_command\0\u{3}run_command_result\0\u{3}icon_image\0\u{4}\u{12}clipboard_offer\0\u{3}clipboard_request\0\u{3}drag_enter\0\u{3}drag_move\0\u{3}drag_leave\0\u{1}drop\0\u{3}drag_start\0\u{3}clipboard_data\0\u{4}\u{d}watch_notifications\0\u{3}notification_list\0\u{3}notification_removed\0\u{3}activate_notification\0\u{3}dismiss_notification\0\u{4}\u{10}launch_process\0\u{3}process_started\0\u{3}process_output\0\u{3}process_exited\0\u{3}terminate_process\0\u{3}prepare_channel\0\u{3}mount_game_disk\0\u{3}unmount_game_disk\0\u{3}install_dependency\0\u{3}dependency_result\0\u{3}watch_events\0\u{3}guest_events\0\u{3}process_input\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}reply_to\0\u{2}\u{8}hello\0\u{1}ping\0\u{1}pong\0\u{1}error\0\u{1}ack\0\u{4}\u{6}session_state\0\u{3}set_host_info\0\u{3}time_sync\0\u{1}shutdown\0\u{3}get_guest_info\0\u{3}guest_info\0\u{3}update_tools\0\u{4}\u{e}window_snapshot\0\u{3}window_added\0\u{3}window_updated\0\u{3}window_removed\0\u{3}atlas_frame\0\u{3}foreground_changed\0\u{3}pointer_focus\0\u{1}activate\0\u{1}activated\0\u{1}deactivate\0\u{3}set_window_rect\0\u{3}window_command\0\u{3}hit_test\0\u{3}hit_test_result\0\u{3}cursor_state\0\u{3}fullscreen_state\0\u{3}cursor_shape\0\u{3}set_atlas\0\u{3}set_pointer_hidden\0\u{4}\u{c}list_apps\0\u{3}app_list\0\u{3}apps_changed\0\u{3}get_icon\0\u{3}bulk_offer\0\u{1}launch\0\u{3}open_on_host\0\u{1}notification\0\u{3}tray_items\0\u{3}tray_invoke\0\u{3}run_command\0\u{3}run_command_result\0\u{3}icon_image\0\u{4}\u{12}clipboard_offer\0\u{3}clipboard_request\0\u{3}drag_enter\0\u{3}drag_move\0\u{3}drag_leave\0\u{1}drop\0\u{3}drag_start\0\u{3}clipboard_data\0\u{4}\u{d}watch_notifications\0\u{3}notification_list\0\u{3}notification_removed\0\u{3}activate_notification\0\u{3}dismiss_notification\0\u{4}\u{10}launch_process\0\u{3}process_started\0\u{3}process_output\0\u{3}process_exited\0\u{3}terminate_process\0\u{3}prepare_channel\0\u{3}mount_game_disk\0\u{3}unmount_game_disk\0\u{3}install_dependency\0\u{3}dependency_result\0\u{3}watch_events\0\u{3}guest_events\0\u{3}process_input\0\u{3}adopt_process\0")
 
   fileprivate class _StorageClass {
     var _seq: UInt64 = 0
@@ -4262,6 +4302,19 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
             _storage._body = .processInput(v)
           }
         }()
+        case 153: try {
+          var v: Seemless_V1_AdoptProcess?
+          var hadOneofValue = false
+          if let current = _storage._body {
+            hadOneofValue = true
+            if case .adoptProcess(let m) = current {v = m}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._body = .adoptProcess(v)
+          }
+        }()
         default: break
         }
       }
@@ -4560,6 +4613,10 @@ nonisolated extension Seemless_V1_Envelope: SwiftProtobuf.Message, SwiftProtobuf
       case .processInput?: try {
         guard case .processInput(let v)? = _storage._body else { preconditionFailure() }
         try visitor.visitSingularMessageField(value: v, fieldNumber: 152)
+      }()
+      case .adoptProcess?: try {
+        guard case .adoptProcess(let v)? = _storage._body else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 153)
       }()
       case nil: break
       }
@@ -6898,7 +6955,7 @@ nonisolated extension Seemless_V1_RunCommandResult: SwiftProtobuf.Message, Swift
 
 nonisolated extension Seemless_V1_LaunchProcess: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".LaunchProcess"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}launch_id\0\u{3}app_key\0\u{1}path\0\u{1}args\0\u{3}working_dir\0\u{1}wait\0\u{3}capture_output\0\u{1}interactive\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}launch_id\0\u{3}app_key\0\u{1}path\0\u{1}args\0\u{3}working_dir\0\u{1}wait\0\u{3}capture_output\0\u{1}interactive\0\u{3}hold_ms\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -6928,6 +6985,7 @@ nonisolated extension Seemless_V1_LaunchProcess: SwiftProtobuf.Message, SwiftPro
       case 6: try { try decoder.decodeSingularEnumField(value: &self.wait) }()
       case 7: try { try decoder.decodeSingularBoolField(value: &self.captureOutput) }()
       case 8: try { try decoder.decodeSingularBoolField(value: &self.interactive) }()
+      case 9: try { try decoder.decodeSingularUInt32Field(value: &self.holdMs) }()
       default: break
       }
     }
@@ -6967,6 +7025,9 @@ nonisolated extension Seemless_V1_LaunchProcess: SwiftProtobuf.Message, SwiftPro
     if self.interactive != false {
       try visitor.visitSingularBoolField(value: self.interactive, fieldNumber: 8)
     }
+    if self.holdMs != 0 {
+      try visitor.visitSingularUInt32Field(value: self.holdMs, fieldNumber: 9)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -6978,6 +7039,7 @@ nonisolated extension Seemless_V1_LaunchProcess: SwiftProtobuf.Message, SwiftPro
     if lhs.wait != rhs.wait {return false}
     if lhs.captureOutput != rhs.captureOutput {return false}
     if lhs.interactive != rhs.interactive {return false}
+    if lhs.holdMs != rhs.holdMs {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -6985,6 +7047,36 @@ nonisolated extension Seemless_V1_LaunchProcess: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension Seemless_V1_LaunchProcess.Wait: SwiftProtobuf._ProtoNameProviding {
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0WAIT_TREE\0\u{1}WAIT_PROCESS\0")
+}
+
+nonisolated extension Seemless_V1_AdoptProcess: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".AdoptProcess"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}launch_id\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.launchID) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.launchID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.launchID, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Seemless_V1_AdoptProcess, rhs: Seemless_V1_AdoptProcess) -> Bool {
+    if lhs.launchID != rhs.launchID {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
 }
 
 nonisolated extension Seemless_V1_ProcessStarted: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {

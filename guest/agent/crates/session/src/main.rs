@@ -152,7 +152,8 @@ fn main() {
         // since a missed event must not leave the host out of date.
         let timeout = match (core.tracking_windows(), next_refresh) {
             // A blanked pointer must come back when its lease runs out.
-            (false, _) if core.pointer_hidden() => Some(POLL),
+            // ...and held launches be ended when nobody adopts them.
+            (false, _) if core.pointer_hidden() || core.holding_launches() => Some(POLL),
             (false, _) => None,
             (true, Some(t)) => Some(t.saturating_duration_since(Instant::now())),
             (true, None) => Some(POLL),
@@ -162,6 +163,7 @@ fn main() {
             Some(t) => rx.recv_timeout(t),
         };
         actions = core.tick(Instant::now());
+        actions.extend(core.tick_processes(Instant::now(), &mut desk));
         actions.append(&mut later);
         match msg {
             Ok(Msg::Pipe(Received::Envelope(env))) => actions.extend(core.handle(env, &mut desk)),

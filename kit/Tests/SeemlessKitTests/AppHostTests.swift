@@ -122,6 +122,12 @@ private func png(width: Int, height: Int) -> Data {
         bad.pointsPerPixel = 0
         #expect(throws: AppHostError.self) { try AppHostLaunch.parse(bad.arguments) }
         #expect(throws: AppHostError.self) { try AppHostLaunch.parse([AppHostLaunch.flag, "{not json"]) }
+        // The VM's keyboard reaches the host (docs/07 "Keyboard"); absent: defaults.
+        #expect(launch.keyboard == nil && launch.windowsKey == nil)
+        var keys = launch
+        keys.keyboard = .pc
+        keys.windowsKey = true
+        #expect(try AppHostLaunch.parse(keys.arguments) == keys)
     }
 
     @Test func developerSettingsReachTheHostInItsArguments() throws {

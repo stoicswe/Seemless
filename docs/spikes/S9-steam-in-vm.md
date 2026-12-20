@@ -690,7 +690,15 @@ transport exists:
   - networking sockets and messages;
   - remote storage, UGC, HTML surface, input;
   - Cloud folder mirroring;
-  - WOW64 is not needed, because the guest is real Windows.
+  - WOW64 is not needed in the guest, because the guest is real Windows,
+    **but 32-bit guest programs need a 32-bit stand-in** (`steamclient.dll`,
+    found through `ActiveProcess\SteamClientDll`). Correction 2026-12-20:
+    Ubisoft Connect games start Ubisoft's 32-bit `UbisoftGameLauncher.exe`
+    with the 32-bit `steam_api.dll` even when the game is 64-bit (Rainbow
+    Six Siege, docs/STATUS.md Open). FineWine's rebuilt bridge (2026-12-20,
+    `runtime-extras/steam-bridge/vm/`) has both stand-ins; its proxy runs
+    32-bit calls through `lsteamclient.so`'s wow64 thunks in a 4 GB window
+    (so the `__PAGEZERO` worry above does not apply).
 - **Ongoing:** each new SDK version adds interfaces to annotate, the same
   upkeep Proton has.
 
@@ -1060,3 +1068,11 @@ Web:
 - [Unraid forum: EAC "cannot run under virtual machine"](https://forums.unraid.net/topic/127639-easy-anti-cheat-launch-error-cannot-run-under-virtual-machine/page/2/),
   [Unraid forum: blocked by BattlEye](https://forums.unraid.net/topic/133384-blocked-by-battleye-for-virtual-machine)
 - [Tencent Cloud: ACE](https://intl.cloud.tencent.com/document/product/1018/30303)
+
+**Rainbow Six Siege, 2026-12-20:** with FineWine's rebuilt bridge (one proxy
+worker per game process) Siege and Ubisoft's starter both start Steam in
+the VM. The game cannot go further on Windows on ARM: it requires Ubisoft
+Anti-Cheat (`sen_launcher.exe`, `sen_service.exe`, `sen_driver.sys`), whose
+service and kernel driver are x64 only, and Windows on ARM emulates x64
+programs but loads no x64 kernel drivers. Games with kernel anti-cheat need
+an ARM64 driver from its vendor; Seemless cannot work around that.

@@ -63,6 +63,8 @@ final class AppHostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         options.qmpSocket = URL(filePath: launch.qmpSocket)
         options.drivesDisplaySize = false
         options.activateOnFirstWindow = launch.activate
+        options.keyboard = launch.keyboard ?? .mac
+        options.windowsKey = launch.windowsKey ?? false
         do {
             let s = try await ZenSession.start(vm: launch.vm, run: RunPaths(directory: URL(filePath: launch.runDirectory, directoryHint: .isDirectory)),
                                                agentSocket: URL(filePath: launch.agentSocket),

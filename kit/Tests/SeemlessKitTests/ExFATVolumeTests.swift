@@ -397,9 +397,34 @@ func sh(_ args: [String]) -> (Int32, String) {
         ])
         defer { try? FileManager.default.removeItem(at: dir) }
         let (deps, problems) = GameDependencies.find(in: dir)
-        #expect(deps.map(\.name) == ["Ubisoft Connect PC Client", "Ubisoft Anti-Cheat"], "\(deps) \(problems)")
+        #expect(deps.map(\.name) == ["Ubisoft Connect PC Client", "Ubisoft Anti-Cheat", "EasyAntiCheat"], "\(deps) \(problems)")
         #expect(deps.first?.steps == [.init(relative: ["UbisoftConnectInstaller.exe"], commandLine: "/S")])
-        #expect(problems.count == 1, "\(problems)")     // install.bat isn't an .exe or .msi
+        #expect(deps.last?.steps == [.init(relative: ["EasyAntiCheat", "install.bat"], commandLine: "")])
+        #expect(problems.isEmpty, "\(problems)")
+    }
+
+    @Test func batchInstallersWithoutCmdMetacharacters() throws {
+        let script = #"""
+        "InstallScript" { "Run Process" {
+            "Ok" { "process 1" "%INSTALLDIR%\\AC\\install.bat" "command 1" "verify-and-install prod-x" }
+            "Cmd" { "process 1" "%INSTALLDIR%\\AC\\setup.CMD" }
+            "Chained" { "process 1" "%INSTALLDIR%\\AC\\install.bat" "command 1" "a & calc" }
+            "Expands" { "process 1" "%INSTALLDIR%\\AC\\install.bat" "command 1" "%PATH%" }
+            "PathPercent" { "process 1" "%INSTALLDIR%\\100%\\x.bat" }
+            "ExePercent" { "process 1" "%INSTALLDIR%\\100%\\x.exe" "command 1" "/q & fine for an exe" }
+            "Script" { "process 1" "%INSTALLDIR%\\AC\\x.ps1" }
+        } }
+        """#
+        let dir = try folder([
+            "installscript.vdf": script,
+            "AC/install.bat": "@echo off", "AC/setup.CMD": "@echo off", "AC/x.ps1": "",
+            "100%/x.bat": "", "100%/x.exe": "MZ",
+        ])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (deps, problems) = GameDependencies.find(in: dir)
+        #expect(deps.map(\.name) == ["Ok", "Cmd", "ExePercent"], "\(deps) \(problems)")
+        #expect(deps.first?.steps == [.init(relative: ["AC", "install.bat"], commandLine: "verify-and-install prod-x")])
+        #expect(problems.count == 4, "\(problems)")   // Chained, Expands, PathPercent, Script
     }
 
     @Test func linksAndBadTextAreRefused() throws {

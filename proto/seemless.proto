@@ -123,6 +123,9 @@ message Envelope {
     WatchEvents watch_events = 150;
     GuestEvents guest_events = 151;
     ProcessInput process_input = 152;
+    // Launches that outlive their host connection (process.v1, agent
+    // 0.0.31; docs/06 "Session agent: processes"): 153.
+    AdoptProcess adopt_process = 153;
   }
 }
 
@@ -760,6 +763,23 @@ message LaunchProcess {
   // total output cap (the rate cap stays). Console programs only (INVALID
   // otherwise), at most 4 at once (BUSY). Ended (forced) when the host goes.
   bool interactive = 8;
+  // Agent 0.0.31: when the host connection that started it goes (a new
+  // host's Hello), the launch is held for another connection to take over
+  // with AdoptProcess, for this many ms (at most 600000); not adopted by
+  // then, its job is ended (graceful, 10 s). An exit meanwhile is kept for
+  // the adopter. 0: detached as before (the program runs on, unfollowed).
+  // Ignored for interactive launches. Launch ids of held launches stay in
+  // use, so a host picks ids unique across its connections.
+  uint32 hold_ms = 9;
+}
+
+// Request (agent 0.0.31): follow a held launch (LaunchProcess.hold_ms) on
+// this connection, under the id it was started with. Reply ProcessStarted
+// (as for the launch; output while it was held is dropped), then its events as for a launch of this connection; one that ended
+// while held gets its ProcessExited right after the reply. Error INVALID:
+// no such launch, or not held (followed by this connection already).
+message AdoptProcess {
+  uint64 launch_id = 1;
 }
 
 // Reply to LaunchProcess.
@@ -858,9 +878,10 @@ message UnmountGameDisk {
 
 // Host → service: run one of a mounted game's dependency installers (Steam's
 // installscript.vdf "Run Process", e.g. _CommonRedist\vcredist) as SYSTEM,
-// hidden, and wait (bounded, 20 min). `path` must be an .exe or .msi below a
-// game disk mount folder the service recorded; `command_line` is passed to
-// it as is (an .msi runs as `msiexec /i "<path>" <command_line>`). Reply:
+// hidden, and wait (bounded, 20 min). `path` must be an .exe, .msi, .bat or
+// .cmd below a game disk mount folder the service recorded; `command_line` is
+// passed to it as is (an .msi runs as `msiexec /i "<path>" <command_line>`, a
+// batch file through cmd.exe, with cmd's metacharacters refused). Reply:
 // DependencyResult, or Error (INVALID for a refused path, INTERNAL when it
 // couldn't start or timed out).
 message InstallDependency {

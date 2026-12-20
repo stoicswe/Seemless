@@ -151,7 +151,11 @@ cropped to the extended frame so only the macOS shadow shows.
   with it; then the guest gets **right** Ctrl (never colliding with the real
   left Control) plus the key, for every key that is not reserved.
   Cmd-Left/Right → Home/End, Cmd-Up/Down → Ctrl-Home/End. Command pressed
-  and released alone is a Windows-key tap (Start). AppKit drops key-ups
+  and released alone sends nothing: the **Windows key is off by default**
+  (owner, 2026-12-20). The per-VM setting "⌘ Alone Opens Start (Windows
+  Key)" (Display menu, `display.json` `windowsKey`, `seemlessctl zen
+  --windows-key on|off`) makes a lone tap the Windows key again; Send Keys ▸
+  Windows Key always works. AppKit drops key-ups
   while Command is held, so the window catches them with a local event
   monitor, and any key pressed with Command is released at the latest when
   Command goes up.
@@ -162,8 +166,23 @@ cropped to the extended frame so only the macOS shadow shows.
   Cmd-N, …) go to Windows while the desktop window is key.
 - Display ▸ Send Keys: Ctrl-Alt-Delete, Ctrl-Shift-Esc, Alt-Tab, Alt-F4,
   Windows, Windows-L, Print Screen (`GuestKeyCombo`).
-- The style is per VM (Display ▸ Keyboard, stored in `display.json`).
-  Cmd-Q → Alt-F4 and game mode are not built.
+- The style is per VM (Display ▸ Keyboard, stored in `display.json`;
+  `seemlessctl zen --keyboard mac|pc`). Cmd-Q → Alt-F4 is not built.
+
+**Zen uses the same translator (2026-12-20).** Before, Zen sent Command as
+the Windows key, so ⌘V in a Zen window was Win-V (Windows' clipboard
+history), not Paste. Now `ZenSession` (single-process Zen and each per-app
+host, which gets the VM's keyboard in `AppHostLaunch`) feeds keys through
+`KeyboardTranslator` with the VM's style and Windows-key setting: ⌘C/⌘V/⌘X/
+⌘Z/⌘A/⌘S/⌘F/… are Ctrl shortcuts, as in the desktop window. `ZenCropView`
+takes Command shortcuts before the menus (`performKeyEquivalent`), a local
+monitor catches key-ups AppKit drops while Command is held, and focus loss
+resets the translator. Left to the menus in Zen
+(`KeyboardTranslator.isReservedForMacInZen`): macOS's own shortcuts above
+and ⌘W, which closes the Windows window (`WindowCommand` close, docs/05
+"Window buttons"). Zen game mode uses the same mapping; the table's "no
+remapping" row is not built. The User Account Control window still types
+raw keys (no Command shortcuts).
 
 ## Pointer
 

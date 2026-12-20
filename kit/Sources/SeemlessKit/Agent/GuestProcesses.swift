@@ -31,15 +31,20 @@ public actor GuestProcesses {
         public var captureOutput: Bool
         /// shell.v1: stdin over `input`, no total output cap (docs/06).
         public var interactive: Bool
+        /// Agent 0.0.31: when this connection goes, the agent holds the
+        /// launch this long for another connection to `adopt`, then ends
+        /// it (zero: it runs on, unfollowed). At most 600 s.
+        public var hold: Duration
 
         public init(target: Target, args: [String] = [], workingDirectory: String = "", waitTree: Bool = true,
-                    captureOutput: Bool = true, interactive: Bool = false) {
+                    captureOutput: Bool = true, interactive: Bool = false, hold: Duration = .zero) {
             self.target = target
             self.args = args
             self.workingDirectory = workingDirectory
             self.waitTree = waitTree
             self.captureOutput = captureOutput
             self.interactive = interactive
+            self.hold = hold
         }
     }
 
@@ -76,7 +81,10 @@ public actor GuestProcesses {
     }
 
     private let request: Request
-    private var nextID: UInt64 = 0
+    /// Launch ids stay in use on the agent while it holds a launch for
+    /// another connection, so each object counts from its own random base
+    /// (ids unique across this app's connections).
+    private var nextID: UInt64 = UInt64(UInt32.random(in: 1 ... .max)) << 32
     private var entries: [UInt64: Entry] = [:]
     private var lostReason: String?
 
@@ -112,6 +120,7 @@ public actor GuestProcesses {
         msg.wait = l.waitTree ? .tree : .process
         msg.captureOutput = l.captureOutput || l.interactive
         msg.interactive = l.interactive
+        msg.holdMs = Self.milliseconds(l.hold, max: 600_000)
         // Registered before the request: the exit of a quick program can be
         // handled before the reply's continuation runs.
         let (stream, sink) = AsyncStream.makeStream(of: Event.self, bufferingPolicy: .unbounded)
@@ -128,6 +137,36 @@ public actor GuestProcesses {
             throw AgentError.unexpectedReply(expected: "ProcessStarted", got: reply.bodyName)
         }
         return (Started(launchID: id, pid: s.pid, exe: Self.clean(s.exe), capturing: s.capturing), stream)
+    }
+
+    /// Follows a launch another connection started with a `hold`, after
+    /// that connection went (agent 0.0.31): the agent replies as for a
+    /// launch; one that ended meanwhile gets its `.exited` at once. Throws
+    /// `AgentError.remote(.invalid, …)` when the agent holds no such launch.
+    public func adopt(_ id: UInt64, timeout: Duration = .seconds(10)) async throws -> (Started, AsyncStream<Event>) {
+        if let lostReason { throw AgentError.disconnected(lostReason) }
+        guard id != 0, entries[id] == nil else { throw AgentError.remote(.invalid, "launch \(id) is followed here already") }
+        var msg = Seemless_V1_AdoptProcess()
+        msg.launchID = id
+        let (stream, sink) = AsyncStream.makeStream(of: Event.self, bufferingPolicy: .unbounded)
+        entries[id] = Entry(sink: sink)
+        let reply: Seemless_V1_Envelope
+        do {
+            reply = try await request(.adoptProcess(msg), timeout)
+        } catch {
+            entries.removeValue(forKey: id)?.sink.finish()
+            throw error
+        }
+        guard case .processStarted(let s) = reply.body, s.launchID == id else {
+            entries.removeValue(forKey: id)?.sink.finish()
+            throw AgentError.unexpectedReply(expected: "ProcessStarted", got: reply.bodyName)
+        }
+        return (Started(launchID: id, pid: s.pid, exe: Self.clean(s.exe), capturing: s.capturing), stream)
+    }
+
+    static func milliseconds(_ d: Duration, max: UInt32) -> UInt32 {
+        let ms = d.components.seconds * 1000 + d.components.attoseconds / 1_000_000_000_000_000
+        return UInt32(clamping: Swift.min(Int64(max), Swift.max(0, ms)))
     }
 
     public struct InvalidLaunch: Error, Equatable, CustomStringConvertible {

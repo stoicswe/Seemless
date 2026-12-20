@@ -66,7 +66,8 @@ fn recorded_mounts() -> Vec<String> {
 /// Longest a dependency installer may run.
 const INSTALL_WAIT: Duration = Duration::from_secs(20 * 60);
 
-/// Runs a game's dependency installer as SYSTEM, hidden. Only files on a
+/// Runs a game's dependency installer as SYSTEM, hidden (`.exe` directly,
+/// `.msi` through msiexec, `.bat`/`.cmd` through cmd.exe). Only files on a
 /// mounted game disk (Steam's own redistributables in the game folder);
 /// the path was validated by the router (no `..`).
 fn install_dependency(path: &str, command_line: &str) -> Result<u32, String> {
@@ -84,6 +85,14 @@ fn install_dependency(path: &str, command_line: &str) -> Result<u32, String> {
     let mut cmd = if lower.ends_with(".msi") {
         let mut c = std::process::Command::new(system.join(r"System32\msiexec.exe"));
         c.raw_arg(format!("/i \"{path}\" /qn {command_line}"));
+        c
+    } else if crate::router::is_batch(&lower) {
+        // Steam runs batch installers too (Easy Anti-Cheat's install.bat). The
+        // router refused cmd metacharacters in the path and the command line;
+        // /d skips AutoRun, /v:off keeps ! literal, /s /c keeps the quotes.
+        let mut c = std::process::Command::new(system.join(r"System32\cmd.exe"));
+        let args = if command_line.is_empty() { String::new() } else { format!(" {command_line}") };
+        c.raw_arg(format!("/d /v:off /s /c \"\"{path}\"{args}\""));
         c
     } else {
         let mut c = std::process::Command::new(path);

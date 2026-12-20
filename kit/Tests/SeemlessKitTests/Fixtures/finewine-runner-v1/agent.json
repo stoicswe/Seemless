@@ -19,6 +19,7 @@
     "E:\\_CON.exe": {"exitCode": 0},
     "C:\\Games\\Test\\Game.exe": {"exitCode": 9, "stdout": "played\r\n"},
     "C:\\Tests\\lost.exe": {"untilTerminated": true, "disconnectAfterMs": 300},
+    "C:\\Tests\\handover.exe": {"exitCode": 5, "runMs": 900, "disconnectAfterMs": 300, "holdable": true},
     "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App": {"untilTerminated": true}
   }
 }

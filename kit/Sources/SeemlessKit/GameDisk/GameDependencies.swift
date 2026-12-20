@@ -138,6 +138,9 @@ public enum GameDependencies {
                         if let bad { problems.append("\(name): \(bad)"); continue }
                         guard !steps.isEmpty else { continue }
                         if steps.contains(where: { $0.commandLine.utf8.count > 4096 || $0.commandLine.contains("\0") }) { problems.append("\(name): bad command line"); continue }
+                        if steps.contains(where: { isBatch($0.relative.last?.lowercased() ?? "") && $0.commandLine.contains(where: batchMetacharacters.contains) }) {
+                            problems.append("\(name): batch installer arguments have cmd.exe metacharacters"); continue
+                        }
                         // Steam counts runs per HasRunKey; entries sharing one key with a
                         // different MinimumHasRunValue are separate (R6 Siege: Ubisoft
                         // Connect and Ubisoft Anti-Cheat share the app's key).
@@ -162,6 +165,13 @@ public enum GameDependencies {
         return !id.isEmpty && id.count <= 10 && id.allSatisfy(\.isASCII) && id.allSatisfy(\.isNumber)
     }
 
+    /// `.bat`/`.cmd`: the guest service runs it through cmd.exe (Easy Anti-Cheat's `install.bat`).
+    static func isBatch(_ lowerName: String) -> Bool { lowerName.hasSuffix(".bat") || lowerName.hasSuffix(".cmd") }
+
+    /// A batch installer's arguments may not hold cmd.exe's metacharacters
+    /// (the guest service refuses them rather than escaping them).
+    static let batchMetacharacters: Set<Character> = ["&", "|", "<", ">", "^", "%", "!", "(", ")", "\"", "\n", "\r"]
+
     /// `%INSTALLDIR%\a\b.exe` → ["a", "b.exe"], an existing regular file
     /// below the folder (no links on the way) that the game disk shows.
     static func installer(_ p: String, in folder: URL) -> Result<[String], DepProblem> {
@@ -169,7 +179,13 @@ public enum GameDependencies {
         guard lower.hasPrefix("%installdir%") else { return .failure(DepProblem(text: "installer outside the game folder: \(p.prefix(200))")) }
         let parts = p.dropFirst("%installdir%".count).split(whereSeparator: { $0 == "\\" || $0 == "/" }).map(String.init)
         guard !parts.isEmpty, parts.allSatisfy({ ExFAT.checkName($0) == nil }) else { return .failure(DepProblem(text: "bad installer path \(p.prefix(200))")) }
-        guard let last = parts.last?.lowercased(), last.hasSuffix(".exe") || last.hasSuffix(".msi") else { return .failure(DepProblem(text: "installer isn't an .exe or .msi: \(p.prefix(200))")) }
+        guard let last = parts.last?.lowercased(), last.hasSuffix(".exe") || last.hasSuffix(".msi") || isBatch(last) else {
+            return .failure(DepProblem(text: "installer isn't an .exe, .msi, .bat or .cmd: \(p.prefix(200))"))
+        }
+        // cmd.exe expands these even inside quotes: the guest service refuses them too.
+        if isBatch(last), parts.contains(where: { $0.contains(where: { "%!^".contains($0) }) }) {
+            return .failure(DepProblem(text: "batch installer path has %, ! or ^: \(p.prefix(200))"))
+        }
         var path = folder.path(percentEncoded: false)
         for (i, c) in parts.enumerated() {
             path = (path as NSString).appendingPathComponent(c)

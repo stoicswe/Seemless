@@ -228,12 +228,21 @@ protocol ZenInputSink: AnyObject {
     func scroll(deltaX: Double, deltaY: Double, precise: Bool, newGesture: Bool)
     func key(code: UInt16, down: Bool)
     func modifiers(code: UInt16, flags: NSEvent.ModifierFlags)
+    /// A Command shortcut while a Zen window is key (docs/07 "Keyboard"):
+    /// true when the guest took it, false to leave it to the menus.
+    func keyEquivalent(_ e: NSEvent) -> Bool
     func lostFocus()
     /// What a mouse-down here should do, from the last hit test (synchronous:
     /// the hover hit test ran while the pointer moved here).
     func hitArea(atMac point: CGPoint, in window: ZenWindow) -> ZenHitArea
     /// Shows the guest's pointer shape as the Mac cursor (`CursorShape`).
     func applyCursor()
+}
+
+extension ZenInputSink {
+    /// Default: Command shortcuts stay with the menus (the User Account
+    /// Control window types raw keys only).
+    func keyEquivalent(_ e: NSEvent) -> Bool { false }
 }
 
 /// Shared Metal state and the current scanout texture. All Zen windows
@@ -732,5 +741,13 @@ final class ZenCropView: NSView {
     override func keyDown(with e: NSEvent) { guard e.admittedForGuest else { return }; if !e.isARepeat { input?.key(code: e.keyCode, down: true) } }
     override func keyUp(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.key(code: e.keyCode, down: false) }
     override func flagsChanged(with e: NSEvent) { guard e.admittedForGuest else { return }; input?.modifiers(code: e.keyCode, flags: e.modifierFlags) }
+    /// Command shortcuts reach the view before the menus: Mac-style ones
+    /// (⌘C, ⌘V, …) go to Windows as Ctrl shortcuts, macOS's own (⌘Q, ⌘H,
+    /// ⌘M, ⌘W, ⌘`, ⌃⌘F, …) to the menus.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        guard e.type == .keyDown, e.modifierFlags.contains(.command), window?.firstResponder === self,
+              e.admittedForGuest, let input else { return super.performKeyEquivalent(with: e) }
+        return input.keyEquivalent(e) || super.performKeyEquivalent(with: e)
+    }
     override func resignFirstResponder() -> Bool { input?.lostFocus(); return true }
 }

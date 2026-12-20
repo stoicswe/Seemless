@@ -200,6 +200,22 @@ impl Core {
         out
     }
 
+    /// Held launches nobody adopted in time are ended (process.v1, agent
+    /// 0.0.31).
+    pub fn tick_processes(&mut self, now: Instant, desk: &mut dyn Desktop) -> Vec<Action> {
+        if !self.processes.holding() {
+            return Vec::new();
+        }
+        let Some(sp) = desk.spawner() else { return Vec::new() };
+        self.processes.tick(now, sp).into_iter().map(Action::Log).collect()
+    }
+
+    /// Launches are held for another connection (the loop must keep
+    /// ticking so they are ended in time).
+    pub fn holding_launches(&self) -> bool {
+        self.processes.holding()
+    }
+
     /// Whether Windows' cursors are blanked now (the loop must keep ticking
     /// so an expired lease restores them).
     pub fn pointer_hidden(&self) -> bool {
@@ -383,7 +399,7 @@ impl Core {
                 // Launch ids belong to one host connection: the old host's
                 // programs go on running, unfollowed.
                 if let Some(sp) = desk.spawner() {
-                    out.extend(self.processes.detach_all(sp).into_iter().map(Action::Log));
+                    out.extend(self.processes.detach_all(sp, now).into_iter().map(Action::Log));
                 }
                 out
             }
@@ -450,6 +466,15 @@ impl Core {
                 let r = self.processes.launch(&req, |k| windows.listed_program(k), sp, now);
                 let mut out: Vec<Action> = r.log.into_iter().map(Action::Log).collect();
                 out.push(Action::Send(self.envelope(env.seq, r.body)));
+                out
+            }
+            Body::AdoptProcess(a) => {
+                let (r, then) = self.processes.adopt(&a);
+                let mut out: Vec<Action> = r.log.into_iter().map(Action::Log).collect();
+                out.push(Action::Send(self.envelope(env.seq, r.body)));
+                if let Some(b) = then {
+                    out.push(Action::Send(self.envelope(0, b)));
+                }
                 out
             }
             Body::ProcessInput(i) => {

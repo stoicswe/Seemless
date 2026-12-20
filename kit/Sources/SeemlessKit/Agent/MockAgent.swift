@@ -79,13 +79,19 @@ public struct MockAgentScript: Sendable, Decodable {
         /// `GuestShell`'s lines (`Get-Date`, `Write-Error x`, `exit N`,
         /// anything else echoed) and prints its prompt markers.
         public var shell = false
+        /// Agent 0.0.31: a launch with `hold_ms` outlives its connection
+        /// (held across the next one, which can `AdoptProcess` it); it
+        /// still exits after `runMs`. Without it the mock acts as an older
+        /// agent: the launch is forgotten with its connection.
+        public var holdable = false
 
         public init(exitCode: UInt32 = 0) { self.exitCode = exitCode }
 
-        private enum K: String, CodingKey { case exitCode, stdout, stderr, runMs, untilTerminated, ignoreClose, refuse, disconnectAfterMs, shell }
+        private enum K: String, CodingKey { case exitCode, stdout, stderr, runMs, untilTerminated, ignoreClose, refuse, disconnectAfterMs, shell, holdable }
         public init(from decoder: Swift.Decoder) throws {
             let c = try decoder.container(keyedBy: K.self)
             exitCode = try c.decodeIfPresent(UInt32.self, forKey: .exitCode) ?? 0
+            holdable = try c.decodeIfPresent(Bool.self, forKey: .holdable) ?? false
             stdout = try c.decodeIfPresent(String.self, forKey: .stdout) ?? ""
             stderr = try c.decodeIfPresent(String.self, forKey: .stderr) ?? ""
             runMs = try c.decodeIfPresent(Int.self, forKey: .runMs) ?? 50
@@ -204,6 +210,11 @@ public actor MockAgent {
     private var helperTask: Task<Void, Never>?
     /// process.v1: running simulated launches.
     private var mockLaunches: [UInt64: MockAgentScript.MockProcess] = [:]
+    /// Launches started with `hold_ms` (holdable ones), held when their
+    /// connection goes; exits of held launches, for the adopter.
+    private var holdIDs: Set<UInt64> = []
+    private var heldLaunches: [UInt64: MockAgentScript.MockProcess] = [:]
+    private var heldExits: [UInt64: UInt32] = [:]
     /// shell.v1: input not yet ended by a line break, and closed inputs.
     private var shellInput: [UInt64: Data] = [:]
     private var shellClosed: Set<UInt64> = []
@@ -271,6 +282,7 @@ public actor MockAgent {
         answerPings = true
         wm = script.windowManager.map { SimulatedWindowManager(workArea: $0) }
         hostHello = nil
+        for (id, p) in mockLaunches where holdIDs.contains(id) { heldLaunches[id] = p }
         mockLaunches = [:]
         shellInput = [:]
         shellClosed = []
@@ -447,6 +459,9 @@ public actor MockAgent {
         } else if case .processInput(let i) = request.body {
             processInput(i, request: request)
             return
+        } else if case .adoptProcess(let a) = request.body {
+            adoptProcess(a, request: request)
+            return
         } else if case .watchEvents(let w) = request.body {
             try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: .ack(Seemless_V1_Ack())))
             watchEvents(w)
@@ -505,6 +520,7 @@ public actor MockAgent {
         }
         let id = l.launchID
         mockLaunches[id] = p
+        if p.holdable, l.holdMs > 0 { holdIDs.insert(id) }
         try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: .processStarted(.with {
             $0.launchID = id; $0.pid = UInt32(truncatingIfNeeded: 1000 + id); $0.exe = key; $0.capturing = l.captureOutput || l.interactive
         })))
@@ -519,6 +535,9 @@ public actor MockAgent {
                 try? await Task.sleep(for: .milliseconds(ms))
                 await self?.ended("script: disconnect during launch \(id)")
             }
+        }
+        if p.disconnectAfterMs != nil && !(p.holdable && !p.untilTerminated) {
+            // Lost with its connection (an older agent): never exits.
         } else if !p.untilTerminated && !(p.shell && l.interactive) {
             Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(p.runMs))
@@ -610,8 +629,32 @@ public actor MockAgent {
         }
     }
 
+    private func adoptProcess(_ a: Seemless_V1_AdoptProcess, request: Seemless_V1_Envelope) {
+        guard let p = heldLaunches.removeValue(forKey: a.launchID) else {
+            log("✗ adopt \(a.launchID): not held")
+            try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: .error(.with {
+                $0.code = .invalid; $0.message = "no launch \(a.launchID)"
+            })))
+            return
+        }
+        let id = a.launchID
+        mockLaunches[id] = p
+        try? write(Seemless_V1_Envelope(seq: nextSeq(), replyTo: request.seq, body: .processStarted(.with {
+            $0.launchID = id; $0.pid = UInt32(truncatingIfNeeded: 1000 + id); $0.exe = "adopted"
+        })))
+        log("→ processStarted \(id) (adopted)")
+        if let code = heldExits.removeValue(forKey: id) { processExit(id, code: code, terminated: false, forced: false) }
+    }
+
     private func processExit(_ id: UInt64, code: UInt32, terminated: Bool, forced: Bool) {
-        guard mockLaunches.removeValue(forKey: id) != nil else { return }
+        guard mockLaunches.removeValue(forKey: id) != nil else {
+            if heldLaunches[id] != nil {
+                heldExits[id] = code
+                log("· held launch \(id) exited (\(code)), kept for an adopter")
+            }
+            return
+        }
+        holdIDs.remove(id)
         try? write(Seemless_V1_Envelope(seq: nextSeq(), body: .processExited(.with {
             $0.launchID = id; $0.exitCode = code; $0.terminated = terminated; $0.forced = forced
         })))

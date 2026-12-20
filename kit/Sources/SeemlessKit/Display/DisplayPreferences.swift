@@ -39,6 +39,11 @@ public enum DisplayScaling: String, Codable, Sendable, CaseIterable {
 public struct DisplayPreferences: Codable, Sendable, Equatable {
     public var scaling: DisplayScaling
     public var keyboard: KeyboardStyle
+    /// Mac-style keyboard: a Command key pressed and released alone is the
+    /// Windows key (opens Start). Off by default (owner, 2026-12-20); the
+    /// Windows key stays in Display ▸ Send Keys. Read when the desktop
+    /// window opens and when Zen starts.
+    public var windowsKey: Bool
     /// Resizing the window (or full screen) asks Windows for a matching
     /// resolution. Off: the window scales the guest screen, aspect kept.
     public var resizeGuest: Bool
@@ -65,11 +70,12 @@ public struct DisplayPreferences: Codable, Sendable, Equatable {
     /// VM starts and by Zen; docs/05 "Monitor resolution".
     public var resolution: DisplayResolution
 
-    public init(scaling: DisplayScaling = .standard, keyboard: KeyboardStyle = .mac, resizeGuest: Bool = true,
+    public init(scaling: DisplayScaling = .standard, keyboard: KeyboardStyle = .mac, windowsKey: Bool = false, resizeGuest: Bool = true,
                 zenAppHosts: Bool = true, zenAtlas: Bool = true, notifications: Bool = true,
                 clipboard: Bool = true, resolution: DisplayResolution = .auto) {
         self.scaling = scaling
         self.keyboard = keyboard
+        self.windowsKey = windowsKey
         self.resizeGuest = resizeGuest
         self.zenAppHosts = zenAppHosts
         self.zenAtlas = zenAtlas
@@ -83,12 +89,13 @@ public struct DisplayPreferences: Codable, Sendable, Equatable {
     /// stays, and the window scales it.
     public var windowResizesGuest: Bool { resizeGuest && resolution.isAuto }
 
-    private enum CodingKeys: String, CodingKey { case scaling, keyboard, resizeGuest, zenAppHosts, zenAtlas, notifications, clipboard, resolution }
+    private enum CodingKeys: String, CodingKey { case scaling, keyboard, windowsKey, resizeGuest, zenAppHosts, zenAtlas, notifications, clipboard, resolution }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         scaling = (try? c.decodeIfPresent(DisplayScaling.self, forKey: .scaling)) ?? .standard
         keyboard = (try? c.decodeIfPresent(KeyboardStyle.self, forKey: .keyboard)) ?? .mac
+        windowsKey = (try? c.decodeIfPresent(Bool.self, forKey: .windowsKey)) ?? false
         resizeGuest = (try? c.decodeIfPresent(Bool.self, forKey: .resizeGuest)) ?? true
         zenAppHosts = (try? c.decodeIfPresent(Bool.self, forKey: .zenAppHosts)) ?? true
         zenAtlas = (try? c.decodeIfPresent(Bool.self, forKey: .zenAtlas)) ?? true

@@ -179,7 +179,10 @@ and shows each Windows window as a native Mac window. The plan lives in
   Clipboard with Windows; docs/06 "Session agent: clipboard"). `agent atlas [--seconds N]
   [--check-pixels]` holds the atlas lease, prints validated `AtlasFrame`s
   and checks every display frame's slots (WP5.4);
-  per VM, `seemlessctl zen --atlas off` (VM ▸ Use Per-Window Capture in Zen) runs Zen without the atlas (tier 2 only). Socket paths must be under 104 bytes: use
+  per VM, `seemlessctl zen --atlas off` (VM ▸ Use Per-Window Capture in Zen) runs Zen without the atlas (tier 2 only).
+  Keyboard (desktop window and Zen, docs/07 "Keyboard"): Mac style by default (⌘C/⌘V/… are Ctrl
+  shortcuts; Zen keeps ⌘W for closing the window), a lone ⌘ tap sends nothing; per VM
+  `seemlessctl zen --keyboard mac|pc --windows-key on|off` (Display ▸ ⌘ Alone Opens Start). Socket paths must be under 104 bytes: use
   `/tmp`, not the scratchpad.
 - Guest programs and FineWine's runner (WP6.9, D18, process.v1, agent 0.0.17;
   `docs/spikes/finewine-runner.md`): `seemlessctl agent launch --name <vm>

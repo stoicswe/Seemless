@@ -130,6 +130,17 @@ public protocol RunnerBackend: Sendable {
     /// Dismounts (if the guest still answers), unplugs, then applies or keeps
     /// the guest's writes. Never throws: every exit path ends here.
     func unplugGame(_ session: GameDiskSession, vm: String, agent: RunnerAgent?) async -> GameDiskSession.Outcome
+    /// A running launch's connection went (Zen ended, say): the agent that
+    /// holds the VM's channel now, to adopt the launch on. The app prefers
+    /// whatever already holds it (the desktop window's watcher) to entering
+    /// Zen again. Default: `agent(for:progress:)`.
+    func followAgent(for vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> RunnerAgent
+}
+
+extension RunnerBackend {
+    public func followAgent(for vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> RunnerAgent {
+        try await agent(for: vm, progress: progress)
+    }
 }
 
 // MARK: Wire
@@ -282,17 +293,20 @@ private final class ClientWatch: @unchecked Sendable {
     }
 
     private func end(force f: Bool, grace: Duration) async {
+        // Remembered after the start too: a launch followed again on
+        // another connection (Zen ended) is ended there as well.
         let t = lock.withLock { () -> (GuestProcesses, UInt64)? in
-            if target == nil { gone = true; force = f }
+            gone = true; force = f
             return target
         }
         if let (processes, id) = t { try? await processes.terminate(id, force: f, grace: grace) }
     }
 
-    /// The runner cancelled before the program started.
+    /// The runner cancelled (or went away).
     var cancelled: Bool { lock.withLock { gone } }
 
-    /// The program started: a cancel that came meanwhile ends it now.
+    /// The program started (or is followed on another connection): a
+    /// cancel that came meanwhile ends it now.
     func started(_ processes: GuestProcesses, _ id: UInt64, grace: Duration) async {
         let (g, f) = lock.withLock { () -> (Bool, Bool) in target = (processes, id); return (gone, force) }
         if g { try? await processes.terminate(id, force: f, grace: grace) }
@@ -600,9 +614,9 @@ public actor RunnerBroker {
                 return
             }
         }
-        let endGame: @Sendable (Bool) async -> [String: JSONValue] = { [backend, game, agent] processAlive in
+        let endGame: @Sendable (RunnerAgent?) async -> [String: JSONValue] = { [backend, game] alive in
             guard let game else { return [:] }
-            let o = await backend.unplugGame(game, vm: vm, agent: processAlive ? agent : nil)
+            let o = await backend.unplugGame(game, vm: vm, agent: alive)
             await self.playEnded()
             self.log("runner: game disk for \(game.folder.path(percentEncoded: false)): writes \(o.writes.rawValue)\(o.summary.map { " (\($0))" } ?? "")\(o.reason.map { ": \($0)" } ?? "")")
             return ["writes": .string(o.writes.rawValue), "writesReason": o.reason.map { .string($0) } ?? .null]
@@ -614,12 +628,15 @@ public actor RunnerBroker {
                 return
             }
         }
-        let started: GuestProcesses.Started, events: AsyncStream<GuestProcesses.Event>
+        let started: GuestProcesses.Started, firstEvents: AsyncStream<GuestProcesses.Event>
         do {
-            (started, events) = try await agent.processes.launch(launch)
+            // Held by the agent when this connection goes, for the next.
+            var held = launch
+            held.hold = Self.launchHold
+            (started, firstEvents) = try await agent.processes.launch(held)
         } catch {
             var f = Self.failed(Self.brokerError(error))
-            if case .object(var o) = f { o.merge(await endGame(true)) { a, _ in a }; f = .object(o) }
+            if case .object(var o) = f { o.merge(await endGame(agent)) { a, _ in a }; f = .object(o) }
             reply(f)
             return
         }
@@ -634,39 +651,89 @@ public actor RunnerBroker {
         // means it was killed: end the launch gracefully (ClientWatch).
         await watch.started(agent.processes, started.launchID, grace: grace)
         var ended = false
-        for await e in events {
-            switch e {
-            case .output(let stderr, let data):
-                reply(["ev": "output", "stderr": .bool(stderr), "data": .string(data.base64EncodedString())])
-            case .gap: break
-            case .exited(let code, let terminated, let forced, let dropped):
-                if dropped > 0 { progress("\(dropped) bytes of output dropped (over the 4 MiB cap)") }
-                var o: [String: JSONValue] = ["ev": "exited", "code": .number(Double(code)), "terminated": .bool(terminated), "forced": .bool(forced)]
-                if game != nil {
-                    // --wait process: children the game left get a moment.
-                    if launch.waitTree == false { try? await Task.sleep(for: Self.playGrace) }
-                    progress("unmounting the game folder")
-                    o.merge(await endGame(true)) { a, _ in a }
+        var events = firstEvents
+        var current = agent
+        var follows = 0
+        following: while !ended {
+            var lostWhy: String?
+            for await e in events {
+                switch e {
+                case .output(let stderr, let data):
+                    reply(["ev": "output", "stderr": .bool(stderr), "data": .string(data.base64EncodedString())])
+                case .gap: break
+                case .exited(let code, let terminated, let forced, let dropped):
+                    if dropped > 0 { progress("\(dropped) bytes of output dropped (over the 4 MiB cap)") }
+                    var o: [String: JSONValue] = ["ev": "exited", "code": .number(Double(code)), "terminated": .bool(terminated), "forced": .bool(forced)]
+                    if game != nil {
+                        // --wait process: children the game left get a moment.
+                        if launch.waitTree == false { try? await Task.sleep(for: Self.playGrace) }
+                        progress("unmounting the game folder")
+                        o.merge(await endGame(current)) { a, _ in a }
+                    }
+                    reply(.object(o))
+                    ended = true
+                case .lost(let why):
+                    lostWhy = why
                 }
-                reply(.object(o))
-                ended = true
-            case .lost(let why):
-                var f = Self.failed(RunnerBrokerError(.vm, why))
-                if game != nil, case .object(var o) = f { o.merge(await endGame(false)) { a, _ in a }; f = .object(o) }
-                reply(f)
-                ended = true
             }
-        }
-        if !ended {
-            var f = Self.failed(RunnerBrokerError(.vm, "the launch was no longer followed"))
-            if game != nil, case .object(var o) = f { o.merge(await endGame(false)) { a, _ in a }; f = .object(o) }
+            if ended { break }
+            // The connection went (Zen ended, the desktop window took over):
+            // the agent holds the launch; follow it on the next connection.
+            if follows < Self.maxFollows,
+               let (a, e) = await followAgain(vm: vm, id: started.launchID, why: lostWhy ?? "the launch was no longer followed", progress: progress) {
+                follows += 1
+                current = a
+                events = e
+                await register(key, info, a.processes)
+                await watch.started(a.processes, started.launchID, grace: grace)
+                continue following
+            }
+            var f = Self.failed(RunnerBrokerError(.vm, lostWhy ?? "the launch was no longer followed"))
+            if game != nil, case .object(var o) = f { o.merge(await endGame(nil)) { a, _ in a }; f = .object(o) }
             reply(f)
+            ended = true
         }
         await unregister(key)
     }
 
     /// After a `play` with `--wait process` ends, before unmounting (§2A.11).
     public static let playGrace: Duration = .seconds(5)
+    /// How long the agent holds a runner launch for another connection
+    /// once its own goes (agent 0.0.31; not adopted by then, it is ended:
+    /// §2A.6, the program never outlives the runner for long).
+    public static let launchHold: Duration = .seconds(120)
+    /// How long the broker keeps trying to follow a launch again.
+    public static let followWindow: Duration = .seconds(90)
+    /// Connection changes one launch may go through (Zen ⇄ desktop window).
+    public static let maxFollows = 50
+
+    /// Adopts launch `id` on whatever holds the VM's channel now. Nil when
+    /// the agent holds no such launch (an older agent, or it ended and was
+    /// forgotten) or no connection came within `followWindow`.
+    private nonisolated func followAgain(vm: String, id: UInt64, why: String,
+                                         progress: @escaping @Sendable (String) -> Void) async -> (RunnerAgent, AsyncStream<GuestProcesses.Event>)? {
+        log("runner: \(vm) launch \(id): \(why); following it on another connection")
+        progress(RunnerAgentLoss.note)
+        let deadline = ContinuousClock.now + Self.followWindow
+        var last = ""
+        while ContinuousClock.now < deadline, !Task.isCancelled {
+            do {
+                // Quiet: the runner saw `vm: ready` already (§2A.12).
+                let a = try await backend.followAgent(for: vm, progress: { _ in })
+                let (_, events) = try await a.processes.adopt(id)
+                log("runner: \(vm) launch \(id): followed again")
+                return (a, events)
+            } catch where RunnerAgentLoss.isLoss(error) {
+                last = String(describing: error)
+                try? await Task.sleep(for: .milliseconds(500))
+            } catch {
+                last = String(describing: error)
+                break
+            }
+        }
+        log("runner: \(vm) launch \(id): can't follow it again (\(last))")
+        return nil
+    }
     private var plays = 0
     private var playWaiters: [CheckedContinuation<Void, Never>] = []
     private func playStarted() { plays += 1 }

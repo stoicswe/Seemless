@@ -364,6 +364,27 @@ struct FineWineRunnerContractTests {
         #expect(Set(lost) == ["agent", "channel", "stage", "plug"], "\(lost)")
     }
 
+    /// Zen ends while the game runs (its last window closed, 2026-12-20):
+    /// the agent holds the launch, the broker adopts it on the next
+    /// connection and the runner gets the real exit code; no orphan.
+    @Test func launchIsFollowedAgainWhenItsConnectionGoes() async throws {
+        guard let exe = runnerExecutable() else { Issue.record("runner not built"); return }
+        let rig = try await Rig()
+        defer { Task { await rig.close() } }
+        let note = "seemless: the connection to the Windows agent was interrupted; reconnecting"
+        let result = rig.dir.appending(path: "r-handover.json").path(percentEncoded: false)
+        let run = try await runRunner(exe, ["launch", "--prefix", rig.prefix.path(percentEncoded: false), "--target", "Windows 11",
+            "--path", #"C:\Tests\handover.exe"#, "--result", result, "--root", rig.root.path(percentEncoded: false)], cwd: rig.prefix)
+        #expect(run.status == 5, "\(run.stderr)")
+        #expect(run.stderr.contains(note), "\(run.stderr)")
+        let vmLines = run.stderr.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("seemless: vm: ") }
+        #expect(vmLines == ["seemless: vm: ready"], "\(vmLines)")
+        let res = (try? Data(contentsOf: URL(filePath: result))).flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
+        #expect(res?["status"]?.stringValue == "exited", "\(String(describing: res))")
+        #expect(rig.mockLog.all.contains { $0.contains("(adopted)") }, "\(rig.mockLog.all)")
+        #expect(await rig.broker.activeLaunches.isEmpty)
+    }
+
     /// A step that keeps losing the connection fails with the last error.
     @Test func agentLossIsRetriedOnlyForLostConnections() async throws {
         #expect(RunnerAgentLoss.isLoss(AgentError.disconnected("Zen mode ended")))

@@ -510,7 +510,8 @@ final class AppModel {
                         broker = try await ZenBroker.start(vm: name, run: remote.record.run, agentSocket: agentSocket,
                                                            input: input, pointsPerPixel: scale, layout: manager.store.layout,
                                                            atlas: prefs.zenAtlas, developer: developer,
-                                                           resolution: prefs.resolution, scaling: prefs.scaling)
+                                                           resolution: prefs.resolution, scaling: prefs.scaling,
+                                                           keyboard: prefs.keyboard, windowsKey: prefs.windowsKey)
                     } catch { await input.close(); throw error }
                     broker.onEnd = { ended, reason in
                         NSLog("Seemless %@: Zen ended: %@", ended.vm, reason ?? "the VM stopped")
@@ -539,6 +540,8 @@ final class AppModel {
                 options.atlas = prefs.zenAtlas
                 options.resolution = prefs.resolution
                 options.scaling = prefs.scaling
+                options.keyboard = prefs.keyboard
+                options.windowsKey = prefs.windowsKey
                 options.input = try await manager.guestInput(name)
                 let session: ZenSession
                 do {

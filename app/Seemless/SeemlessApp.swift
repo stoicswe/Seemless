@@ -244,6 +244,10 @@ struct DisplayMenu: View {
             })) {
                 ForEach(KeyboardStyle.allCases, id: \.self) { Text($0.title).tag($0) }
             }
+            Toggle("⌘ Alone Opens Start (Windows Key)", isOn: Binding(get: { prefs.windowsKey }, set: { v in
+                var p = prefs; p.windowsKey = v; model.setDisplayPreferences(name, p)
+            }))
+            .disabled(prefs.keyboard == .pc)
             Toggle("Resize Windows with the Window", isOn: Binding(get: { prefs.resizeGuest }, set: { v in
                 var p = prefs; p.resizeGuest = v; model.setDisplayPreferences(name, p)
             }))

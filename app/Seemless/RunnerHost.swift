@@ -210,6 +210,30 @@ extension AppModel {
                                 + (lastFailure.isEmpty ? "" : " (\(lastFailure))"))
     }
 
+    /// A runner launch's connection went (Zen handed over to the desktop
+    /// window, say): whatever holds the VM's agent channel now — Zen, the
+    /// desktop window's return watcher, the Log page — so the launch is
+    /// adopted without entering Zen again. Nothing within 20 s: as for a
+    /// new request (enters Zen).
+    func runnerFollowAgent(vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> RunnerAgent {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while ContinuousClock.now < deadline {
+            if let a = runnerZenAgent(vm) ?? runnerChannelHolder(vm), await a.client.isConnected,
+               await a.client.negotiated?.capabilities.contains(AgentHandshake.Capability.process) == true {
+                return a
+            }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        return try await runnerAgent(vm: vm, progress: progress)
+    }
+
+    /// The desktop window's watcher or the Log page's own connection.
+    private func runnerChannelHolder(_ vm: String) -> RunnerAgent? {
+        if let w = returnWatchers[vm] { return RunnerAgent(client: w.agent, processes: w.processFeed.processes) }
+        if let own = consoles[vm]?.own { return RunnerAgent(client: own.client, processes: own.feed.processes) }
+        return nil
+    }
+
     private func runnerZenAgent(_ vm: String) -> RunnerAgent? {
         if let b = zenBrokers[vm] { return RunnerAgent(client: b.agent, processes: b.processFeed.processes) }
         if let s = zenSessions[vm], let feed = s.processFeed {
@@ -329,6 +353,10 @@ struct AppRunnerBackend: RunnerBackend {
 
     func agent(for vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> RunnerAgent {
         try await app().runnerAgent(vm: vm, progress: progress)
+    }
+
+    func followAgent(for vm: String, progress: @escaping @Sendable (String) -> Void) async throws -> RunnerAgent {
+        try await app().runnerFollowAgent(vm: vm, progress: progress)
     }
 
     func stage(file: URL, vm: String, keepDrives: Bool, progress: @escaping @Sendable (String) -> Void) async throws -> String {

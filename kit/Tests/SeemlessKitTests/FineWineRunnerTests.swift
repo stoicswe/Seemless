@@ -66,6 +66,37 @@ struct GuestProcessesTests {
         #expect(await p.running.isEmpty)
     }
 
+    /// Agent 0.0.31: a held launch is adopted on another connection by its
+    /// id; ids differ between connections (the agent keeps held ids in use).
+    @Test func holdAndAdopt() async throws {
+        let (a, agentA) = make()
+        let (started, _) = try await a.launch(.init(target: .path(#"C:\x.exe"#), hold: .seconds(900)))
+        guard case .launchProcess(let sent)? = await agentA.requests.first else { Issue.record("no request"); return }
+        #expect(sent.holdMs == 600_000)      // capped as the agent caps it
+        let (b, agentB) = make()
+        await agentB.set { body in
+            switch body {
+            case .adoptProcess(let ad): return .processStarted(.with { $0.launchID = ad.launchID; $0.pid = 77; $0.exe = "c:\\x.exe" })
+            case .launchProcess(let l): return .processStarted(.with { $0.launchID = l.launchID; $0.pid = 78 })
+            default: return .error(.with { $0.code = .invalid })
+            }
+        }
+        let (again, events) = try await b.adopt(started.launchID)
+        #expect(again.launchID == started.launchID && again.pid == 77)
+        #expect(await b.running == [started.launchID])
+        _ = await b.handle(.processExited(.with { $0.launchID = started.launchID; $0.exitCode = 3 }))
+        var got: [GuestProcesses.Event] = []
+        for await e in events { got.append(e) }
+        #expect(got == [.exited(code: 3, terminated: false, forced: false, outputDropped: 0)])
+        // A fresh connection's first id is not the old one's.
+        let (next, _) = try await b.launch(.init(target: .path(#"C:\x.exe"#)))
+        #expect(next.launchID != started.launchID)
+        // Nothing held: the agent's refusal comes through; nothing is left followed.
+        await agentB.set { _ in .error(.with { $0.code = .invalid; $0.message = "no launch 5" }) }
+        await #expect(throws: AgentError.self) { try await b.adopt(5) }
+        #expect(await b.running == [next.launchID])
+    }
+
     @Test func untrustedEventsAreIgnored() async throws {
         let (p, _) = make()
         let (started, events) = try await p.launch(.init(target: .path(#"C:\x.exe"#)))

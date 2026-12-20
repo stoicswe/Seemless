@@ -86,6 +86,12 @@ impl Readiness {
         self.since = now;
         self.repainted = false;
     }
+    /// Repaints and every restart came to nothing: its WGC frames stay
+    /// transparent (a per-pixel-alpha layered window, Ubisoft Connect's
+    /// `uplay_start`, 2026-12-20), so it is drawn with `PrintWindow`.
+    pub fn stuck(&self, now: Instant) -> bool {
+        !self.ready && self.restarts >= MAX_RESTARTS && now.saturating_duration_since(self.since) >= RESTART_AFTER
+    }
     /// What to do now for a window that is not ready yet.
     pub fn nudge(&mut self, now: Instant) -> Option<Nudge> {
         if self.ready {
@@ -103,6 +109,60 @@ impl Readiness {
             return Some(Nudge::Repaint);
         }
         None
+    }
+}
+
+/// First wait before WGC is asked again for a window it refused.
+pub const RETRY_FIRST: Duration = Duration::from_millis(500);
+/// Longest wait between tries.
+pub const RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// A window WGC refused to capture (`E_INVALIDARG` for a window not shown
+/// yet: Ubisoft Connect's, 2026-12-20, stayed black in Zen for good). It is
+/// asked again with backoff while it stays listed with the same HWND.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    pub hwnd: u64,
+    tries: u32,
+    next: Instant,
+}
+
+impl Refused {
+    pub fn new(hwnd: u64, now: Instant) -> Self {
+        Self { hwnd, tries: 1, next: now + RETRY_FIRST }
+    }
+    /// Time to ask again.
+    pub fn due(&self, now: Instant) -> bool {
+        now >= self.next
+    }
+    /// Refused again: wait twice as long (at most [`RETRY_MAX`]).
+    pub fn again(&mut self, now: Instant) {
+        self.tries += 1;
+        let wait = RETRY_FIRST.saturating_mul(1 << (self.tries - 1).min(8)).min(RETRY_MAX);
+        self.next = now + wait;
+    }
+    pub fn tries(&self) -> u32 {
+        self.tries
+    }
+    /// Refused this often: drawn with `PrintWindow` instead.
+    pub fn give_up(&self) -> bool {
+        self.tries >= GDI_AFTER_TRIES
+    }
+}
+
+/// WGC refusals (about 3.5 s) before a window is drawn with `PrintWindow`.
+pub const GDI_AFTER_TRIES: u32 = 4;
+/// A `PrintWindow`-drawn window is drawn again this often.
+pub const GDI_INTERVAL: Duration = Duration::from_millis(100);
+/// Largest window drawn with `PrintWindow` (each side).
+pub const GDI_MAX_SIDE: u32 = 8192;
+
+/// `PrintWindow` leaves alpha undefined (often 0). The atlas swapchain
+/// ignores alpha today; every pixel is made opaque so nothing that reads
+/// it later takes the window for empty.
+pub fn make_opaque(bgra: &mut [u8]) {
+    for p in bgra.chunks_exact_mut(4) {
+        p[3] = 255;
     }
 }
 
@@ -262,6 +322,38 @@ mod tests {
         assert!(!r.ready());
     }
 
+    #[test]
+    fn readiness_is_stuck_after_the_last_restart() {
+        let t0 = Instant::now();
+        let mut r = Readiness::new(t0);
+        r.frame(true);
+        let mut t = t0;
+        for _ in 0..MAX_RESTARTS {
+            assert!(!r.stuck(t));
+            t += RESTART_AFTER;
+            r.nudge(t);
+        }
+        assert!(!r.stuck(t + RESTART_AFTER - Duration::from_millis(1)));
+        assert!(r.stuck(t + RESTART_AFTER));
+        r.frame(false);
+        assert!(!r.stuck(t + RESTART_AFTER * 5));
+    }
+
+    #[test]
+    fn refused_windows_go_to_print_window_after_a_few_tries() {
+        let t0 = Instant::now();
+        let mut r = Refused::new(1, t0);
+        let mut t = t0;
+        while !r.give_up() {
+            t += Duration::from_secs(5);
+            r.again(t);
+        }
+        assert_eq!(r.tries(), GDI_AFTER_TRIES);
+        let mut px = vec![1, 2, 3, 0, 4, 5, 6, 7];
+        make_opaque(&mut px);
+        assert_eq!(px, [1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
     /// Ask 3: a window that moves is withdrawn before the present that moves
     /// it, and comes back only after both buffers hold it at the new slot.
     #[test]
@@ -333,5 +425,26 @@ mod tests {
         assert!(!hidden.shown && hidden.entries.is_empty() && hidden.dropped.is_empty());
         rep.reset();
         assert!(rep.after_present(false, &l, &content).is_some(), "a new host gets a full report");
+    }
+
+    #[test]
+    fn refused_windows_are_asked_again_with_backoff() {
+        let t0 = Instant::now();
+        let mut r = Refused::new(0x1234, t0);
+        assert!(!r.due(t0));
+        assert!(r.due(t0 + RETRY_FIRST));
+        let mut t = t0 + RETRY_FIRST;
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            r.again(t);
+            let mut w = Duration::ZERO;
+            while !r.due(t + w) {
+                w += Duration::from_millis(250);
+            }
+            waits.push(w);
+            t += w;
+        }
+        assert_eq!(waits, [1000, 2000, 4000, 5000, 5000, 5000].map(Duration::from_millis));
+        assert_eq!(r.tries(), 7);
     }
 }

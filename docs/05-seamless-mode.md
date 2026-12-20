@@ -148,6 +148,27 @@ window:
 Build tier 2 first (M5a): it needs only window rectangles and exercises the
 whole bridge. Tier 1 lands in M5b.
 
+Windows WGC won't give us are drawn with `PrintWindow` instead (agent
+0.0.31). Before, they stayed out of the atlas for good, tier 2 cropped the
+scanout under the agent's opaque overlay, and the window showed black in
+Zen: Ubisoft Connect's `uplay_start` (a per-pixel-alpha
+`UpdateLayeredWindow` window, which `PrintWindow` draws correctly) and
+splash windows of the Siege attempts, 2026-12-20.
+
+- A window WGC refuses (`CreateForWindow` → `E_INVALIDARG`, e.g. not shown
+  yet) is asked again with backoff, 0.5 s doubling to 5 s
+  (`capture::model::Refused`; logged once as `window N not captured yet`,
+  then `window N captured (try K)`). After 4 refusals (about 3.5 s) it is
+  drawn with `PrintWindow`.
+- A window whose WGC frames stay fully transparent after the repaint and
+  the three restarts (`Readiness::stuck`) is drawn with `PrintWindow` too.
+- `PrintWindow(PW_RENDERFULLCONTENT)` into a 32-bit DIB of the window
+  rectangle, every 100 ms, made opaque and uploaded into the window's
+  texture; slots and presents are as for WGC windows. CPU cost grows with
+  the window's size; at most 8192 px a side.
+
+Not checked on the VM yet (nobody saw Ubisoft Connect in Zen since).
+
 ## Which windows are mirrored
 
 The agent enumerates top-level windows (`EnumWindows` at start, then
@@ -482,7 +503,7 @@ so the right guest window must be under the guest cursor and have focus.
    during Windows' shutdown or an agent restart) is asked again every 5 s.
    Checked on 'Windows 11' 2026-12-19 (docs/testing/seamless.md "Windows'
    pointer in Zen").
-6. **Keyboard**: see 07 for the shortcut map (Cmd→Ctrl option, IME, dead keys).
+6. **Keyboard**: see 07 for the shortcut map (IME, dead keys). Zen uses the VM's keyboard style like the desktop window (2026-12-20): Mac style by default, ⌘C/⌘V/… as Ctrl shortcuts, ⌘W and ⌘M kept for the window, a lone ⌘ tap sends nothing unless the VM's Windows-key setting is on.
 7. **Elevated windows (UAC)** (D19, owner 2026-12-19): Windows keeps the
    secure desktop (`PromptOnSecureDesktop` stays on; it is not turned off in
    the image or by the agent). The UAC prompt runs on the `Winlogon`

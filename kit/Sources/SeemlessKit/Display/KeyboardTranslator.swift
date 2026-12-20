@@ -6,7 +6,8 @@ public enum KeyboardStyle: String, Codable, Sendable, CaseIterable {
     /// Default. Cmd-C/V/X/Z/A/S/F/T/W/N/P/O and the other Cmd shortcuts
     /// become Ctrl shortcuts, so Mac muscle memory works. Cmd-Left/Right go
     /// to the start/end of the line (Home/End), Cmd-Up/Down to the start/end
-    /// of the document (Ctrl-Home/End). Cmd pressed and released alone is
+    /// of the document (Ctrl-Home/End). Cmd pressed and released alone
+    /// sends nothing, unless the VM's "Windows key" setting is on: then it is
     /// the Windows key (opens Start).
     case mac
     /// Cmd is the Windows key; nothing is remapped.
@@ -23,9 +24,15 @@ public enum KeyboardStyle: String, Codable, Sendable, CaseIterable {
 /// Turns Mac key events (virtual key codes and `NSEvent.modifierFlags`
 /// raw values) into guest key events for one desktop window. Pure and
 /// stateful: one per window, fed in event order. Option is Alt, Right
-/// Option is AltGr, Control is Ctrl in both styles.
+/// Option is AltGr, Control is Ctrl in both styles. Used by the desktop
+/// window and by Zen (docs/07 "Keyboard").
 public struct KeyboardTranslator: Sendable {
     public var style: KeyboardStyle
+    /// Mac style: a lone Command tap is the Windows key. Off by default
+    /// (owner, 2026-12-20: Start opening on a stray Command tap is not
+    /// Mac-like); per VM, `DisplayPreferences.windowsKey`. PC style is
+    /// unaffected (Command is the Windows key there by choice).
+    public var windowsKey: Bool
 
     /// Command keys currently down (left and right are separate).
     private var commandKeys: Set<Int> = []
@@ -42,7 +49,10 @@ public struct KeyboardTranslator: Sendable {
 
     static let commandCtrlQcode = "ctrl_r"
 
-    public init(style: KeyboardStyle = .mac) { self.style = style }
+    public init(style: KeyboardStyle = .mac, windowsKey: Bool = false) {
+        self.style = style
+        self.windowsKey = windowsKey
+    }
 
     // NSEvent.ModifierFlags raw bits (device-independent).
     static let shiftFlag: UInt = 1 << 17
@@ -68,6 +78,15 @@ public struct KeyboardTranslator: Sendable {
         }
     }
 
+    /// Zen also leaves ⌘W to the menus: it closes the Windows window
+    /// (`WindowCommand` close, so save prompts appear; docs/05 "Window
+    /// buttons"), as a Mac window closes. In the desktop window it is Ctrl-W.
+    public static func isReservedForMacInZen(keyCode: Int, flags: UInt) -> Bool {
+        if isReservedForMac(keyCode: keyCode, flags: flags) { return true }
+        let others = shiftFlag | controlFlag | optionFlag
+        return keyCode == kVK_ANSI_W && flags & commandFlag != 0 && flags & others == 0
+    }
+
     /// A reserved shortcut went to macOS: Command was used, so releasing it
     /// must not tap the Windows key.
     public mutating func noteReservedShortcut() {
@@ -90,7 +109,7 @@ public struct KeyboardTranslator: Sendable {
         if commandCtrl {
             events.append(.key(qcode: Self.commandCtrlQcode, down: false))
             commandCtrl = false
-        } else if !commandUsed {
+        } else if !commandUsed, windowsKey {
             events += [.key(qcode: "meta_l", down: true), .key(qcode: "meta_l", down: false)]
         }
         return events

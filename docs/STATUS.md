@@ -1,21 +1,179 @@
 # Status
 
-Updated: 2026-12-19 (WP6.10 Log/Terminal page ✅ (agent 0.0.30, events.v1 + shell.v1): boot steps, Windows events with severity filter and an unelevated PowerShell on the VM page; checked live on 'Windows 11' (boot lines, events, `Get-Date` 115 ms, the page in build/app); Menus and popups in Zen with the atlas on: WinUI menus (Notepad's File/Edit/View) are separate owned popup windows the host never mirrored, so with the atlas on they opened in Windows but never on the Mac; transients now get non-activating Zen windows drawn from their slot, near-black margin keyed out, clicks sent without Activate; owner checked on 'Windows 11' ("Menus work", "Look right"); window controls and an elevated cmd's close worked, the session agent runs elevated; UAC prompts in Zen (D19, agent 0.0.28): Windows keeps its secure desktop; the agent's SYSTEM watcher reports it and the prompt's rectangle, and Zen shows one small "User Account Control" window cropped to the prompt while program windows hold their picture and input; checked live on 'Windows 11', owner clicked Yes; Windows' pointer kept out of Zen (agent 0.0.26, `SetPointerHidden` lease): the agent blanks Windows' system cursors while Zen holds it and restores them on every way out; checked live on 'Windows 11' with the atlas on and off (pointer absent from Zen's scanout, present in desktop mode); Rainbow Six Siege exited 42 through FineWine's runner: Seemless's launch job refused Ubisoft Connect's breakaway start (error 5); agent 0.0.25 allows breakaway; on 'Windows 11' Ubisoft Connect now starts and the game waits for it; next stop "Steam info is not available" (FineWine's Steam bridge); FineWine runner survives a closed stdout/stderr: it aborted on EPIPE (`NSFileHandleOperationException` from `FileHandle.write`) three times on 2026-12-15 when FineWine had closed its pipe, e.g. on a progress note; output now goes through `write(2)` and is dropped once the reader is gone, exit status and result file unchanged, contract test added; No more "ms-gamingoverlay" prompt when a game starts on Lean VMs: agent 0.0.24 turns Game DVR off while the Xbox Game Bar is absent (policy, default profile, user), Lean recipe `registry/game-dvr.reg` for new installs; reproduced and fixed on wp42 with a renamed fullscreen test program, seen in screendumps; Monitor resolution: Windows' resolution follows the Mac's built-in display by default (points with standard scaling, pixels with Retina), per-VM override in VM Settings ▸ Display and `vm set --resolution auto|WxH`; Zen, the VM start and the desktop window ask again until Windows takes it; checked on p2 at boot (1920×1080 saved → 1512×982), Zen's re-ask not run on a VM; WP7.1 game mode: a full-screen Windows game in Zen goes native macOS full screen after 500 ms in front, letterboxed, MetalFX-upscaled when smaller than the screen, and leaves when the game does; agent 0.0.23 takes the atlas overlay down while a game is in front (it hid full-screen games in black), detects exclusive mode changes and SDL-style windows; checked on wp42 and p2 with `guest/tools/fullscreentest`, per-app hosts on and off; the picture not seen by eye; Runner shows the VM's screen when Windows hasn't started after 60 s, then restarts it once at 3 min, both as `vm:` lines; agent 0.0.22 forces programs closed 15 s into a Seemless shutdown. Owner's second failed Play fixed: quitting Seemless cut Windows' shutdown short (power button only, 30 s), so the next boot stopped in the firmware; quit and Stop now ask Windows through the agent over Zen's held connection and wait 90 s, and the runner restarts a VM it started whose Windows never began within 3 min; FineWine VM loading progress: the runner prints `seemless: vm: …` steps (starting Seemless, starting/resuming the VM, waiting for Windows, updating Seemless Tools, ready) for FineWine's loading window, pinned in §2A.12 with fixtures, a VM held by another process fails in 2 s; checked cold on wp42 through build/app; Runner work no longer flashes the desktop window: owner's first real Play showed Seemless's desktop window opening and closing every ~2 s while FineWine prepared the game; Zen now holds with no window while the runner uses the VM (`RunnerZenHold`), checked on wp42 through build/app, and Windows' AutoPlay toasts for Seemless's own drives (SLFILE, SLRUN, game disks now labelled SLGAME) are dismissed by the app; WP6.9e runner `play` done: Mac game folders mounted in Windows as exFAT game disks, writes applied after a clean unmount or kept pending, every exit path checked on wp42 with stand-ins, agent 0.0.21; `--deps auto` installs Steam's declared redistributables; works through the app, Seemless quit mid-game checked; FineWine's Steam Play stand-in passes through `play` (21 s cold, 38 Steam calls, 0 refused); real Steam left to the owner; Automatic guest tools updates: an agent older than the bundled tools is updated in place with no user action (app, `vm run`, FineWine runner/broker; never downgraded; backoff; Zen survives the restart); on the p2 test VM `vm run` updated 0.0.17 → 0.0.19 at boot in 9 s and the broker updated 0.0.19 → 0.0.20 over its own connection before a `channel`; the app/Zen path not run on a VM; WP6.9d runner `run-file` (§2A.10): Mac `.exe`/`.msi` on a read-only `SLFILE` USB drive, run unelevated; works through the app on wp42. WP6.9c runner byte channels (`channel.v1`, §2A.9): runner `channel` hot-adds a virtio-serial port with a QEMU socket in `/tmp/seemless-<uid>/chan/`, agent 0.0.20 `PrepareChannel` lets unelevated programs open it; on wp42 an unelevated program echoes 16 B and 4 KiB messages byte for byte (p50 ≈ 0.1 ms), also through the app: the bundled runner started Seemless and the stopped VM and returned the channel in 14 s; Real peripherals only, non-optional (docs/spikes/real-input-only.md): host input gate, QEMU patch 0006 (guest input only on the inherited seemless-input monitor), Seemless's own input automation in debug builds only, agent 0.0.19 drops injected guest input; checked on wp42 and with the owner's real keyboard and trackpad; Guest tools in the release and a tools CD for VMs without an agent (agent 0.0.18): the owner's release-built 'Windows 11' installed its agent, NetKVM, vioserial and viogpu3d by itself at start, `agent info` answers; every New VM path waits for the drivers; WP6.9 Track S: FineWine runner built; agent 0.0.17 `process.v1` starts programs unelevated with Explorer as parent, exit codes, job-tree waiting, terminate; `seemless-finewine-runner` in the bundle, app broker, Settings ▸ General ▸ FineWine; on 'Windows 11' `cmd.exe /c exit 7` gives 7, Notepad from a stopped VM appears as its own Mac app, closing it gives 0, SIGTERM 143; contract test passes; nothing checked by eye; FineWine runner: owner decided Q1–Q9 (FineWine side built in parallel, programs installed in the VM, shared VMs), runner contract v1 pinned, D18 Decided except the untried unelevated guest launch, WP6.9 in two parallel tracks; nothing built; Windows system sounds off by default (agent 0.0.16): only programs make sound; per-VM setting turns Windows' default scheme back on, also while running; checked on 'Windows 11' through the registry and the captured audio stream, not by ear; WP7.10e part: D3D12 pipeline cache (host PSO repeat −99%, variant −91–94%), Metal 4 gap profiled (DXIL at parity, DXBC/airconv +40% from fragment argument emission); Windows notifications on the Mac: guest toasts reach `seemlessctl agent notifications` on 'Windows 11' (agent 0.0.15, notifications.v1), the app posts them under the program's name; the macOS banner and click not checked by eye; Present as a physical PC: per-VM hardware identity (SMBIOS, ACPI OEM IDs, disk model via `patches/qemu/0004`, no hypervisor flag via `patches/qemu/0005`), off by default, checked on wp42 with `vm probe-identity`; Zen bench: `seemlessctl bench zen`, and Zen now draws only the windows that changed: presents −60/−89 %, Seemless CPU −24 % with 4 windows / 1 live, no WindowServer regression across interleaved repeats; tools update hang: QEMU virtio-serial bug fixed (`patches/qemu/0003`), host waits for the old agent to stop; App stack: DXMT umbrella is the app's D3D12 (vkd3d-proton a per-VM fallback), Apple's converter bundled unmodified, D3D11 181/181, ladder + sm66 pass on host and guest; Q12: published agent built with LLVM-MinGW (`aarch64-pc-windows-gnullvm`), no Microsoft CRT/SDK; live checks on 'Windows 11' match the MSVC build; WP7.10b part 2: DXIL through Apple's Metal Shader Converter 4.0.4, SM 6.6 + 16-bit, ladder + new sm66 compute check pass on host and guest; bundling waits for DXMT D3D12 in the app's stack; Minimal VM page and program filters: the Programs grid is the page, details in Info, filters Apps/Desktop/Store/Recent/System Tools/All saved per VM; Programs view: installed programs grid on the VM page, ListApps/Launch in agent 0.0.13; D17 for the app shell and kit: no `SEEMLESS_*` environment reads left; settings, typed launch arguments and `seemlessctl` options instead; D17 for Zen: Zen and per-app host switches are settings (`display.json`, `developer.json`), not environment variables; WP7.10d: D3D12 on a Metal 4 core by default (Metal 3 as a per-VM setting; no environment switches), ladder passes host + guest, slower than Metal 3 on draw-heavy lists; WP7.10b part 1: DXMT runs D3D12 in the guest, DXIL on, no overrides, frames = host; Agent robustness: guest never sleeps, session agent elevated, agent 0.0.12; Q13: the app downloads UTM's signed guest graphics driver, verified by SHA-256; WP7.10c: `seemlessctl bench d3d12`, vkd3d-proton baseline in `docs/bench/`; WP7.10a: DXMT's D3D12 built natively in one umbrella, host ladder rungs 1–3 pass; WP7.6: D3D12 route decided (D3c), DXIL passes in the guest with host overrides; WP5.3: Zen focus and input on the real agent, test script passes on wp42; WP5.2: Zen on the real agent's window feed, verified on wp42; WP6.8: per-app host processes, checked on a real Windows VM, the default; WP6.8b: program icons and Store-app names, agent 0.0.11; S5: atlas feasibility, design changed; WP5.4: tier 1 atlas, agent 0.0.10, one visual step left to the owner)
+Updated: 2026-12-20 (FineWine's Steam bridge across a VM rebuilt from source (FineWine repo): fwsteam.exe, fwsteam-proxy, fwsteam-send and stand-ins for x64 **and 32-bit** games (Ubisoft's 32-bit starter); tested on the Mac against the real Steam as a 64-bit and a 32-bit game, checked in the VM as a 64-bit and a 32-bit program with a test exe, installed in FineWine.app, Siege not yet tried, see Open; Runner launches survive Zen ending (agent 0.0.31): Zen handing over to the desktop window dropped the launch's connection and left fwsteam, Ubisoft's starter and Ubisoft Connect running unfollowed (Siege #21), so the next Play failed; the agent now holds a runner launch 120 s (`hold_ms`) and the broker adopts it on the next connection (`AdoptProcess`), else the agent ends it; agent, mock and runner contract tests pass, not run on the VM; Black windows in Zen's atlas (agent 0.0.31): a window WGC refused once (`E_INVALIDARG`, 4 windows in the Siege runs) or whose frames stayed transparent (Ubisoft Connect's layered `uplay_start`) was left out of the atlas for good and showed black; the atlas now asks again with backoff and then draws such windows with `PrintWindow`; capture tests pass and the agent builds, not checked on the VM; ⌘ shortcuts in Zen: ⌘C/⌘V/⌘X/⌘Z/⌘A… now reach Windows as Ctrl shortcuts in Zen windows too (Zen used to send ⌘ as the Windows key, so ⌘V was Win-V), and a lone ⌘ tap no longer opens Start by default in Zen or the desktop window (per-VM setting, `seemlessctl zen --windows-key`); kit tests and app build pass, not tried on a VM; Rainbow Six Siege: FineWine's runtime rebuild dropped its Steam bridge across a VM, so FineWine refused the game before Seemless; FineWine's bridge install now keeps and restores it, see Open; WP6.10 Log/Terminal page ✅ (agent 0.0.30, events.v1 + shell.v1): boot steps, Windows events with severity filter and an unelevated PowerShell on the VM page; checked live on 'Windows 11' (boot lines, events, `Get-Date` 115 ms, the page in build/app); Menus and popups in Zen with the atlas on: WinUI menus (Notepad's File/Edit/View) are separate owned popup windows the host never mirrored, so with the atlas on they opened in Windows but never on the Mac; transients now get non-activating Zen windows drawn from their slot, near-black margin keyed out, clicks sent without Activate; owner checked on 'Windows 11' ("Menus work", "Look right"); window controls and an elevated cmd's close worked, the session agent runs elevated; UAC prompts in Zen (D19, agent 0.0.28): Windows keeps its secure desktop; the agent's SYSTEM watcher reports it and the prompt's rectangle, and Zen shows one small "User Account Control" window cropped to the prompt while program windows hold their picture and input; checked live on 'Windows 11', owner clicked Yes; Windows' pointer kept out of Zen (agent 0.0.26, `SetPointerHidden` lease): the agent blanks Windows' system cursors while Zen holds it and restores them on every way out; checked live on 'Windows 11' with the atlas on and off (pointer absent from Zen's scanout, present in desktop mode); Rainbow Six Siege exited 42 through FineWine's runner: Seemless's launch job refused Ubisoft Connect's breakaway start (error 5); agent 0.0.25 allows breakaway; on 'Windows 11' Ubisoft Connect now starts and the game waits for it; next stop "Steam info is not available" (FineWine's Steam bridge); FineWine runner survives a closed stdout/stderr: it aborted on EPIPE (`NSFileHandleOperationException` from `FileHandle.write`) three times on 2026-12-15 when FineWine had closed its pipe, e.g. on a progress note; output now goes through `write(2)` and is dropped once the reader is gone, exit status and result file unchanged, contract test added; No more "ms-gamingoverlay" prompt when a game starts on Lean VMs: agent 0.0.24 turns Game DVR off while the Xbox Game Bar is absent (policy, default profile, user), Lean recipe `registry/game-dvr.reg` for new installs; reproduced and fixed on wp42 with a renamed fullscreen test program, seen in screendumps; Monitor resolution: Windows' resolution follows the Mac's built-in display by default (points with standard scaling, pixels with Retina), per-VM override in VM Settings ▸ Display and `vm set --resolution auto|WxH`; Zen, the VM start and the desktop window ask again until Windows takes it; checked on p2 at boot (1920×1080 saved → 1512×982), Zen's re-ask not run on a VM; WP7.1 game mode: a full-screen Windows game in Zen goes native macOS full screen after 500 ms in front, letterboxed, MetalFX-upscaled when smaller than the screen, and leaves when the game does; agent 0.0.23 takes the atlas overlay down while a game is in front (it hid full-screen games in black), detects exclusive mode changes and SDL-style windows; checked on wp42 and p2 with `guest/tools/fullscreentest`, per-app hosts on and off; the picture not seen by eye; Runner shows the VM's screen when Windows hasn't started after 60 s, then restarts it once at 3 min, both as `vm:` lines; agent 0.0.22 forces programs closed 15 s into a Seemless shutdown. Owner's second failed Play fixed: quitting Seemless cut Windows' shutdown short (power button only, 30 s), so the next boot stopped in the firmware; quit and Stop now ask Windows through the agent over Zen's held connection and wait 90 s, and the runner restarts a VM it started whose Windows never began within 3 min; FineWine VM loading progress: the runner prints `seemless: vm: …` steps (starting Seemless, starting/resuming the VM, waiting for Windows, updating Seemless Tools, ready) for FineWine's loading window, pinned in §2A.12 with fixtures, a VM held by another process fails in 2 s; checked cold on wp42 through build/app; Runner work no longer flashes the desktop window: owner's first real Play showed Seemless's desktop window opening and closing every ~2 s while FineWine prepared the game; Zen now holds with no window while the runner uses the VM (`RunnerZenHold`), checked on wp42 through build/app, and Windows' AutoPlay toasts for Seemless's own drives (SLFILE, SLRUN, game disks now labelled SLGAME) are dismissed by the app; WP6.9e runner `play` done: Mac game folders mounted in Windows as exFAT game disks, writes applied after a clean unmount or kept pending, every exit path checked on wp42 with stand-ins, agent 0.0.21; `--deps auto` installs Steam's declared redistributables; works through the app, Seemless quit mid-game checked; FineWine's Steam Play stand-in passes through `play` (21 s cold, 38 Steam calls, 0 refused); real Steam left to the owner; Automatic guest tools updates: an agent older than the bundled tools is updated in place with no user action (app, `vm run`, FineWine runner/broker; never downgraded; backoff; Zen survives the restart); on the p2 test VM `vm run` updated 0.0.17 → 0.0.19 at boot in 9 s and the broker updated 0.0.19 → 0.0.20 over its own connection before a `channel`; the app/Zen path not run on a VM; WP6.9d runner `run-file` (§2A.10): Mac `.exe`/`.msi` on a read-only `SLFILE` USB drive, run unelevated; works through the app on wp42. WP6.9c runner byte channels (`channel.v1`, §2A.9): runner `channel` hot-adds a virtio-serial port with a QEMU socket in `/tmp/seemless-<uid>/chan/`, agent 0.0.20 `PrepareChannel` lets unelevated programs open it; on wp42 an unelevated program echoes 16 B and 4 KiB messages byte for byte (p50 ≈ 0.1 ms), also through the app: the bundled runner started Seemless and the stopped VM and returned the channel in 14 s; Real peripherals only, non-optional (docs/spikes/real-input-only.md): host input gate, QEMU patch 0006 (guest input only on the inherited seemless-input monitor), Seemless's own input automation in debug builds only, agent 0.0.19 drops injected guest input; checked on wp42 and with the owner's real keyboard and trackpad; Guest tools in the release and a tools CD for VMs without an agent (agent 0.0.18): the owner's release-built 'Windows 11' installed its agent, NetKVM, vioserial and viogpu3d by itself at start, `agent info` answers; every New VM path waits for the drivers; WP6.9 Track S: FineWine runner built; agent 0.0.17 `process.v1` starts programs unelevated with Explorer as parent, exit codes, job-tree waiting, terminate; `seemless-finewine-runner` in the bundle, app broker, Settings ▸ General ▸ FineWine; on 'Windows 11' `cmd.exe /c exit 7` gives 7, Notepad from a stopped VM appears as its own Mac app, closing it gives 0, SIGTERM 143; contract test passes; nothing checked by eye; FineWine runner: owner decided Q1–Q9 (FineWine side built in parallel, programs installed in the VM, shared VMs), runner contract v1 pinned, D18 Decided except the untried unelevated guest launch, WP6.9 in two parallel tracks; nothing built; Windows system sounds off by default (agent 0.0.16): only programs make sound; per-VM setting turns Windows' default scheme back on, also while running; checked on 'Windows 11' through the registry and the captured audio stream, not by ear; WP7.10e part: D3D12 pipeline cache (host PSO repeat −99%, variant −91–94%), Metal 4 gap profiled (DXIL at parity, DXBC/airconv +40% from fragment argument emission); Windows notifications on the Mac: guest toasts reach `seemlessctl agent notifications` on 'Windows 11' (agent 0.0.15, notifications.v1), the app posts them under the program's name; the macOS banner and click not checked by eye; Present as a physical PC: per-VM hardware identity (SMBIOS, ACPI OEM IDs, disk model via `patches/qemu/0004`, no hypervisor flag via `patches/qemu/0005`), off by default, checked on wp42 with `vm probe-identity`; Zen bench: `seemlessctl bench zen`, and Zen now draws only the windows that changed: presents −60/−89 %, Seemless CPU −24 % with 4 windows / 1 live, no WindowServer regression across interleaved repeats; tools update hang: QEMU virtio-serial bug fixed (`patches/qemu/0003`), host waits for the old agent to stop; App stack: DXMT umbrella is the app's D3D12 (vkd3d-proton a per-VM fallback), Apple's converter bundled unmodified, D3D11 181/181, ladder + sm66 pass on host and guest; Q12: published agent built with LLVM-MinGW (`aarch64-pc-windows-gnullvm`), no Microsoft CRT/SDK; live checks on 'Windows 11' match the MSVC build; WP7.10b part 2: DXIL through Apple's Metal Shader Converter 4.0.4, SM 6.6 + 16-bit, ladder + new sm66 compute check pass on host and guest; bundling waits for DXMT D3D12 in the app's stack; Minimal VM page and program filters: the Programs grid is the page, details in Info, filters Apps/Desktop/Store/Recent/System Tools/All saved per VM; Programs view: installed programs grid on the VM page, ListApps/Launch in agent 0.0.13; D17 for the app shell and kit: no `SEEMLESS_*` environment reads left; settings, typed launch arguments and `seemlessctl` options instead; D17 for Zen: Zen and per-app host switches are settings (`display.json`, `developer.json`), not environment variables; WP7.10d: D3D12 on a Metal 4 core by default (Metal 3 as a per-VM setting; no environment switches), ladder passes host + guest, slower than Metal 3 on draw-heavy lists; WP7.10b part 1: DXMT runs D3D12 in the guest, DXIL on, no overrides, frames = host; Agent robustness: guest never sleeps, session agent elevated, agent 0.0.12; Q13: the app downloads UTM's signed guest graphics driver, verified by SHA-256; WP7.10c: `seemlessctl bench d3d12`, vkd3d-proton baseline in `docs/bench/`; WP7.10a: DXMT's D3D12 built natively in one umbrella, host ladder rungs 1–3 pass; WP7.6: D3D12 route decided (D3c), DXIL passes in the guest with host overrides; WP5.3: Zen focus and input on the real agent, test script passes on wp42; WP5.2: Zen on the real agent's window feed, verified on wp42; WP6.8: per-app host processes, checked on a real Windows VM, the default; WP6.8b: program icons and Store-app names, agent 0.0.11; S5: atlas feasibility, design changed; WP5.4: tier 1 atlas, agent 0.0.10, one visual step left to the owner)
 
-## Open: FineWine's side of the runner is lost (2026-12-18)
+## Open: Rainbow Six Siege through FineWine's Steam bridge (2026-12-20)
 
-FineWine refuses "Seemless VM": "Its description is in a format this
-version of FineWine doesn't know". Seemless's `runtime.json` matches §2A.1
-(format 3, checked on this Mac). The FineWine build in `/Applications`
-(from a fresh clone of github.com/stoicswe/FineWine, 2026-12-18) has
-`RuntimeManifest.currentFormat = 2` and no runner code: Track F was never
-committed. It was in the uncommitted worktree
-`~/Github/Endfield_FineWine/.claude/worktrees/ecstatic-morse-5aded9`, which
-no longer exists (no pushed branch, no Time Machine). Track F has to be
-rebuilt in the FineWine repo against §2A; the Track F hand-over and the S9
-add-on patch survive in Claude's side-session notes
-(`finewine-runner-track-f.md`, `S9-runner-steam-ecstatic-morse.patch`). No
-Seemless change needed; do not lower `formatVersion`.
+Owner's Play of Rainbow Six Siege on 'Windows 11' failed in FineWine before
+reaching Seemless: "none of FineWine's runtimes has the Steam bridge for a
+VM". Cause (FineWine, not Seemless): FineWine's runtime was rebuilt on
+2026-12-20 09:54 and `build-steam-bridge.sh install` deleted
+`lib/steam-bridge` with its hand-kept `vm/` (fwsteam-proxy, fwsteam-send,
+ntdll.so, fwsteam.exe, guest/steamclient64.dll; sources lost, README), so
+the FineWine.app installed at 11:49 has no bridge across a VM
+(`WineRuntime.steamVMBridge` is nil). Fixed in the FineWine repo (uncommitted):
+the install step keeps `vm/` across rebuilds, puts it back from
+`build/steam-vm-bridge-saved/` (checked against its `SHA256SUMS`) and warns
+otherwise; `build-app.sh` warns when the bundled runtime lacks it.
+`build/finewine-runtime/lib/steam-bridge/vm` is restored (checksums OK).
+The installed app got the folder from the saved copy with FineWine quit
+(backup `FineWine/build/installed-backup/FineWine-2026-12-20-1229-1731f43-no-vm-bridge.app`),
+re-signed ad hoc, `codesign --verify --deep --strict` passes, checksums
+OK.
+- Owner's next Play (12:35, 12:36): FineWine found the bridge, the runner's
+  `play` started `fwsteam.exe`, and the game exited 42 after 11 s, 0 Steam
+  calls. Ubisoft's `game_starter_log.txt` (read through the runner with an
+  unelevated PowerShell): "Failed to initialize Steam API", then "Failed to
+  start Uplay executable, error code: 5" again. Cause: FineWine's
+  `fwsteam.exe` puts the game in a second job of its own,
+  `SetInformationJobObject(…, JobObjectExtendedLimitInformation)` with
+  LimitFlags 0x2000 (kill on close) only (VA 0x1400021e4), so Ubisoft's
+  breakaway start is refused as it was in Seemless's job before agent
+  0.0.25. Sources lost, so the binary is patched to 0x2800
+  (`FineWine/scripts/lib/patch-fwsteam-breakaway.py`, saved copy,
+  `build/finewine-runtime` and the installed app re-signed; original kept).
+  The new fingerprint makes FineWine put the guest files in again on the
+  next Play.
+- Owner's Play at 12:42 with the patch: FineWine re-sent its guest files
+  (`d:\fwsteam.exe` installed itself), the game started, and Ubisoft
+  Connect started (`upc.exe` as its own Mac app). Breakaway is fixed: no
+  "error code: 5" any more. Next stop, in Ubisoft's `launcher_log.txt`:
+  "StartReqError … code: 100 … Unable to locate interface factory in
+  steamclient.dll", then "Steam info is not available." in
+  `game_starter_log.txt`; proxy 0 calls. Cause: `RainbowSix.exe` (x64)
+  loads Ubisoft's `upc_r2_loader64.dll`, and every Ubisoft DLL, 64-bit
+  ones included, starts the **32-bit** starter
+  `C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\UbisoftGameLauncher.exe`
+  (PE 014C; only the starters themselves name `UbisoftGameLauncher64.exe`).
+  The starter uses the 32-bit `steam_api.dll` (10.87.46.89), which reads
+  `HKCU\Software\Valve\Steam\ActiveProcess\SteamClientDll`: empty, because
+  FineWine's bridge across a VM has only the x64 stand-in
+  (`guest/steamclient64.dll`). This is how Ubisoft Connect works on a real
+  PC too (Steam ships both clients), so steering it to the 64-bit starter
+  would mean patching Ubisoft's binaries (their updater undoes it). Needed:
+  a 32-bit stand-in `steamclient.dll` in FineWine (sources of the x64 one,
+  fwsteam and the proxy are lost; the proxy has a 4 GB `__PAGEZERO`, so it
+  cannot run Wine's wow64 thunks of `lsteamclient.so` on 32-bit addresses
+  as they are). Waiting for the owner's decision (FineWine work, Steamworks
+  SDK licence). Meanwhile Ubisoft Connect sits on "Installing Steam" (it
+  found no Steam): Windows Steam installing itself in the VM would rewrite
+  the `HKCU\Software\Valve\Steam` keys fwsteam relies on. It did: Windows
+  Steam's bootstrapper (`Steam.exe` 2016, 29 files, 4 MB) is in
+  `C:\Program Files (x86)\Steam` since 12:49:28, 10 s after "Zen mode
+  ended", and `HKCU\…\Valve\Steam\SteamInstaller` = `SteamSetup.exe`; not
+  running, `SteamPath`/`SteamExe` still FineWine's (left in place for the
+  owner). All Siege attempts since 2026-12-15 with a timeline and friction
+  list: `build/siege-logs-2026-12-20/README.md` (gitignored).
+- Owner's Play at 12:51 (newest): got furthest. Ubisoft's starter failed
+  Steam again, but Ubisoft Connect started the game anyway ("Game with
+  process id 6096 connected (API version: 2.9.0)" 12:52:00); it quit by
+  itself at 12:52:17 (exit 42 to the runner), no crash report or game log,
+  proxy 0 calls: most likely the missing Steam info, not confirmed. During
+  that Play `dwm.exe` crashed once (12:51:21, `DispBroker.dll` 0xc0000005,
+  restarted 12:51:29; first DWM crash since 12-15), so the atlas lease
+  lapsed and the launch started 10 s late.
+- Ubisoft Connect's window is **black in Zen only**: `PrintWindow` in the
+  guest draws it (Siege art, "Installing Steam"; probe through the runner,
+  714×454 at 399,264). It is a per-pixel-alpha layered window
+  (class `uplay_start`, ex style 0x00080100 = `WS_EX_LAYERED`,
+  `GetLayeredWindowAttributes` fails → `UpdateLayeredWindow`), the kind
+  docs/05 lists for tier 2. The agent log shows no capture error for it
+  (only "window 4 not captured … 0x80070057" at 12:42:44, before upc
+  started), so where the picture is lost (WGC frames, all-transparent
+  frames, or the host's slot) is not known: the app held the agent channel,
+  so `agent atlas --check-pixels` could not run. The guest scanout is black
+  under the atlas overlay, as designed.
+  Agent 0.0.31 draws windows WGC won't give the atlas with `PrintWindow`
+  (docs/05 tier table); to check on the next Play.
+- At 12:49:18 Seemless ended the 12:42 launch with "vm: Zen mode ended";
+  the agent detached it ("host gone, detached (the program keeps
+  running)"), so `fwsteam.exe` and `upc.exe` stayed in Windows. The Play at
+  12:50 then failed: "fwsteam: cannot open the channel
+  app.seemless.chan.steam", exit 91, most likely because the orphaned
+  fwsteam still held the port; at 12:51 the channel opened again. `upc.exe`
+  from 12:42 was still running at 12:52.
+  Why Zen ended: the unified log shows a per-app host process quitting at
+  12:49:18 (`terminate:`), Zen's normal hand-over to the desktop window
+  once the last program window closes. Agent 0.0.31 holds runner launches
+  across that and the broker adopts them (docs/06 "Session agent:
+  processes"); to check on the next Play.
+- Runner `launch` output over 64 KiB/s is dropped by the agent's rate cap
+  (`session/src/process.rs` `MAX_OUTPUT_RATE`), but the broker's note says
+  "over the 4 MiB cap" (`RunnerBroker.swift`): wrong wording.
+- Siege's anti-cheat (BattlEye/EAC) in a VM on ARM is untried.
+- **FineWine's Steam bridge across a VM rebuilt from source** (2026-12-20,
+  owner: "Rebuild the bridge"; FineWine repo, uncommitted,
+  `runtime-extras/steam-bridge/vm/`, its README "The bridge across a VM").
+  New protocol 2 (not the lost one): `fwsteam.exe` (Windows on ARM; job
+  with breakaway allowed, so `patch-fwsteam-breakaway.py` is gone),
+  stand-ins `guest/steamclient64.dll` **and a 32-bit
+  `guest/steamclient.dll`** (Valve's lsteamclient Windows half, built with
+  llvm-mingw, calls sent over the helper's pipe and the `steam` channel),
+  `fwsteam-proxy` + `ntdll.so` (makes the calls with the runtime's own
+  `lsteamclient.so`; the 64-bit table for x64 games, the wow64 table with a
+  4 GB window for 32-bit ones; guest memory fetched page by page and
+  written back), `fwsteam-send`. `build-steam-bridge.sh build install`
+  builds it (llvm-mingw pinned in `finewine-sources.lock`, the same release
+  as Seemless'). Checked on the Mac only (`vm/test/run.sh`, Steam running):
+  as a 64-bit and a 32-bit game, init, `SteamClient020`, pipe, user,
+  SteamID, app id 480, a returned buffer copied into the game, made-up
+  handles refused, proxy ends with the game; `fwsteam-send` against a fake
+  receiver. Installed into /Applications/FineWine.app at 14:37 (owner:
+  "Install it"; FineWine quit first, backup
+  `FineWine/build/installed-backup/FineWine-2026-12-20-1437-before-vm-bridge-rebuild.app`,
+  re-signed ad hoc, `codesign --verify --deep --strict` passes, the same
+  tests pass on the installed files). The owner's Play at 14:47 failed
+  installing the guest files ("fwsteam.exe 5", "copy failed: nothing
+  arrived"): the guest cancelled its channel read every 0.5 s and lost the
+  bytes. Fixed (reads stay pending, never cancelled), then checked in the
+  VM through the runner as FineWine does it: `run-file` + `fwsteam-send`
+  installs both stand-ins (4.6 MB in 0.3 s), and `play` of
+  `vm/test/steamcheck.c` through `fwsteam.exe` and the proxy first crashed
+  (Proton's interface allocator wrote over the stand-in's own vtables; it
+  now has its own pool), then passed as a 64-bit and a 32-bit program
+  (SteamID, app id 480, country, Steam logged on). That build
+  (b73d25c5ad8009f2) is in FineWine.app since 14:56.
+  Owner's Play at 15:02: **Ubisoft's starter now gets Steam info** (no
+  "Failed to initialize Steam API" after 12:51; Ubisoft Connect loads
+  achievements and relaunches the game, pid 5208, "connected (API version
+  2.9.0)" 15:03:03). The game opened its own Steam connection at 15:03:06,
+  Mac Steam printed "CreateFn failed for SteamUser020 User", and the game
+  quit within a second. The Play then hung: the idle 32-bit starter kept
+  fwsteam's job alive (stopped at 15:07 with the runner's `stop`). Not
+  reproduced: Siege's own `steam_api64.dll` in the VM (`vm/test/apicheck.c`,
+  as app 359550) gets SteamAPI_Init, SteamUser020 and the SteamID; on the
+  Mac, `SteamUser020`, two programs at once, and a second program after
+  the first shut Steam down all work. With the proxy logging every
+  connection's calls (15:13 run): the game passes `GetISteamUser(user,
+  pipe)` the wrong way round, which only works while both are 1; in the
+  shared proxy the starter held pipe 1 and the game got pipe 2. Fix: one
+  proxy worker process per game process, each with its own lsteamclient
+  and Mac Steam client library, as on Windows (FineWine build
+  35a9863b02f4b905, in FineWine.app 15:27; Mac tests pass). With it the
+  game gets SteamUser020 and its SteamID (15:16 run). **Siege then stops
+  on its anti-cheat, which cannot run on Windows on ARM:** a guest process
+  trace shows RainbowSix.exe → UbisoftGameLauncher → RainbowSix.exe →
+  `sen_launcher.exe … --launch RainbowSix_BE.exe /belaunch` (Ubisoft
+  Anti-Cheat), and its `sen_service` (exit 1077, never started) and
+  `sen_driver.sys` are x64; Windows on ARM loads no x64 kernel drivers.
+  Easy Anti-Cheat (the game's `install.bat`, skipped by `--deps`) was
+  installed by hand at 15:20 (`EasyAntiCheat_EOS_Setup.exe
+  verify-and-install prod-carnation` through the dependency path) and
+  changed nothing. `--deps` now runs `.bat`/`.cmd` installers too (kit
+  `GameDependencies`, service `validate_dependency_path` /
+  `validate_dependency_command_line`, run through `cmd.exe /d /v:off /s
+  /c`; cmd metacharacters refused in the arguments, `%`/`!`/`^` in the
+  path; tests `--filter GameDependency`, `cargo test -p svc installer`);
+  in the working tree with agent 0.0.31, not yet tried in a VM (the
+  installed Seemless.app has the 2026-12-19 agent). Open: a Play whose
+  game ends while Ubisoft's starter stays idle never ends (fwsteam waits
+  for an empty job). Also seen: Windows Steam is running in the VM (since
+  14:49; installed by Ubisoft Connect's "Installing Steam"), and the
+  installed Seemless.app still has the 2026-12-19 guest tools (no agent
+  0.0.31), so "Zen mode ended" killed the 14:58 Play.
+
+FineWine's runner side (Track F, lost on 2026-12-18) has since been rebuilt
+in the FineWine repo: it reads `runtime.json` format 3.
 
 ## Done
 

@@ -8,7 +8,7 @@ import SeemlessKit
 struct ZenCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "zen",
-        abstract: "Show or change a VM's Zen settings (read when Zen starts).",
+        abstract: "Show or change a VM's Zen and keyboard settings (read when Zen starts).",
         subcommands: [Settings.self], defaultSubcommand: Settings.self)
 
     struct Settings: AsyncParsableCommand {
@@ -26,6 +26,10 @@ struct ZenCommand: AsyncParsableCommand {
         var notifications: String?
         @Option(help: ArgumentHelp("Share the Mac clipboard with Windows (Mac → Windows): on or off.", valueName: "on|off"))
         var clipboard: String?
+        @Option(help: ArgumentHelp("Keyboard: mac (⌘ shortcuts act as Ctrl, ⌘C/⌘V copy and paste) or pc (⌘ is the Windows key).", valueName: "mac|pc"))
+        var keyboard: String?
+        @Option(help: ArgumentHelp("Mac keyboard: a lone ⌘ tap is the Windows key (opens Start): on or off (default off).", valueName: "on|off"))
+        var windowsKey: String?
 
         func run() async throws {
             let files = vm.files
@@ -38,6 +42,11 @@ struct ZenCommand: AsyncParsableCommand {
             if let atlas { p.zenAtlas = try onOff(atlas, "--atlas") }
             if let notifications { p.notifications = try onOff(notifications, "--notifications") }
             if let clipboard { p.clipboard = try onOff(clipboard, "--clipboard") }
+            if let keyboard {
+                guard let k = KeyboardStyle(rawValue: keyboard) else { throw ValidationError("--keyboard must be mac or pc") }
+                p.keyboard = k
+            }
+            if let windowsKey { p.windowsKey = try onOff(windowsKey, "--windows-key") }
             if let scaling {
                 guard let s = DisplayScaling(rawValue: scaling) else { throw ValidationError("--scaling must be standard or retina") }
                 p.scaling = s
@@ -49,6 +58,8 @@ struct ZenCommand: AsyncParsableCommand {
             print("resolution \(p.resolution) (seemlessctl vm set --resolution)")
             print("notifications \(p.notifications ? "on" : "off")")
             print("clipboard \(p.clipboard ? "on" : "off") (Mac → Windows)")
+            print("keyboard  \(p.keyboard.rawValue) (\(p.keyboard == .mac ? "⌘ shortcuts act as Ctrl" : "⌘ is the Windows key"))")
+            print("windows-key \(p.windowsKey ? "on" : "off") (a lone ⌘ tap opens Start\(p.keyboard == .pc ? "; pc keyboard: ⌘ is always the Windows key" : ""))")
         }
     }
 }

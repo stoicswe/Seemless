@@ -20,7 +20,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -28,7 +28,11 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
-use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SelectObject,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -38,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, Result, factory, w};
 
 use crate::layout::Layout;
-use crate::model::{Nudge, Readiness, Reporter, all_transparent};
+use crate::model::{GDI_INTERVAL, GDI_MAX_SIDE, Nudge, Readiness, Reporter, all_transparent, make_opaque};
 use crate::{Command, Event, Target};
 
 /// The session agent's handle on the atlas thread.
@@ -71,6 +75,8 @@ const IDLE: Duration = Duration::from_millis(8);
 const RETRY: Duration = Duration::from_secs(2);
 /// Sample size for the "all transparent" check: three 8×8 blocks.
 const PROBE: u32 = 8;
+/// `PrintWindow`'s flag for windows drawn by DirectComposition or DWM.
+const PW_RENDERFULLCONTENT: u32 = 2;
 
 struct Gpu {
     device: ID3D11Device,
@@ -85,12 +91,27 @@ struct Gpu {
     clears: u32,
 }
 
-struct Cap {
-    hwnd: HWND,
+/// A window's WGC capture.
+struct Wgc {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     /// The pool's frame size.
     size: SizeInt32,
+}
+
+impl Drop for Wgc {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+struct Cap {
+    hwnd: HWND,
+    /// None: drawn with `PrintWindow` (WGC refused it, or its frames stay
+    /// transparent), next at `gdi_next`.
+    wgc: Option<Wgc>,
+    gdi_next: Instant,
     /// The newest frame's content, copied out of the pool.
     latest: Option<ID3D11Texture2D>,
     content: (u32, u32),
@@ -103,10 +124,18 @@ struct Cap {
     ready: Readiness,
 }
 
-impl Drop for Cap {
-    fn drop(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+impl Cap {
+    fn gdi(hwnd: u64, now: Instant) -> Self {
+        Cap {
+            hwnd: HWND(hwnd as usize as *mut _),
+            wgc: None,
+            gdi_next: now,
+            latest: None,
+            content: (0, 0),
+            pending: 0,
+            in_both: None,
+            ready: Readiness::new(now),
+        }
     }
 }
 
@@ -114,8 +143,10 @@ struct Atlas<F: Fn(Event)> {
     out: F,
     gpu: Option<Gpu>,
     caps: HashMap<u64, Cap>,
-    /// Windows WGC refused; not tried again while they stay listed.
-    refused: HashMap<u64, u64>,
+    /// Windows WGC refused; asked again with backoff while they stay listed.
+    refused: HashMap<u64, crate::model::Refused>,
+    /// Scratch pixels for `PrintWindow`-drawn windows.
+    gdi_buf: Vec<u8>,
     targets: Vec<Target>,
     shown: bool,
     /// The overlay window is visible (after the first present).
@@ -136,6 +167,7 @@ impl<F: Fn(Event)> Atlas<F> {
             gpu: None,
             caps: HashMap::new(),
             refused: HashMap::new(),
+            gdi_buf: Vec::new(),
             targets: Vec::new(),
             shown: false,
             visible: false,
@@ -358,30 +390,65 @@ impl<F: Fn(Event)> Atlas<F> {
 
         // Captures follow the target list.
         self.caps.retain(|id, _| self.targets.iter().any(|t| t.id == *id));
-        self.refused.retain(|id, hwnd| self.targets.iter().any(|t| t.id == *id && t.hwnd == *hwnd));
+        self.refused.retain(|id, r| self.targets.iter().any(|t| t.id == *id && t.hwnd == r.hwnd));
         for t in &self.targets {
             if self.caps.get(&t.id).is_some_and(|c| c.hwnd.0 as usize as u64 != t.hwnd) {
                 self.caps.remove(&t.id);
             }
-            if self.caps.contains_key(&t.id) || self.refused.contains_key(&t.id) {
+            if self.caps.contains_key(&t.id) || self.refused.get(&t.id).is_some_and(|r| !r.due(now)) {
+                continue;
+            }
+            if self.refused.get(&t.id).is_some_and(|r| r.give_up()) {
+                self.refused.remove(&t.id);
+                log(&self.out, format!("window {}: WGC keeps refusing it; drawing it with PrintWindow", t.id));
+                self.caps.insert(t.id, Cap::gdi(t.hwnd, now));
                 continue;
             }
             match start_capture(g, t.hwnd, now) {
                 Ok(c) => {
+                    if let Some(r) = self.refused.remove(&t.id) {
+                        log(&self.out, format!("window {} captured (try {})", t.id, r.tries() + 1));
+                    }
                     self.caps.insert(t.id, c);
                 }
-                Err(e) => {
-                    log(&self.out, format!("window {} not captured: {e}", t.id));
-                    self.refused.insert(t.id, t.hwnd);
-                }
+                Err(e) => match self.refused.get_mut(&t.id) {
+                    // Quiet: said once.
+                    Some(r) => r.again(now),
+                    None => {
+                        log(&self.out, format!("window {} not captured yet: {e}; trying again", t.id));
+                        self.refused.insert(t.id, crate::model::Refused::new(t.hwnd, now));
+                    }
+                },
             }
         }
 
         // Newest frame of each window into its own texture.
         let mut restart = Vec::new();
         for (id, c) in self.caps.iter_mut() {
+            let Some(wgc) = c.wgc.as_mut() else {
+                if now >= c.gdi_next {
+                    c.gdi_next = now + GDI_INTERVAL;
+                    if let Some((w, h)) = print_window(c.hwnd, &mut self.gdi_buf) {
+                        if c.latest.is_none() || c.content != (w, h) {
+                            c.latest = Some(texture(&g.device, w, h)?);
+                            c.content = (w, h);
+                        }
+                        let latest = c.latest.as_ref().expect("just made");
+                        unsafe { g.ctx.UpdateSubresource(latest, 0, None, self.gdi_buf.as_ptr() as *const _, w * 4, 0) };
+                        c.ready.frame(false);
+                        c.pending = 2;
+                    }
+                }
+                continue;
+            };
+            if c.ready.stuck(now) {
+                log(&self.out, format!("window {id}: WGC frames stay transparent; drawing it with PrintWindow"));
+                c.wgc = None;
+                c.gdi_next = now;
+                continue;
+            }
             let mut newest: Option<Direct3D11CaptureFrame> = None;
-            while let Ok(f) = c.pool.TryGetNextFrame() {
+            while let Ok(f) = wgc.pool.TryGetNextFrame() {
                 newest = Some(f);
             }
             if let Some(f) = newest {
@@ -389,10 +456,10 @@ impl<F: Fn(Event)> Atlas<F> {
                 if cs.Width <= 0 || cs.Height <= 0 {
                     continue;
                 }
-                if cs.Width != c.size.Width || cs.Height != c.size.Height {
+                if cs.Width != wgc.size.Width || cs.Height != wgc.size.Height {
                     // Resized: the pool follows, the next frame is the new size.
-                    c.size = cs;
-                    c.pool.Recreate(&g.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, cs)?;
+                    wgc.size = cs;
+                    wgc.pool.Recreate(&g.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, cs)?;
                     continue;
                 }
                 let (w, h) = (cs.Width as u32, cs.Height as u32);
@@ -574,7 +641,64 @@ fn start_capture(g: &Gpu, hwnd: u64, now: Instant) -> Result<Cap> {
     let _ = session.SetIsCursorCaptureEnabled(false);
     let _ = session.SetIsBorderRequired(false);
     session.StartCapture()?;
-    Ok(Cap { hwnd: h, pool, session, size, latest: None, content: (0, 0), pending: 0, in_both: None, ready: Readiness::new(now) })
+    Ok(Cap {
+        hwnd: h,
+        wgc: Some(Wgc { pool, session, size }),
+        gdi_next: now,
+        latest: None,
+        content: (0, 0),
+        pending: 0,
+        in_both: None,
+        ready: Readiness::new(now),
+    })
+}
+
+/// Draws a window with `PrintWindow(PW_RENDERFULLCONTENT)` into `buf`
+/// (top-down BGRA, opaque): for windows WGC refuses or captures empty.
+/// Its size is the window rectangle; None when Windows can't draw it.
+fn print_window(hwnd: HWND, buf: &mut Vec<u8>) -> Option<(u32, u32)> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r).ok()? };
+    let (w, h) = ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32);
+    if w == 0 || h == 0 || w > GDI_MAX_SIDE || h > GDI_MAX_SIDE {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let drawn = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bmp) if !bits.is_null() => {
+                let old = SelectObject(dc, bmp.into());
+                let ok = PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+                if ok {
+                    let n = (w * h * 4) as usize;
+                    buf.clear();
+                    buf.extend_from_slice(std::slice::from_raw_parts(bits as *const u8, n));
+                    make_opaque(buf);
+                }
+                SelectObject(dc, old);
+                let _ = DeleteObject(bmp.into());
+                ok
+            }
+            _ => false,
+        };
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        drawn.then_some((w, h))
+    }
 }
 
 fn frame_texture(frame: &Direct3D11CaptureFrame) -> Result<ID3D11Texture2D> {

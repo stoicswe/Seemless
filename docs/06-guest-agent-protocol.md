@@ -546,6 +546,24 @@ Win32 side. Envelope 140–144.
   keep running, their exits are no longer reported. The host's
   `GuestProcesses` (SeemlessKit) ends its streams with `.lost` when the
   agent restarts or the connection closes.
+- **Held launches (agent 0.0.31, envelope 153):** a launch started with
+  `LaunchProcess.hold_ms` is *held* instead at the next host Hello, for at
+  most that long (≤ 600 s): its output is dropped, its exit kept, and its
+  id stays in use. Another connection takes it over with `AdoptProcess
+  { launch_id }` → `ProcessStarted` (then the kept `ProcessExited` at once
+  if it ended meanwhile). Not adopted in time, its job is ended (graceful,
+  10 s). The service tells the session agent nothing when a host goes, so
+  an exit sent then may have reached nobody: an exited hold launch is kept
+  for adoption for its hold time too. FineWine's runner launches use
+  120 s (`RunnerBroker.launchHold`): Zen handing over to the desktop
+  window (its last per-app host quit) dropped the launch's connection and
+  left fwsteam, Ubisoft's starter and Ubisoft Connect running unfollowed
+  (Siege attempt #21, 2026-12-20), and the next Play failed (exit 91, the
+  channel still held). Now the broker adopts the launch on whatever holds
+  the channel next (Zen, the desktop window's return watcher, the Log
+  page; `AppModel.runnerFollowAgent`, else entering Zen after 20 s) and
+  keeps doing so across Zen ⇄ desktop switches. Host launch ids start at
+  a random base per `GuestProcesses`, so held ids never collide.
 
 ### Service: game disks (gamedisk.v1, agent 0.0.21)
 
@@ -571,11 +589,14 @@ the service, as SYSTEM, to show it at a folder on C:.
 - At every service start, every recorded mount point is removed.
 - `InstallDependency { path, command_line }` (runner `--deps auto`): runs
   a game's dependency installer as SYSTEM, hidden, and waits (20 min at
-  most) → `DependencyResult { exit_code }`. The path must be `C:\…\x.exe`
-  or `.msi` without `.`/`..` components (router) and below a mount folder
-  the service recorded, a regular file (no reparse point); an `.msi` runs
-  as `msiexec /i "<path>" /qn <command_line>`. Counts against the 4 game
-  disk jobs.
+  most) → `DependencyResult { exit_code }`. The path must be `C:\…\x.exe`,
+  `.msi`, `.bat` or `.cmd` without `.`/`..` components (router) and below a
+  mount folder the service recorded, a regular file (no reparse point); an
+  `.msi` runs as `msiexec /i "<path>" /qn <command_line>`, a batch file
+  (agent 0.0.31) as `cmd.exe /d /v:off /s /c ""<path>" <command_line>"`,
+  with `%`, `!`, `^` refused in its path and cmd's metacharacters
+  (`& | < > ^ % ! ( ) "`, line breaks) in its command line. Counts against
+  the 4 game disk jobs.
 - The host gives each disk its own USB serial (`SLGD<serial>`) and waits
   3 s after an unplug before the next plug: Windows missed a disk plugged
   within about a second of the previous one's unplug.
@@ -936,6 +957,7 @@ Window ids are agent-assigned `u64`s, not raw HWNDs (HWNDs get reused).
 | `ProcessOutput { launch_id, stderr, data }` | G→H | Captured console output, ≤ 4 KiB per chunk |
 | `ProcessExited { launch_id, exit_code, terminated, output_dropped, forced }` | G→H | The launch ended (exit code as Windows reports it, `u32`) |
 | `TerminateProcess { launch_id, force, grace_ms } → Ack` | H→G | End a launch: graceful (`WM_CLOSE`, forced after `grace_ms`, default 10 s) or forced |
+| `AdoptProcess { launch_id } → ProcessStarted` | H→G | Agent 0.0.31: follow a launch started with `hold_ms` whose connection went (see "Session agent: processes"); `INVALID` when not held |
 | `PrepareChannel { name } → Ack` | H→G | Service (channel.v1, agent 0.0.20): let interactive users open the hot-added port `app.seemless.chan.<name>` (see "Service: byte channels"); `INTERNAL` if it never appeared |
 | `MountGameDisk { serial, mount_at } → Ack` | H→G | Service (gamedisk.v1, agent 0.0.21): show the hot-plugged exFAT game disk with that volume serial at folder `mount_at` (see "Service: game disks"); `INVALID` for a refused folder |
 | `UnmountGameDisk { serial, mount_at } → Ack` | H→G | Service (gamedisk.v1): flush and dismount the game disk, remove the mount point; Ack also when it is already gone |

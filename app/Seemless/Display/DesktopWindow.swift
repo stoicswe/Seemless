@@ -94,7 +94,7 @@ final class DesktopSession: NSObject, NSWindowDelegate {
         self.logSizeRequests = logSizeRequests
         let prefs = DisplayPreferences.load(files)
         preferences = prefs
-        translator = KeyboardTranslator(style: prefs.keyboard)
+        translator = KeyboardTranslator(style: prefs.keyboard, windowsKey: prefs.windowsKey)
         let screen = NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let ppp = scaleOverride.map { 1 / $0 } ?? prefs.scaling.pixelsPerPoint(backingScale: screen?.backingScaleFactor ?? 2)
@@ -199,7 +199,7 @@ final class DesktopSession: NSObject, NSWindowDelegate {
         let scalingChanged = prefs.scaling != preferences.scaling
         preferences = prefs
         try? prefs.save(files)
-        translator = KeyboardTranslator(style: prefs.keyboard)
+        translator = KeyboardTranslator(style: prefs.keyboard, windowsKey: prefs.windowsKey)
         sendInput.yield(.releaseAll)
         applySizeRules()
         if scalingChanged, !isFullScreen {

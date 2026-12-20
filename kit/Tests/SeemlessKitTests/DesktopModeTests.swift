@@ -41,14 +41,62 @@ import Testing
         #expect(t.keyDown(keyCode: kVK_ANSI_Z) == [key("z", false), key("z", true)])
     }
 
-    @Test func loneCommandTapIsTheWindowsKey() {
+    @Test func loneCommandTapSendsNothingByDefault() {
+        // Owner, 2026-12-20: the Windows key is off by default.
         var t = KeyboardTranslator()
+        #expect(!t.windowsKey)
+        #expect(t.flagsChanged(keyCode: kVK_Command, flags: cmdLeft) == [])
+        #expect(t.flagsChanged(keyCode: kVK_Command, flags: 0) == [])
+        // Shortcuts still work after a lone tap.
+        _ = t.flagsChanged(keyCode: kVK_Command, flags: cmdLeft)
+        #expect(t.keyDown(keyCode: kVK_ANSI_V) == [key("ctrl_r", true), key("v", true)])
+        #expect(t.flagsChanged(keyCode: kVK_Command, flags: 0) == [key("v", false), key("ctrl_r", false)])
+    }
+
+    @Test func loneCommandTapIsTheWindowsKeyWhenTurnedOn() {
+        var t = KeyboardTranslator(style: .mac, windowsKey: true)
         #expect(t.flagsChanged(keyCode: kVK_Command, flags: cmdLeft) == [])
         #expect(t.flagsChanged(keyCode: kVK_Command, flags: 0) == [key("meta_l", true), key("meta_l", false)])
+        // Not after a shortcut.
+        _ = t.flagsChanged(keyCode: kVK_Command, flags: cmdLeft)
+        _ = t.keyDown(keyCode: kVK_ANSI_C)
+        #expect(t.flagsChanged(keyCode: kVK_Command, flags: 0) == [key("c", false), key("ctrl_r", false)])
+    }
+
+    @Test func copyPasteCutUndoSelectAllAreCtrlShortcuts() {
+        var t = KeyboardTranslator()
+        for (code, q) in [(kVK_ANSI_C, "c"), (kVK_ANSI_V, "v"), (kVK_ANSI_X, "x"), (kVK_ANSI_Z, "z"), (kVK_ANSI_A, "a")] {
+            #expect(!KeyboardTranslator.isReservedForMac(keyCode: code, flags: cmdLeft))
+            _ = t.flagsChanged(keyCode: kVK_Command, flags: cmdLeft)
+            #expect(t.keyDown(keyCode: code) == [key("ctrl_r", true), key(q, true)])
+            #expect(t.keyUp(keyCode: code) == [key(q, false)])
+            #expect(t.flagsChanged(keyCode: kVK_Command, flags: 0) == [key("ctrl_r", false)])
+        }
+        // ⌘⇧Z (redo) keeps Shift.
+        _ = t.flagsChanged(keyCode: kVK_Shift, flags: shiftLeft)
+        _ = t.flagsChanged(keyCode: kVK_Command, flags: shiftLeft | cmdLeft)
+        #expect(t.keyDown(keyCode: kVK_ANSI_Z) == [key("ctrl_r", true), key("z", true)])
+    }
+
+    @Test func zenKeepsCommandWForClosingTheWindow() {
+        let cmd: UInt = 1 << 20, shift: UInt = 1 << 17
+        #expect(KeyboardTranslator.isReservedForMacInZen(keyCode: kVK_ANSI_W, flags: cmd))
+        #expect(!KeyboardTranslator.isReservedForMac(keyCode: kVK_ANSI_W, flags: cmd))     // desktop: Ctrl-W
+        #expect(!KeyboardTranslator.isReservedForMacInZen(keyCode: kVK_ANSI_W, flags: cmd | shift))
+        #expect(KeyboardTranslator.isReservedForMacInZen(keyCode: kVK_ANSI_Q, flags: cmd))
+        for k in [kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_Z, kVK_ANSI_A] {
+            #expect(!KeyboardTranslator.isReservedForMacInZen(keyCode: k, flags: cmd))
+        }
+    }
+
+    @Test func pcStyleIgnoresTheWindowsKeySetting() {
+        var t = KeyboardTranslator(style: .pc, windowsKey: false)
+        #expect(t.flagsChanged(keyCode: kVK_Command, flags: cmdLeft) == [key("meta_l", true)])
+        #expect(t.flagsChanged(keyCode: kVK_Command, flags: 0) == [key("meta_l", false)])
     }
 
     @Test func reservedShortcutDoesNotTapWindows() {
-        var t = KeyboardTranslator()
+        var t = KeyboardTranslator(style: .mac, windowsKey: true)
         _ = t.flagsChanged(keyCode: kVK_Command, flags: cmdLeft)
         #expect(KeyboardTranslator.isReservedForMac(keyCode: kVK_ANSI_H, flags: cmdLeft))
         t.noteReservedShortcut()
@@ -167,6 +215,22 @@ import Testing
         // Unknown values decode to defaults instead of failing.
         try Data(#"{"scaling":"bogus","keyboard":"pc"}"#.utf8).write(to: DisplayPreferences.file(for: files))
         #expect(DisplayPreferences.load(files) == DisplayPreferences(scaling: .standard, keyboard: .pc, resizeGuest: true))
+    }
+
+    @Test func windowsKeyIsOffByDefaultAndSaved() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "seemless-dp-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = VMFiles(directory: dir)
+        #expect(!DisplayPreferences().windowsKey)
+        #expect(DisplayPreferences().keyboard == .mac)
+        // A display.json from before the setting: off.
+        try Data(#"{"keyboard":"mac","scaling":"retina"}"#.utf8).write(to: DisplayPreferences.file(for: files))
+        #expect(!DisplayPreferences.load(files).windowsKey)
+        var p = DisplayPreferences.load(files)
+        p.windowsKey = true
+        try p.save(files)
+        #expect(DisplayPreferences.load(files).windowsKey)
     }
 
     @Test func perAppHostsAreOnUntilTurnedOffAndSurviveASave() throws {

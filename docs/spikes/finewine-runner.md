@@ -670,6 +670,13 @@ written only if `--result` itself parsed.
 - SIGKILL: Seemless notices the runner is gone and ends the launch the same
   way (graceful, forced after 10 s), so the guest program never outlives a
   runner FineWine thinks has ended (Q4).
+- Seemless's own connection to the agent changing (Zen handing over to the
+  desktop window and back) does not end or orphan the launch: the agent
+  holds it 120 s and the broker adopts it on the next connection (agent
+  0.0.31, docs/06 "Session agent: processes"); the runner sees one
+  `seemless: the connection to the Windows agent was interrupted;
+  reconnecting` line. If nothing adopts it, the agent ends it, and the
+  runner exits `failed vm` as before.
 - The VM keeps running after the last launch (Q7).
 
 ### 2A.7 What FineWine must not expect
@@ -930,11 +937,14 @@ measurements: [S7-shared-folders.md](S7-shared-folders.md) §4–§7.
   `MinimumHasRunValue`s are separate), runs each one this
   VM has no record of from the game disk through the service (as SYSTEM,
   hidden, with Steam's own `command N` arguments; `.msi` via
-  `msiexec /i … /qn`; the game's own installers, nothing bundled) and
+  `msiexec /i … /qn`; `.bat`/`.cmd` via `cmd.exe /d /v:off /s /c` (agent
+  0.0.31; Siege's Easy Anti-Cheat `install.bat`; no `%`, `!`, `^` in the
+  path and no cmd metacharacters in the arguments); the game's own
+  installers, nothing bundled) and
   records it in `vms/<name>/game-dependencies.json` (by Steam's
   `HasRunKey`, else the installer path and arguments). Entries for 32-bit
   Windows only are skipped; an installer outside the folder
-  (`%INSTALLDIR%` missing, `..`, links, not `.exe`/`.msi`) is skipped with
+  (`%INSTALLDIR%` missing, `..`, links, not `.exe`/`.msi`/`.bat`/`.cmd`) is skipped with
   a `deps: skipped:` line. Exit codes 0, 1638, 1641 and 3010 count as
   installed. Progress lines on stderr start with `seemless: deps: `
   (`seemless: deps: VCRedist2019: installing`, `…: installed`,

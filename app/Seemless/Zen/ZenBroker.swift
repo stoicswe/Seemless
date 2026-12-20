@@ -17,6 +17,9 @@ final class ZenBroker {
     /// The VM's monitor resolution and scaling (docs/05 "Monitor resolution").
     private var resolution = DisplayResolution.auto
     private var scaling = DisplayScaling.standard
+    /// The VM's keyboard, passed to each per-app host (docs/07 "Keyboard").
+    private var keyboard = KeyboardStyle.mac
+    private var windowsKey = false
     /// The main app holds the atlas lease (the VM's per-window capture setting).
     private var holdsAtlas = true
     private var developer = DeveloperSettings()
@@ -94,7 +97,8 @@ final class ZenBroker {
     /// `developer`: the app's developer settings, passed on to each host.
     static func start(vm: String, run: RunPaths, agentSocket: URL, input qmp: QMPClient, pointsPerPixel: CGFloat,
                       layout: StorageLayout, atlas: Bool, developer: DeveloperSettings,
-                      resolution: DisplayResolution = .auto, scaling: DisplayScaling = .standard) async throws -> ZenBroker {
+                      resolution: DisplayResolution = .auto, scaling: DisplayScaling = .standard,
+                      keyboard: KeyboardStyle = .mac, windowsKey: Bool = false) async throws -> ZenBroker {
         let display = try DisplayClient(run: run)
         var size: (width: Int, height: Int)?
         for _ in 0..<50 {
@@ -127,6 +131,8 @@ final class ZenBroker {
         broker.developer = developer
         broker.resolution = resolution
         broker.scaling = scaling
+        broker.keyboard = keyboard
+        broker.windowsKey = windowsKey
         await broker.agentRelay.start()
         broker.begin()
         return broker
@@ -371,7 +377,8 @@ final class ZenBroker {
                                          qmpSocket: qmpSocket.path(percentEncoded: false),
                                          pointsPerPixel: Double(pointsPerPixel), activate: activate, parentPID: getpid(),
                                          zenStats: developer.zenStats, minimizeTest: developer.minimizeTestDelay,
-                                         zenBenchOut: ZenDiagnostics.benchOut?.path(percentEncoded: false))
+                                         zenBenchOut: ZenDiagnostics.benchOut?.path(percentEncoded: false),
+                                         keyboard: keyboard, windowsKey: windowsKey)
                 let config = NSWorkspace.OpenConfiguration()
                 config.arguments = args.arguments
                 config.createsNewApplicationInstance = true
