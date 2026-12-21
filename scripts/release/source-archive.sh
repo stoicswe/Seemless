@@ -25,6 +25,10 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
+# rustup's cargo wherever it lives (~/.cargo/bin, or Homebrew's keg-only rustup on
+# GitHub's runners): $CARGO (scripts/lib/rust-env.sh).
+source "$repo/scripts/lib/rust-env.sh"
+[[ -n "$CARGO" ]] || { echo "source-archive: no cargo (install rustup)" >&2; exit 1; }
 src="$repo/build/src"
 lock="$repo/scripts/versions.lock"
 version="$(sed -n 's/.*static let version = "\(.*\)".*/\1/p' "$repo/kit/Sources/SeemlessKit/Seemless.swift")"
@@ -71,6 +75,8 @@ components=(
 )
 
 rm -rf "$out"; mkdir -p "$out"
+# Absolute: later steps cd into source trees (QEMU's subprojects) and write here.
+out="$(cd "$out" && pwd)"
 sums="$out/SOURCES.txt"
 {
   echo "# Seemless $version: corresponding source for the third-party components in Seemless.app."
@@ -139,7 +145,7 @@ echo "source-archive: qemu meson subprojects"
 # may download from crates.io).
 vfile="$out/guest-agent-crates-$version.tar.gz"
 vdir="$(mktemp -d)"
-( cd "$repo/guest/agent" && "${CARGO:-$HOME/.cargo/bin/cargo}" vendor --locked --versioned-dirs "$vdir/vendor" >/dev/null )
+( cd "$repo/guest/agent" && "$CARGO" vendor --locked --versioned-dirs "$vdir/vendor" >/dev/null )
 ( cd "$vdir" && tar -czf "$vfile" vendor )
 rm -rf "$vdir"
 record "$vfile" "crates.io sources of guest/agent/Cargo.lock (cargo vendor); the agent's own source is Seemless's (MIT)"

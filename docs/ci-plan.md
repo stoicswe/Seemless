@@ -202,3 +202,13 @@ the pin needs only widl and glslang; Mesa's needs bison and flex (Xcode
 has flex) and Homebrew llvm 23.x (the runner had 23.1.7). That run saved a
 partial cache, so the next one resumes at vkd3d.
 
+Sixth beta run (50886810744): resumed at vkd3d, built vkd3d-proton and
+KosmicKrisp (stack complete, saved under the full key), then
+`package-release.sh` passed (ad-hoc signed: no certificate secret). The
+source offer failed: the workflow passes a relative `--out`, and
+`source-archive.sh` cd's into `build/src/qemu` before writing QEMU's
+subprojects tarball. The script now makes `--out` absolute, and finds
+cargo through `scripts/lib/rust-env.sh` instead of assuming
+`~/.cargo/bin/cargo` (absent on GitHub's runners), which would have been
+the next failure (`cargo vendor` of the agent's crates).
+
