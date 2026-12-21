@@ -46,7 +46,9 @@ uses none of them: the display is cocoa or `seemless`, qcow2 uses zlib, and
 the emulated USB devices (xhci, keyboard, tablet, storage, audio) need no
 host library. swtpm is built `--without-gnutls` with
 `patches/swtpm/0001` (its certificate tools `swtpm_cert`/`swtpm_localca`
-are skipped; Seemless runs only `swtpm socket`).
+are skipped; Seemless runs only `swtpm socket`) and `--disable-tests`
+(its tests are never run, and enabling them makes configure require
+expect, GNU gawk and socat).
 
 Implemented by `scripts/build-deps.sh` (S1, 2026-11-23): it builds this order
 with the deviations listed in `docs/spikes/S1-host-stack-build.md`, and

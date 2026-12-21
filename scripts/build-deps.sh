@@ -337,9 +337,12 @@ build_swtpm() {
   # 0001: swtpm_cert and swtpm_localca (and their libtasn1/gmp checks) only with gnutls.
   # Without gnutls, swtpm_cert/swtpm_localca's certificate tools are not
   # built; Seemless runs only `swtpm socket`.
+  # --disable-tests: the tests are never run here, and enabling them makes
+  # configure require expect, GNU gawk and socat (GitHub's runners lack the
+  # last two; docs/ci-plan.md).
   apply_patches swtpm
   ( cd "$SRC/swtpm"
-    run swtpm-autogen hermetic ./autogen.sh "--prefix=$PREFIX" --with-openssl --without-seccomp --without-gnutls \
+    run swtpm-autogen hermetic ./autogen.sh "--prefix=$PREFIX" --with-openssl --without-seccomp --without-gnutls --disable-tests \
       "CPPFLAGS=-I$PREFIX/include" "LDFLAGS=-L$PREFIX/lib"
     run swtpm-make make -j"$JOBS"
     run swtpm-install make install )

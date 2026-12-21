@@ -131,7 +131,7 @@ The three channels above, differing from the plan where noted:
 - **Build (`build-release.yml`):** on `xcode-27` with Xcode 27.2, like
   `ci.yml`. It frees disk (other Xcodes, Android SDK), installs Homebrew's
   build tools (meson, ninja, cmake, pkg-config, autotools, bison, zstd,
-  llvm@15, llvm, gawk for swtpm's configure, glslang), the Metal Toolchain, Apple's Metal Shader Converter, the
+  llvm@15, llvm, glslang), the Metal Toolchain, Apple's Metal Shader Converter, the
   pinned Rust toolchain + gnullvm target and LLVM-MinGW
   (`bootstrap.sh --fetch-llvm-mingw`, cached), then
   `build-deps.sh fetch && all` on a cache miss, `package-release.sh
@@ -184,7 +184,12 @@ passed on the `xcode-27` runner.
 Third beta run (50867495680, 2026-12-21): the converter was skipped as
 intended, the stack build went through the libraries, ANGLE, epoxy, DXMT,
 virglrenderer and libtpms, then swtpm's configure stopped: "gawk is
-required" (the runner has only BSD awk). `gawk` (and `glslang`, which
-Mesa's Vulkan build may want) are now installed; the partial stack cache
-from that run lets the next one resume at swtpm.
+required" (the runner has only BSD awk). With `gawk` installed, the next
+run (50877230136) resumed at swtpm from the partial cache and stopped on
+"socat is required". Both are only checked when swtpm's tests are enabled,
+and build-deps.sh never runs them, so swtpm is now configured with
+`--disable-tests` (no gawk, socat or expect needed). That changes
+build-deps.sh and so the stack cache key: the next run builds the stack
+from the start (about 14 min up to swtpm). `glslang` is installed as a
+precaution for Mesa's Vulkan build (not confirmed needed).
 
