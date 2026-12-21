@@ -222,7 +222,8 @@ jobs:
           if [ "$HIT" = "true" ]; then s=hit; elif [ -n "$MATCHED" ]; then s=partial; else s=miss; fi
           echo "state=$s" >> "$GITHUB_OUTPUT"
           echo "host stack cache: $s ${MATCHED:-}"
-          ls build/stamps 2>/dev/null | tr '\n' ' '; echo
+          # No stamps yet on a miss: under pipefail a failing ls would fail the step.
+          if [ -d build/stamps ]; then ls build/stamps | tr '\n' ' '; echo; fi
 
       - name: Build the host stack
         id: build-stack
