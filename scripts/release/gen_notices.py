@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Write the third-party notices and licence texts into a Seemless.app (WP8.5).
 
-    python3 -I scripts/release/gen_notices.py <repo> <Seemless.app> <version>
+    python3 -I scripts/release/gen_notices.py <repo> <Seemless.app> <version> [--omit <component>]...
     python3 -I scripts/release/gen_notices.py --check <repo>
+
+--omit leaves out a row of the table whose component is not in this build
+(package-release.sh --no-metal-shader-converter: "Apple Metal Shader Converter").
 
 Reads THIRD_PARTY.md's "Shipped in Seemless.app" table, then writes into
 Contents/Resources/Licenses/:
@@ -48,6 +51,15 @@ def shipped_rows(third_party_md):
 
 
 def main(argv):
+    omit = set()
+    rest = [argv[0]]
+    i = 1
+    while i < len(argv):
+        if argv[i] == "--omit" and i + 1 < len(argv):
+            omit.add(argv[i + 1]); i += 2
+        else:
+            rest.append(argv[i]); i += 1
+    argv = rest
     if len(argv) == 3 and argv[1] == "--check":
         # scripts/check.sh: the table parses (no build/src needed).
         rows = shipped_rows(os.path.join(argv[2], "THIRD_PARTY.md"))
@@ -96,7 +108,14 @@ def main(argv):
     out.append("| Component | Version | Licence | Source | In the app as |")
     out.append("|---|---|---|---|---|")
     used = set()
-    for r in shipped_rows(os.path.join(repo, "THIRD_PARTY.md")):
+    rows = shipped_rows(os.path.join(repo, "THIRD_PARTY.md"))
+    unknown = omit - {r["component"] for r in rows}
+    if unknown:
+        raise SystemExit(f"gen_notices: --omit names no shipped component: {', '.join(sorted(unknown))}")
+    for r in rows:
+        if r["component"] in omit:
+            print(f"notices: {r['component']} is not in this build: left out")
+            continue
         out.append(f"| {r['component']} | {r['version']} | {r['licence']} | {r['source']} | {r['as']} |")
         dest_dir = os.path.join(lic, slug(r["component"], used))
         os.makedirs(dest_dir, exist_ok=True)

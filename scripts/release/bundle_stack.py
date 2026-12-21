@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Copy the host stack from build/prefix into a Seemless.app (WP8.1).
 
-    python3 -I scripts/release/bundle_stack.py <prefix> <Seemless.app> [--seemlessctl <path>] [--helper <path>]...
+    python3 -I scripts/release/bundle_stack.py <prefix> <Seemless.app> [--seemlessctl <path>] [--helper <path>]... [--no-metal-shader-converter]
 
 Layout (HostStack.Layout.appBundle in kit/Sources/SeemlessKit/QEMUCommand.swift):
 
@@ -252,8 +252,13 @@ def main(argv):
             shutil.copyfile(s, d)
 
     repo = os.path.dirname(os.path.dirname(prefix))  # <repo>/build/prefix
-    msc = add_vendor_verbatim(METAL_SHADER_CONVERTER, fw_dir, pinned_sha256(repo, "metal-shader-converter"))
-    print(f"bundled Apple's {os.path.basename(msc)} unmodified (pinned SHA-256)")
+    if "--no-metal-shader-converter" in argv:
+        # CI nightlies/betas without the owner's installer (docs/ci-plan.md):
+        # DXMT then compiles DXIL with airconv (SM 6.1).
+        print("NOT bundling Apple's Metal Shader Converter (--no-metal-shader-converter): DXIL stays on airconv (SM 6.1)")
+    else:
+        msc = add_vendor_verbatim(METAL_SHADER_CONVERTER, fw_dir, pinned_sha256(repo, "metal-shader-converter"))
+        print(f"bundled Apple's {os.path.basename(msc)} unmodified (pinned SHA-256)")
 
     print(f"bundled {len(exe_dests)} helpers, {len(copied) - len(exe_dests)} libraries into {contents}")
     return 0

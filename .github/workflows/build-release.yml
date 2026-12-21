@@ -26,6 +26,9 @@
 #   variable METAL_SHADER_CONVERTER_PKG_URL      where CI downloads Apple's Metal Shader
 #            Converter installer (Apple's own link needs an Apple ID sign-in). The dylib it
 #            installs must match the SHA-256 in versions.lock, or the build stops.
+#            Required for beta and release. A nightly without it builds with
+#            `package-release.sh --no-metal-shader-converter` (DXIL on airconv,
+#            SM 6.1) and its notes say so.
 # Without the certificate the app is ad-hoc signed, and the notes say so.
 # Nothing here notarizes (Preview 1 is self-signed, owner 2026-11-24).
 
@@ -65,6 +68,9 @@ on:
       stack_cache:
         description: hit, partial or miss
         value: ${{ jobs.build.outputs.stack_cache }}
+      metal_shader_converter:
+        description: true when Apple's Metal Shader Converter is in the app
+        value: ${{ jobs.build.outputs.metal_shader_converter }}
     secrets:
       MACOS_SIGNING_CERTIFICATE:
         required: false
@@ -90,6 +96,7 @@ jobs:
       sign_kind: ${{ steps.package.outputs.sign_kind }}
       version: ${{ steps.version.outputs.version }}
       stack_cache: ${{ steps.stack-state.outputs.state }}
+      metal_shader_converter: ${{ steps.msc.outputs.present }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -142,17 +149,25 @@ jobs:
 
       - name: Apple's Metal Shader Converter
         # DXMT's DXIL front end, bundled as Apple ships it (docs/10 Q14). The
-        # pinned SHA-256 decides, not where the installer came from.
+        # pinned SHA-256 decides, not where the installer came from. Required
+        # for beta and release; a nightly goes on without it.
+        id: msc
         shell: bash
         env:
           PKG_URL: ${{ vars.METAL_SHADER_CONVERTER_PKG_URL }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
           set -euo pipefail
           lib=/usr/local/lib/libmetalirconverter.dylib
           want="$(awk '$1=="metal-shader-converter"{print $NF}' scripts/versions.lock)"
           if [ ! -f "$lib" ] || [ "$(shasum -a 256 "$lib" | cut -d' ' -f1)" != "$want" ]; then
             if [ -z "${PKG_URL:-}" ]; then
-              echo "::error::Apple's Metal Shader Converter is not on the runner. Set the repository variable METAL_SHADER_CONVERTER_PKG_URL to a copy of its installer (docs/ci-plan.md)."
+              if [ "$CHANNEL" = nightly ]; then
+                echo "::warning::No METAL_SHADER_CONVERTER_PKG_URL: this nightly is built without Apple's Metal Shader Converter (DXIL on airconv, SM 6.1)."
+                echo "present=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              echo "::error::Apple's Metal Shader Converter is not on the runner, and $CHANNEL builds need it. Set the repository variable METAL_SHADER_CONVERTER_PKG_URL to a copy of its installer (docs/ci-plan.md \"Owner setup\")."
               exit 1
             fi
             dl="$RUNNER_TEMP/metal-shader-converter"; mkdir -p "$dl"
@@ -164,6 +179,7 @@ jobs:
           [ "$got" = "$want" ] || { echo "::error::$lib has SHA-256 $got; versions.lock pins $want"; exit 1; }
           [ -f /usr/local/include/metal_irconverter/metal_irconverter.h ] || { echo "::error::converter header missing"; exit 1; }
           echo "Metal Shader Converter $got"
+          echo "present=true" >> "$GITHUB_OUTPUT"
 
       - name: Rust toolchain from guest/agent/rust-toolchain.toml, plus the Windows target
         working-directory: guest/agent
@@ -192,9 +208,9 @@ jobs:
           path: |
             build/prefix
             build/stamps
-          key: stack-v1-xcode27.2-${{ hashFiles('scripts/versions.lock', 'scripts/build-deps.sh', 'scripts/lib/**', 'patches/**') }}
+          key: stack-v1-xcode27.2-msc-${{ steps.msc.outputs.present }}-${{ hashFiles('scripts/versions.lock', 'scripts/build-deps.sh', 'scripts/lib/**', 'patches/**') }}
           restore-keys: |
-            stack-v1-xcode27.2-${{ hashFiles('scripts/versions.lock', 'scripts/build-deps.sh', 'scripts/lib/**', 'patches/**') }}-partial-
+            stack-v1-xcode27.2-msc-${{ steps.msc.outputs.present }}-${{ hashFiles('scripts/versions.lock', 'scripts/build-deps.sh', 'scripts/lib/**', 'patches/**') }}-partial-
 
       - name: Stack cache state
         id: stack-state
@@ -275,10 +291,12 @@ jobs:
           BUNDLE_VERSION: ${{ inputs.bundle_version }}
           KEYCHAIN: ${{ steps.keychain.outputs.keychain }}
           IDENTITY: ${{ steps.keychain.outputs.identity }}
+          MSC: ${{ steps.msc.outputs.present }}
         run: |
           set -euo pipefail
           args=(--label "$LABEL" --bundle-version "$BUNDLE_VERSION")
           if [ -n "$KEYCHAIN" ]; then args+=(--sign-identity "$IDENTITY" --keychain "$KEYCHAIN"); fi
+          if [ "$MSC" != true ]; then args+=(--no-metal-shader-converter); fi
           scripts/package-release.sh "${args[@]}"
           if grep -q "NOT RELEASABLE" build/release/audit.txt; then
             echo "::error::audit-bundle.sh marked this build NOT RELEASABLE (build/release/audit.txt)"; exit 1
@@ -331,8 +349,10 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           SIGN_KIND: ${{ steps.package.outputs.sign_kind }}
           STACK: ${{ steps.stack-state.outputs.state }}
+          MSC: ${{ steps.msc.outputs.present }}
         run: |
           {
+            echo "metal_shader_converter=$MSC"
             echo "channel=$CHANNEL"
             echo "version=$VERSION"
             echo "label=$LABEL"
@@ -351,6 +371,7 @@ jobs:
             echo "| Version | \`$VERSION\` (CFBundleVersion \`$BUNDLE_VERSION\`) |"
             echo "| Signing | $SIGN_KIND |"
             echo "| Host stack cache | $STACK |"
+            echo "| Metal Shader Converter | $MSC |"
             echo
             echo '```text'
             cat build/release/SHA256SUMS

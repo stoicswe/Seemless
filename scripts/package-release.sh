@@ -22,6 +22,10 @@
 #                          UTC build time YYYYMMDD.HHMM, docs/ci-plan.md)
 #   --label <name>         dmg/zip name Seemless-<name> (default Seemless.version;
 #                          CI: e.g. 0.0.1-nightly.20261221.abc1234)
+#   --no-metal-shader-converter
+#                          leave Apple's converter out (DXIL on airconv, SM 6.1):
+#                          CI nightlies/betas without the installer only; never
+#                          for a release (docs/ci-plan.md)
 #
 # Steps: build the app (release), seemlessctl and the guest tools, copy the bundle to
 # build/release/, bundle the host stack from build/prefix
@@ -55,6 +59,8 @@ notarize=1
 audit_flags=()
 app_flags=()
 label=""
+stack_flags=()
+notice_flags=()
 
 need() { [[ $2 -ge 2 ]] || { echo "$1 needs a value" >&2; exit 2; }; }
 while [[ $# -gt 0 ]]; do
@@ -71,7 +77,9 @@ while [[ $# -gt 0 ]]; do
     --bundle-version=*) app_flags+=(--bundle-version "${1#*=}") ;;
     --label) need "$1" $#; label="$2"; shift ;;
     --label=*) label="${1#*=}" ;;
-    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+    --no-metal-shader-converter) stack_flags+=(--no-metal-shader-converter)
+                                 notice_flags+=(--omit "Apple Metal Shader Converter") ;;
+    -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -110,7 +118,7 @@ app="$out/Seemless.app"
 rm -rf "$app" "$out"/Seemless-*.dmg "$out"/Seemless-*.zip "$out"/SHA256SUMS "$out"/audit.txt "$out"/notarize.txt "$out"/sign.txt
 ditto "$repo/build/app/Seemless.app" "$app"
 codesign --remove-signature "$app" 2>/dev/null || true
-python3 -I "$rel/bundle_stack.py" "$prefix" "$app" --seemlessctl "$ctl" --helper "$runner"
+python3 -I "$rel/bundle_stack.py" "$prefix" "$app" --seemlessctl "$ctl" --helper "$runner" ${stack_flags[@]+"${stack_flags[@]}"}
 mkdir -p "$app/Contents/Resources/image"
 rsync -a --exclude 'recipes/inventory' --exclude '.DS_Store' "$repo/image/" "$app/Contents/Resources/image/"
 # Q13: no guest drivers in the app, even if a developer build carried some.
@@ -120,7 +128,7 @@ rm -rf "$app/Contents/Resources/guest-drivers"
 rm -rf "$app/Contents/Resources/guest-tools"
 mkdir -p "$app/Contents/Resources/guest-tools"
 cp -R "$tools_out/agent" "$tools_out/install.cmd" "$tools_out/seemless-tools.iso" "$app/Contents/Resources/guest-tools/"
-python3 -I "$rel/gen_notices.py" "$repo" "$app" "$version"
+python3 -I "$rel/gen_notices.py" "$repo" "$app" "$version" ${notice_flags[@]+"${notice_flags[@]}"}
 
 step "audit"
 "$rel/audit-bundle.sh" ${audit_flags[@]+"${audit_flags[@]}"} "$app" | tee "$out/audit.txt"

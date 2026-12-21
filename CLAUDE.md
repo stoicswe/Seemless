@@ -146,7 +146,8 @@ and shows each Windows window as a native Mac window. The plan lives in
   `Seemless.version`), all on the reusable `build-release.yml`
   (`package-release.sh --label … --bundle-version <UTC YYYYMMDD.HHMM>`).
   Owner secrets/variables: `MACOS_SIGNING_CERTIFICATE(_PASSWORD)`,
-  `METAL_SHADER_CONVERTER_PKG_URL`. Actions are used by SHA pinned in
+  `METAL_SHADER_CONVERTER_PKG_URL` (required for beta/release; nightlies
+  without it use `package-release.sh --no-metal-shader-converter`). Actions are used by SHA pinned in
   `versions.lock` (`check.sh` checks).
 - Windows image (M2): `seemlessctl image inspect <iso>`, `image build --iso`,
   `image payload --out`, `image result`. Runbook: `docs/testing/first-iso.md`.
