@@ -38,6 +38,8 @@ library is built from a pinned source by `scripts/build-deps.sh`, and
 | SPIRV-Tools (MoltenVK's) | `0d6fd73` | Apache-2.0 | https://github.com/KhronosGroup/SPIRV-Tools | build/src/mvk-spirv-tools/LICENSE | In MoltenVK |
 | SPIRV-Headers (MoltenVK's) | `29981f6` | MIT-style Khronos licence | https://github.com/KhronosGroup/SPIRV-Headers | build/src/mvk-spirv-headers/LICENSE | In MoltenVK |
 | cereal | `a56bad8` | BSD-3-Clause | https://github.com/USCiLab/cereal | build/src/mvk-cereal/LICENSE | In MoltenVK |
+| Mesa: KosmicKrisp Vulkan driver (`mesa-26.3.1`) | `fec8830` + `patches/mesa/` | MIT (the files built into the driver; Mesa's other licences are in `licenses/` and `docs/license.rst`) | https://gitlab.freedesktop.org/mesa/mesa | build/src/mesa/docs/license.rst, build/src/mesa/licenses/MIT | `Frameworks/libvulkan_kosmickrisp.dylib` (Venus' default Vulkan driver, WP7.11 D22; dlopened by path) |
+| SPIRV-Tools (KosmicKrisp's, the MoltenVK pin) | `0d6fd73` | Apache-2.0 | https://github.com/KhronosGroup/SPIRV-Tools | build/src/mvk-spirv-tools/LICENSE | Linked statically into KosmicKrisp |
 | stefanberger/swtpm | v0.10.2 `32b5a05` | BSD-3-Clause | https://github.com/stefanberger/swtpm | build/src/swtpm/LICENSE | `Helpers/swtpm`, `Frameworks/libswtpm_libtpms.0.dylib` |
 | stefanberger/libtpms | v0.10.2 `03ff248` | IBM BSD-3-Clause-style (library, TPM 1.2); TCG BSD-style licence for the TPM 2.0 code, which grants **no patent licence** (`LICENSE`, read 2026-11-24) | https://github.com/stefanberger/libtpms | build/src/libtpms/LICENSE | `Frameworks/libtpms.0.dylib` |
 | GLib | 2.90.1 `e05063c` | LGPL-2.1-or-later (some files other licences, `LICENSES/`) | https://gitlab.gnome.org/GNOME/glib | build/src/glib/COPYING, build/src/glib/LICENSES/LGPL-2.1-or-later.txt | `Frameworks/libglib-2.0.0.dylib`, `libgobject`, `libgio`, `libgmodule` (replaceable dylibs) |
@@ -99,6 +101,7 @@ release by `scripts/release/agent_licenses.py` (shipped rows above).
 | osy/virtio-win-mesa (`neptune`) | none reported; Mesa is MIT | Must be read before bundling |
 | osy/build-mesa | none reported | Build scripts only |
 | osy/neptune-protocol | Apache-2.0 | Code generator |
+| KhronosGroup/Vulkan-Loader v1.4.357 `5f157b6` + `patches/vulkan-loader/` | Apache-2.0 (`LICENSE.txt`; read 2026-12-20) | x64 `vulkan-1.dll` for x64 Vulkan games in the guest (`guest/tools/vkloader/build.sh`, WP7.11): Windows on ARM's own loader is ARM64X and breaks under x64 hooks (Ubisoft's overlay). Tested beside Rainbow Six Extraction; not yet in the guest tools or the app |
 
 ## Build tools (on the Mac, not shipped)
 
@@ -108,6 +111,10 @@ release by `scripts/release/agent_licenses.py` (shipped rows above).
 | rustup target `aarch64-pc-windows-gnullvm` | toolchain 1.99.1 | MIT OR Apache-2.0 (Rust) | https://rust-lang.org | Rust std for the published agent |
 | cargo-xwin | 0.24.1 | MIT (crate metadata) | https://github.com/rust-cross/cargo-xwin | Optional local developer path only (`guest/tools/build-agent.sh --msvc`): its first build downloads Microsoft's CRT/SDK under Microsoft's licence. Never used for published agents (docs/10 Q12); never bundled |
 | rustup target `aarch64-pc-windows-msvc` | toolchain 1.99.1 | MIT OR Apache-2.0 (Rust) | https://rust-lang.org | Same (optional) |
+| SPIRV-LLVM-Translator | v23.1.3 `db5855d` (`scripts/versions.lock`) | Apache-2.0 WITH LLVM-exception (University of Illinois/NCSA for older files) | https://github.com/KhronosGroup/SPIRV-LLVM-Translator | `build-deps.sh kosmickrisp`: Mesa's `mesa_clc` compiles KosmicKrisp's kernels at build time; nothing of it is in the app |
+| SPIRV-Headers (translator's) | `cb42dec` | MIT-style Khronos licence | https://github.com/KhronosGroup/SPIRV-Headers | Same |
+| libclc (llvm-project `llvmorg-23.1.5`, `libclc/` only) | `392dfff` | Apache-2.0 WITH LLVM-exception | https://github.com/llvm/llvm-project | Same: OpenCL built-ins for `mesa_clc` |
+| Homebrew `llvm` (clang, llvm-config, static LLVM/clang libraries) | 23.1.x (23.1.7 on 2026-12-20) | Apache-2.0 WITH LLVM-exception | https://llvm.org | Same: links `mesa_clc` and compiles libclc; the driver links none of it (`build-deps.sh` fails if it links a non-system library) |
 
 ## Downloaded by Windows in the VM, never bundled
 

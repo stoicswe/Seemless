@@ -4,7 +4,7 @@
 # Usage:
 #   scripts/build-deps.sh fetch                 # fetch every source in versions.lock
 #   scripts/build-deps.sh [component ...]       # build components in order
-#   scripts/build-deps.sh all                   # libraries, then angle epoxy dxmt virgl libtpms swtpm qemu moltenvk vkd3d
+#   scripts/build-deps.sh all                   # libraries, then angle epoxy dxmt virgl libtpms swtpm qemu moltenvk vkd3d kosmickrisp
 #   scripts/build-deps.sh --force <component>   # rebuild even if stamped done
 #
 # Layout (all gitignored):
@@ -55,8 +55,9 @@ CMAKE_HERMETIC=(-DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$PREFIX" -DCM
 # Python build-time modules (virglrenderer's gallium codegen needs PyYAML).
 # A private venv keeps the system/Homebrew Python untouched.
 VENV="$BUILD/venv"
-PY_REQS=(pyyaml==6.0.3)
-if [[ ! -x "$VENV/bin/python3" ]] || ! "$VENV/bin/python3" -c 'import yaml' 2>/dev/null; then
+# mako/markupsafe/packaging: Mesa's code generators (KosmicKrisp, WP7.11).
+PY_REQS=(pyyaml==6.0.3 mako==1.4.3 markupsafe==3.0.4 packaging==26.4)
+if [[ ! -x "$VENV/bin/python3" ]] || ! "$VENV/bin/python3" -c 'import yaml, mako, packaging' 2>/dev/null; then
   python3 -m venv "$VENV"
   "$VENV/bin/python3" -m pip install --quiet --disable-pip-version-check "${PY_REQS[@]}"
 fi
@@ -436,7 +437,82 @@ build_vkd3d() {
   stamp vkd3d vkd3d-proton-npt
 }
 
-ORDER=("${LIBS[@]}" angle epoxy dxmt virgl libtpms swtpm qemu moltenvk vkd3d)
+# KosmicKrisp, Mesa's Vulkan driver on Metal: lib/libvulkan_kosmickrisp.dylib,
+# the default driver of virglrenderer's Venus (WP7.11, D22; QEMUCommand sets
+# VKR_VULKAN_LIBRARY_PATH from the VM's "Vulkan driver"). Carries
+# patches/mesa/*.patch. Its OpenCL kernels are compiled at build time by
+# mesa_clc, which needs LLVM + clang (Homebrew's llvm, a build tool only:
+# nothing of it is linked into the driver), libclc and SPIRV-LLVM-Translator
+# (built here from the pins). SPIRV-Tools is linked statically from the pin
+# MoltenVK uses; zstd is off. Everything private goes to build/kk-deps, so
+# build/prefix gets the driver alone.
+KK_DEPS=(spirv-llvm-translator spirv-headers mvk-spirv-tools mvk-spirv-headers)
+build_kosmickrisp() {
+  done_already kosmickrisp && return
+  fetch mesa
+  local n; for n in "${KK_DEPS[@]}"; do fetch "$n"; done
+  fetch llvm-libclc /libclc/ /cmake/
+  apply_patches mesa
+  local L="$BREW/opt/llvm/bin" K="$BUILD/kk-deps" b="$BUILD/kk-build" m="-mmacosx-version-min=26.0"
+  [[ -x "$L/llvm-config" ]] || die "KosmicKrisp needs Homebrew's llvm (brew install llvm) as a build tool"
+  local llvm_dir; llvm_dir="$("$L/llvm-config" --cmakedir)"
+  rm -rf "$K" "$b"; mkdir -p "$K"
+  local cm=(-G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$K" -DCMAKE_INSTALL_LIBDIR=lib
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DBUILD_SHARED_LIBS=OFF)
+  # 1. SPIRV-Tools, static (Mesa links it into the driver).
+  run kk-spirv-tools-setup cmake -S "$SRC/mvk-spirv-tools" -B "$b/spirv-tools" "${cm[@]}" \
+    "-DSPIRV-Headers_SOURCE_DIR=$SRC/mvk-spirv-headers" -DSPIRV_SKIP_TESTS=ON -DSPIRV_SKIP_EXECUTABLES=ON \
+    -DSPIRV_WERROR=OFF -DSPIRV_TOOLS_BUILD_STATIC=ON "-DCMAKE_IGNORE_PREFIX_PATH=$BREW"
+  run kk-spirv-tools-install ninja -C "$b/spirv-tools" install
+  # 2. SPIRV-LLVM-Translator (static) against the SPIRV-Headers it pins.
+  run kk-translator-setup cmake -S "$SRC/spirv-llvm-translator" -B "$b/translator" "${cm[@]}" \
+    "-DLLVM_DIR=$llvm_dir" -DLLVM_SPIRV_INCLUDE_TESTS=OFF \
+    "-DLLVM_EXTERNAL_SPIRV_HEADERS_SOURCE_DIR=$SRC/spirv-headers"
+  run kk-translator-install ninja -C "$b/translator" install
+  # 3. libclc per target. Needs Homebrew clang (Apple's has no SPIR-V target)
+  #    and llvm-ar/ranlib (Apple's silently write empty bitcode archives).
+  local a; for a in spirv32 spirv64; do
+    run "kk-libclc-$a-setup" cmake -S "$SRC/llvm-libclc/libclc" -B "$b/libclc-$a" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$K" \
+      "-DCMAKE_C_COMPILER=$L/clang" "-DCMAKE_CXX_COMPILER=$L/clang++" "-DCMAKE_CLC_COMPILER=$L/clang" \
+      "-DCMAKE_AR=$L/llvm-ar" "-DCMAKE_RANLIB=$L/llvm-ranlib" \
+      "-DCMAKE_CLC_COMPILER_AR=$L/llvm-ar" "-DCMAKE_CLC_COMPILER_RANLIB=$L/llvm-ranlib" \
+      "-DLLVM_DIR=$llvm_dir" "-DLLVM_DEFAULT_TARGET_TRIPLE=$a-unknown-unknown" "-DLLVM_SPIRV=$K/bin/llvm-spirv"
+    run "kk-libclc-$a" ninja -C "$b/libclc-$a"
+  done
+  # LLVM 23's libclc installs no pkg-config file and uses new names; give
+  # Mesa the layout it expects.
+  mkdir -p "$K/share/clc" "$K/lib/pkgconfig"
+  cp "$b/libclc-spirv32/spirv32-unknown-unknown/libclc.spv" "$K/share/clc/spirv-mesa3d-.spv"
+  cp "$b/libclc-spirv64/spirv64-unknown-unknown/libclc.spv" "$K/share/clc/spirv64-mesa3d-.spv"
+  printf '%s\n' "prefix=$K" 'libexecdir=${prefix}/share/clc' 'Name: libclc' \
+    "Description: libclc spirv32/spirv64 ($(lock_field llvm-libclc 2))" 'Version: 23.1.5' 'Cflags:' 'Libs:' \
+    >"$K/lib/pkgconfig/libclc.pc"
+  # 4. Mesa, KosmicKrisp only. pkg-config sees only build/kk-deps. The
+  #    build-time tool mesa_clc links Homebrew's static LLVM, which needs
+  #    zstd: that directory alone goes on the search path (the driver has
+  #    zstd off; the otool check below catches any leak).
+  local zl="-L$BREW/opt/zstd/lib"
+  ( cd "$SRC/mesa"
+    PATH="$VENV/bin:$L:$BREW/opt/bison/bin:$PATH" PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$K/lib/pkgconfig" \
+      run kk-mesa-setup meson setup "$b/mesa" --buildtype=release "--prefix=$b/install" \
+        -Dvulkan-drivers=kosmickrisp -Dgallium-drivers= -Dplatforms=macos -Dglx=disabled -Degl=disabled \
+        -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=enabled -Dshared-llvm=disabled \
+        -Dzstd=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
+        "-Dc_args=$m" "-Dcpp_args=$m" "-Dobjc_args=$m" "-Dc_link_args=$m $zl" "-Dcpp_link_args=$m $zl"
+    PATH="$VENV/bin:$L:$BREW/opt/bison/bin:$PATH" run kk-mesa-install ninja -C "$b/mesa" install )
+  local dylib="$b/install/lib/libvulkan_kosmickrisp.dylib"
+  [[ -f "$dylib" ]] || die "KosmicKrisp build produced no $dylib"
+  if otool -L "$dylib" | tail -n +3 | grep -v -E '^\s+(/usr/lib/|/System/)'; then
+    die "libvulkan_kosmickrisp.dylib links a library outside the system (above)"
+  fi
+  mkdir -p "$PREFIX/lib"
+  cp "$dylib" "$PREFIX/lib/libvulkan_kosmickrisp.dylib"
+  install_name_tool -id "@rpath/libvulkan_kosmickrisp.dylib" "$PREFIX/lib/libvulkan_kosmickrisp.dylib"
+  stamp kosmickrisp mesa
+}
+
+ORDER=("${LIBS[@]}" angle epoxy dxmt virgl libtpms swtpm qemu moltenvk vkd3d kosmickrisp)
 
 # ------------------------------------------------------------------ main
 (( $# > 0 )) || { sed -n '2,17p' "$0"; exit 0; }
@@ -446,7 +522,8 @@ if [[ "$1" == fetch ]]; then
   fetch webkit-angle /Source/ThirdParty/ANGLE/ /Configurations/ /Tools/ccache/
   for n in pcre2 glib gvdb proxy-libintl json-glib openssl libslirp libpng libjpeg-turbo pixman \
            libepoxy dxmt virglrenderer libtpms swtpm qemu moltenvk "${MVK_DEPS[@]}" \
-           vkd3d-proton-npt directx-native directx-headers; do fetch "$n"; done
+           vkd3d-proton-npt directx-native directx-headers mesa "${KK_DEPS[@]}"; do fetch "$n"; done
+  fetch llvm-libclc /libclc/ /cmake/
   exit 0
 fi
 [[ "$1" == all ]] && set -- "${ORDER[@]}"

@@ -161,7 +161,7 @@ DXBC, DXIL passes in the guest since 2026-12-13 with host overrides (WP7.6 note)
 `docs/spikes/WP7.5-d3d12-host-backend.md`) · WP7.5b optional D3DMetal opt-in UI and Rosetta render
 server · WP7.6 vCPU QoS, idle
 CPU, balloon, disk tuning · WP7.7 present-path copy removal and frame pacing
-· WP7.8 D3D9 path, Venus-for-Windows evaluation ·
+· WP7.8 D3D9 path (the Venus part moved to WP7.11) ·
 WP7.9 shader cache persistence, games disk.
 
 ### WP7.10 — Native D3D12 → Metal 4 backend (D3c, owner 2026-12-13)
@@ -187,6 +187,34 @@ owner's install of Apple's converter and licence decision.
 | WP7.10d ✅ | Metal 4 core: MTL4 command buffers/allocators, argument tables for root signatures, residency sets, stage barriers | Ladder + bench before/after. **Done 2026-12-14** (`patches/dxmt-d3d12/0003`; Metal 4 is the default, owner; the per-VM setting "Direct3D 12 submission" switches to Metal 3; no environment switches, patch 0004): ladder passes on host and guest, images = references; slower than the Metal 3 path on draw-heavy lists (10k-draw batch +6% DXIL, +39% DXBC on the host) until WP7.10e's `MTL4Compiler` pipelines. A residency-set experiment panicked macOS once; see WP7.6 note §9 |
 | WP7.10e ◐ | Placement sparse → tiled tier 2; `MTL4Compiler` async PSOs and pipeline cache; then close the Metal 4 path's gap to Metal 3 (WP7.10d) | Tiled tests; PSO create times in bench; Metal 4 batch_time ≤ Metal 3. **Part done 2026-12-14** (note §12): in-memory pipeline cache (`patches/dxmt-d3d12/0006`), host PSO repeat −99%, variant −91–94%; the Metal 4 gap profiled: DXIL (Apple's converter) already at parity, DXBC (airconv) +40% from per-draw fragment argument emission. **Left:** the airconv gap, host tiled tier 2 (Triton's guest shim reports tier 2 meanwhile), a persistent on-disk cache / `ID3D12PipelineLibrary` |
 | WP7.10f | Guest: rung 4 (present through DXGI/DWM), FL 12_x feature work, first titles | Swapchain present in the guest; per-title log |
+
+### WP7.11 — Guest Vulkan: Venus on KosmicKrisp (D22, owner 2026-12-20)
+
+Plan and reasoning: `docs/spikes/vulkan-guest-plan.md`. The guest's Vulkan
+ICD is UTM's (viogpu3d package); it offers a swapchain only on a host
+driver with SYNC_FD semaphore import, which MoltenVK lacks.
+
+| Step | What | State |
+|------|------|-------|
+| 1 | Prove the cause on the real VM | ✅ 2026-12-20: MoltenVK → Vulkan 1.2, no `VK_KHR_swapchain`; KosmicKrisp → 1.4.340, 132 extensions incl. swapchain, mutable format, sync2 |
+| 2 | `build-deps.sh kosmickrisp` from pins (Mesa, SPIRV-LLVM-Translator, SPIRV-Headers, libclc; SPIRV-Tools static from the MoltenVK pin; zstd off) | ✅ 2026-12-20: only system libraries, minos 26.0 |
+| 3 | `patches/virglrenderer/0003`: driver from an app-given absolute path, `vk_icdGetInstanceProcAddr` fallback | ✅ |
+| 4 | Kit: per-VM `vulkanDriver`, `vm set --vulkan-driver`, VM Settings picker, `QEMUCommand` sets `VKR_VULKAN_LIBRARY_PATH`, `VKR_`/`VK_` filtered from the user's environment | ✅ tests in `QEMUCommandTests` |
+| 5 | `patches/mesa/0001`: optimal images on host-imported memory (Venus imports every allocation; KosmicKrisp aborted at the first render pass) | ✅ host repro passes |
+| 6 | `guest/tools/vktest` (x64 + arm64): instance/device checks, offscreen bars with readback, 300 presents with a resize | ✅ both pass on KosmicKrisp; bars seen with `seemlessctl screenshot` |
+| 7 | Bundle: `bundle_stack.py` DLOPENED, `THIRD_PARTY.md`, source archive | ✅ 2026-12-20: `package-release.sh` audit 0 problems; the VM run by the bundle's `seemlessctl` passes `vktest-x64.exe all`, bars in the screenshot (source archive not run) |
+| 8 | `seemlessctl bench vulkan` for both drivers | open (pipeline compile measured instead, step 11) |
+| 9 | Extraction retry (owner, FineWine Play) | ✅ menu 2026-12-20 (gameplay not tried): runs with the x64 loader beside it (step 10), compiles all shaders on Venus, then crashed after creating its swapchain: Ubisoft's overlay patched the ARM64EC driver too; fixed in step 10. 22:05 run with the patched loader, overlay on: swapchain created 4×, no crash, **owner reached the main menu** (our screenshot was black; not seen by us), then the game quit by itself at 22:07:00 with exit code 0: at 22:05:28 it could not connect to Ubisoft Connect (`UplayAPI: Timeout for connecting to the UPC client (15s)`, "Wrong response 100348"); the `upc.exe` running then had started at 19:05. 22:10 run with Ubisoft Connect started fresh: no Ubisoft API error, **the game stays at its main menu** (owner; still running 12 min after start, trace clean) |
+| 10 | x64 `vulkan-1.dll` for x64 games (`guest/tools/vkloader`, Khronos v1.4.357 pin, `patches/vulkan-loader/0001` hands x64 programs x64 entry stubs for ARM64EC driver functions) | ◐ built; `vktest-x64` passes on it; an overlay-style hook test passes; Extraction reaches its menu with it; how it reaches the game folder (runner, game disk) is not built |
+| 11 | `patches/mesa/0002`: KosmicKrisp compiles vertex+fragment pipelines in the background (one queue per performance core) | ◐ host: 96 pipelines from one thread usable after 13.9 s → 4.4 s (×3.2, `docs/bench/2026-12-20-kosmickrisp-pipeline-compile.json`); guest after-run not done |
+
+**Acceptance:** on a VM with the default setting `vktest-x64.exe all` exits
+0 (apiVersion ≥ 1.3, swapchain, mutable format, sync2, colorspace on the
+instance, 300 presents) and a screenshot shows the bars; with
+`--vulkan-driver moltenvk` the same program runs the offscreen test and
+reports the missing swapchain without crashing; `swift test` and
+`scripts/check.sh` pass; a release bundle passes the audit and the same
+`vktest` run; bench results for both drivers in `docs/bench/`.
 
 ## M7b — Guest D3D12 driver (only if the trigger in 04 fires)
 

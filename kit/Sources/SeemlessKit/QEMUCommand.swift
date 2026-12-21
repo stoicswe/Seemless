@@ -63,6 +63,16 @@ public struct HostStack: Sendable, Equatable {
     /// `libMoltenVK.dylib` next to itself.
     public var vkd3dLibrary: URL { libDirectory.appending(path: "libvkd3d-proton-d3d12.dylib") }
 
+    /// Mesa's KosmicKrisp Vulkan driver (WP7.11, `build-deps.sh kosmickrisp`).
+    public var kosmickrispLibrary: URL { libDirectory.appending(path: "libvulkan_kosmickrisp.dylib") }
+    /// MoltenVK built from source (`build-deps.sh moltenvk`).
+    public var moltenvkLibrary: URL { libDirectory.appending(path: "libMoltenVK.dylib") }
+
+    /// The Vulkan driver Venus loads for a VM's setting (D22).
+    public func vulkanLibrary(for driver: VMConfig.VulkanDriver) -> URL {
+        driver == .kosmickrisp ? kosmickrispLibrary : moltenvkLibrary
+    }
+
     /// The D3D12 library Neptune loads for a VM's setting.
     public func d3d12Library(for implementation: VMConfig.D3D12Implementation) -> URL {
         implementation == .dxmt ? dxmtLibrary : vkd3dLibrary
@@ -532,6 +542,9 @@ public struct QEMUCommand: Sendable {
                 env["VKD3D_SHADER_CACHE_PATH"] = p(files.shaderCache)
             }
         }
+        // Venus (the guest's Vulkan) is on for every VM; its host driver is the
+        // VM's "Vulkan driver" setting (WP7.11, D22; patches/virglrenderer/0003).
+        env["VKR_VULKAN_LIBRARY_PATH"] = p(stack.vulkanLibrary(for: config.vulkanDriver))
         env.merge(options.environmentOverrides) { $1 }
         return env
     }
@@ -544,7 +557,7 @@ public struct QEMUCommand: Sendable {
     /// environment are dropped.
     public static let rendererVariablePrefixes = [
         "DXMT_", "NPT_", "VKD3D_", "MVK_", "MTL_", "METAL_", "VIRGL_", "RENDER_SERVER_", "ANGLE_", "DYLD_",
-        "GALLIUM_", "MESA_", "LIBGL_",
+        "GALLIUM_", "MESA_", "LIBGL_", "VKR_", "VK_",
     ]
 
     /// The full environment for a QEMU (or bench host) process: the

@@ -1,0 +1,57 @@
+venus: load the Vulkan driver from an app-set path
+
+Seemless WP7.11 (docs/spikes/vulkan-guest-plan.md §3, D22).
+
+vkr_library_load only tries libvulkan.dylib, libvulkan.1.dylib and
+libMoltenVK.dylib by leaf name, so the host app cannot choose the driver.
+UTM's guest Venus turns off VK_KHR_swapchain and synchronization2 (and
+caps the device at Vulkan 1.2) when the host driver cannot import a
+SYNC_FD semaphore, which MoltenVK cannot and Mesa's KosmicKrisp can.
+
+When VKR_VULKAN_LIBRARY_PATH is set, that absolute path is dlopened and
+nothing else is tried (an error is logged and Venus fails, rather than
+silently running on another driver). Unset, the old order is unchanged.
+
+A bare Mesa ICD exports vk_icdGetInstanceProcAddr but not
+vkGetInstanceProcAddr; the loader-ICD entry point is now accepted too.
+
+diff --git a/src/venus/vkr_library.c b/src/venus/vkr_library.c
+index dc1f42c..22bdd95 100644
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -43,7 +43,20 @@ vkr_library_load(struct vulkan_library *lib)
+       return true;
+ 
+ #ifdef __APPLE__
+-   lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
++   /* An absolute driver path set by the host app (Seemless: the VM's
++    * "Vulkan driver" setting). No fallback when it is set but fails: the
++    * app asked for this driver, so a silent switch would hide the error. */
++   const char *path = getenv("VKR_VULKAN_LIBRARY_PATH");
++   if (path && path[0]) {
++      lib->handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++      if (lib->handle == NULL) {
++         vkr_log("failed to open VKR_VULKAN_LIBRARY_PATH %s: %s", path, dlerror());
++         return false;
++      }
++      vkr_log("Vulkan driver: %s", path);
++   }
++   if (lib->handle == NULL)
++      lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)
+       lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)
+@@ -66,6 +79,13 @@ vkr_library_load(struct vulkan_library *lib)
+    /* ISO C forbids conversion of object pointer to function pointer type */
+    lib->GetInstanceProcAddr =
+       (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vkGetInstanceProcAddr");
++   /* A bare ICD loaded without a Vulkan loader (Mesa's KosmicKrisp) exports
++    * only the loader-ICD entry point, which answers the same queries. */
++   if (lib->GetInstanceProcAddr == NULL) {
++      dlerror();
++      lib->GetInstanceProcAddr =
++         (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vk_icdGetInstanceProcAddr");
++   }
+ #pragma GCC diagnostic pop
+ 
+    char *error = dlerror();

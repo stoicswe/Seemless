@@ -256,7 +256,9 @@ and shows each Windows window as a native Mac window. The plan lives in
   and `mock-agent --script proto/mock/notepad-live.json`. Test list and
   results: `docs/testing/seamless.md`.
 - Desktop mode and first run (P2, `docs/testing/desktop-mode.md`): the app
-  starts VMs exported and opens its desktop window. Launch arguments:
+  starts VMs exported; the desktop window opens only from Show Display
+  (owner, 2026-12-20; also by itself for firmware-setup/installer-media
+  starts and the first run's licence page; docs/05 "Mode transitions"). Launch arguments:
   `--open welcome` shows the first-run flow; `--firstrun-iso <iso>`,
   `--firstrun-profile lean|leanXbox|fat`, `--firstrun-go`
   run it without clicks. Desktop window: `--display-resize WxH`

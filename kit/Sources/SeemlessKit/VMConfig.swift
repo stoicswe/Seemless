@@ -20,6 +20,10 @@ public struct VMConfig: Codable, Sendable, Equatable {
     /// D3D12 (D3c, WP7.10; default) or vkd3d-proton on MoltenVK, kept as a
     /// fallback until real titles run on DXMT (WP7.10f).
     public var d3d12Implementation: D3D12Implementation
+    /// The host Vulkan driver behind the guest's Vulkan (Venus, WP7.11, D22):
+    /// KosmicKrisp by default, MoltenVK as the fallback. Passed to the
+    /// renderer by `QEMUCommand` as an absolute path (no environment switches).
+    public var vulkanDriver: VulkanDriver
     public var network: NetworkMode
     public var portForwards: [PortForward]
     /// Stable MAC so Windows does not see a new NIC on every boot.
@@ -63,6 +67,7 @@ public struct VMConfig: Codable, Sendable, Equatable {
         graphicsBackend: GraphicsBackend = .dxmt,
         d3d12Submission: D3D12Submission = .metal4,
         d3d12Implementation: D3D12Implementation = .dxmt,
+        vulkanDriver: VulkanDriver = .kosmickrisp,
         network: NetworkMode = .user,
         portForwards: [PortForward] = [],
         macAddress: String = VMConfig.randomMAC(),
@@ -81,6 +86,7 @@ public struct VMConfig: Codable, Sendable, Equatable {
         self.graphicsBackend = graphicsBackend
         self.d3d12Submission = d3d12Submission
         self.d3d12Implementation = d3d12Implementation
+        self.vulkanDriver = vulkanDriver
         self.network = network
         self.portForwards = portForwards
         self.macAddress = macAddress
@@ -94,7 +100,7 @@ public struct VMConfig: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case name, cpuCount, memoryMiB, diskSizeGiB, graphicsBackend, d3d12Submission, d3d12Implementation, network,
+        case name, cpuCount, memoryMiB, diskSizeGiB, graphicsBackend, d3d12Submission, d3d12Implementation, vulkanDriver, network,
              portForwards, macAddress,
              boot, media,
              offlineUntilSetupDone, quarantine, wacos, hardwareIdentity, systemSounds
@@ -111,6 +117,7 @@ public struct VMConfig: Codable, Sendable, Equatable {
         graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .dxmt
         d3d12Submission = try c.decodeIfPresent(D3D12Submission.self, forKey: .d3d12Submission) ?? .metal4
         d3d12Implementation = try c.decodeIfPresent(D3D12Implementation.self, forKey: .d3d12Implementation) ?? .dxmt
+        vulkanDriver = try c.decodeIfPresent(VulkanDriver.self, forKey: .vulkanDriver) ?? .kosmickrisp
         network = try c.decodeIfPresent(NetworkMode.self, forKey: .network) ?? .user
         portForwards = try c.decodeIfPresent([PortForward].self, forKey: .portForwards) ?? []
         macAddress = try c.decode(String.self, forKey: .macAddress)
@@ -206,6 +213,15 @@ public struct VMConfig: Codable, Sendable, Equatable {
         case dxmt
         /// vkd3d-proton on MoltenVK (D3a, WP7.5): the fallback.
         case vkd3dProton = "vkd3d-proton"
+    }
+
+    /// The host Vulkan driver Venus runs the guest's Vulkan on (WP7.11, D22).
+    public enum VulkanDriver: String, Codable, Sendable, CaseIterable {
+        /// Mesa's KosmicKrisp. Default: it imports SYNC_FD semaphores, so the
+        /// guest gets VK_KHR_swapchain and Vulkan 1.3+.
+        case kosmickrisp
+        /// MoltenVK: the fallback. The guest gets no swapchain and Vulkan 1.2.
+        case moltenvk
     }
 
     public enum NetworkMode: String, Codable, Sendable {

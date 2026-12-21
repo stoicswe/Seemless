@@ -55,7 +55,7 @@ Source locations are in [11-references.md](11-references.md).
 | D3D11 (and D3D10/9 apps that Windows maps onto the D3D11 driver via its own layers) | Triton → Neptune → DXMT | M0 spike, M3 product |
 | D3D12 | Guest D3D12 UMD + Neptune D3D12 protocol (upstream-dependent) → **vkd3d-proton → MoltenVK → Metal** on the host. See "D3D12 via MoltenVK" | S8 in M0, product in M7 |
 | D3D9 | Windows runs D3D9 on WDDM drivers through its D3D9-on-12/‑on‑11 mapping only if the driver exposes what it needs; otherwise ship DXVK-style d3d9→d3d11 wrappers per-app as a fallback. Investigate in M7 | M7 |
-| Vulkan | Venus ICD for Windows guests (community KMD work) → virglrenderer Venus → MoltenVK | M7, optional |
+| Vulkan | UTM's Venus ICD in the guest (viogpu3d package: `virtio_icd.json`, `vulkan_virtio{,_arm64,_ec}.dll`; x64 via ARM64EC, no x86) → virglrenderer Venus → **KosmicKrisp** (default, D22) or MoltenVK (per-VM fallback) → Metal. On KosmicKrisp the guest sees Vulkan 1.4 with `VK_KHR_swapchain`; on MoltenVK it stops at 1.2 without a swapchain (no SYNC_FD import). WP7.11, `docs/spikes/vulkan-guest-plan.md` | M7 (WP7.11) |
 | OpenGL | Not accelerated initially (Microsoft's GLOn12 needs D3D12). Software fallback | Later |
 | Video decode (DXVA) | Not in scope initially; software decode | Later |
 
@@ -99,11 +99,11 @@ Rules for this path:
   plus `VK_DRIVER_FILES` works through that too).
 - D3D11 stays on DXMT. Do not route D3D11 through DXVK → MoltenVK; UTM tried
   it and found it unstable, and DXMT avoids one translation layer.
-- MoltenVK is shared with Venus (Vulkan for the guest), so there is one
-  Vulkan driver to pin, patch and ship. **Not yet true (WP7.5):** the D3D12
-  path uses our MoltenVK built from source (`build-deps.sh moltenvk`, with
-  the H3/H4 patch), but Venus still dlopens `libvulkan` (Homebrew's loader
-  and Homebrew's MoltenVK ICD). Pointing Venus at the same build is open.
+- Venus (Vulkan for the guest) has its own driver choice (D22): KosmicKrisp
+  by default, MoltenVK as the fallback, loaded from the absolute path the
+  app sets (`VKR_VULKAN_LIBRARY_PATH`, `patches/virglrenderer/0003`; never
+  Homebrew's loader). D3D12's vkd3d-proton keeps loading our MoltenVK next
+  to itself, so "one Vulkan driver for both" is no longer a goal.
 - If S8 ends in "no-go", the decision goes back to the owner with the gap
   list; the options then are patching MoltenVK, waiting on KosmicKrisp, or
   D3DMetal-only D3D12.
@@ -263,7 +263,8 @@ D-Bus cannot carry Mach ports). Note: `docs/spikes/S3-display-export.md`.
 - Host side: `SeemlessKit.DisplayClient` (Swift, Mach plumbing in the
   `CSeemlessDisplay` C target; no QEMU code). `LaunchOptions.Display.exported`
   starts QEMU this way. Since P2 (2026-11-24) the app always starts VMs
-  exported and opens its desktop window; QEMU's `cocoa` window is only
+  exported; its desktop window opens from Show Display (since
+  2026-12-20 not at every start; docs/05 "Mode transitions"); QEMU's `cocoa` window is only
   "Start in QEMU Window" (troubleshooting). Automatic installs are exported
   too (no QEMU window).
 
@@ -347,7 +348,7 @@ D-Bus cannot carry Mach ports). Note: `docs/spikes/S3-display-export.md`.
 
 - `seemlessctl gfx info`: active backend, render-server PIDs/architecture,
   capsets negotiated, driver versions reported by the agent.
-- Env passthrough: `VIRGL_LOG_LEVEL`, DXMT, vkd3d-proton (`VKD3D_DEBUG`), MoltenVK (`MVK_CONFIG_*`) and D3DMetal debug variables.
+- Env passthrough: `VIRGL_LOG_LEVEL`, DXMT, vkd3d-proton (`VKD3D_DEBUG`), MoltenVK (`MVK_CONFIG_*`) and D3DMetal debug variables. (Superseded by D17: no environment switches; `QEMUCommand` drops the user's renderer variables, `VKR_`/`VK_` included.)
 - Frame capture ✅ (WP3.1): dump any scanout IOSurface to PNG (`seemlessctl screenshot
   --scanout N`). This is the primary verification tool for agents working on
   this project, since they cannot look at the screen directly.

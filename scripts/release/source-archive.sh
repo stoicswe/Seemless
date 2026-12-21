@@ -55,6 +55,7 @@ components=(
   "mvk-spirv-tools||"
   "mvk-vulkan-headers||"
   "mvk-cereal||"
+  "mesa||"
   "libtpms||"
   "swtpm||"
   "glib||"

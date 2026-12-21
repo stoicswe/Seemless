@@ -76,6 +76,12 @@ struct VMSettingsView: View {
                             Text("Metal 4 is the default. Metal 3 is faster in scenes with many draws for now.")
                         }
                     }
+                    Picker(selection: $config.vulkanDriver) {
+                        ForEach(VMConfig.VulkanDriver.allCases, id: \.self) { Text(Format.vulkanDriver($0)) }
+                    } label: {
+                        Text("Vulkan driver")
+                        Text("KosmicKrisp is the default and lets Vulkan games show their picture. MoltenVK is the fallback.")
+                    }
                     if config.quarantine?.network == false {
                         Label("Quarantine has the network off: the VM gets no network card.", systemImage: "shield.lefthalf.filled")
                             .font(.caption).foregroundStyle(.secondary)

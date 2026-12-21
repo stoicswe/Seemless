@@ -142,6 +142,23 @@ import Testing
         #expect(env["DXMT_D3D12_METAL4"] == nil)
     }
 
+    @Test func vulkanDriverComesFromTheVMSetting() {
+        // WP7.11 (D22): Venus runs on KosmicKrisp by default, MoltenVK when
+        // the user picks the fallback; set for every backend (Venus is always on).
+        #expect(command().environment["VKR_VULKAN_LIBRARY_PATH"] == "/p/lib/libvulkan_kosmickrisp.dylib")
+        var cfg = VMConfig(cpuCount: 2, memoryMiB: 4096, macAddress: "02:00:00:00:00:01")
+        cfg.vulkanDriver = .moltenvk
+        #expect(command(config: cfg).environment["VKR_VULKAN_LIBRARY_PATH"] == "/p/lib/libMoltenVK.dylib")
+        cfg.graphicsBackend = .d3dmetal
+        #expect(command(config: cfg).environment["VKR_VULKAN_LIBRARY_PATH"] == "/p/lib/libMoltenVK.dylib")
+        // A user's own Vulkan or Venus variables never reach QEMU.
+        let env = QEMUCommand.processEnvironment(
+            inherited: ["VKR_VULKAN_LIBRARY_PATH": "/evil.dylib", "VK_ICD_FILENAMES": "/x.json", "VK_DRIVER_FILES": "/y.json"],
+            additions: command().environment)
+        #expect(env["VKR_VULKAN_LIBRARY_PATH"] == "/p/lib/libvulkan_kosmickrisp.dylib")
+        #expect(env["VK_ICD_FILENAMES"] == nil && env["VK_DRIVER_FILES"] == nil)
+    }
+
     @Test func userEnvironmentNeverReachesTheRenderer() {
         // Owner, 2026-12-14: no environment switches. Renderer variables from
         // the user's environment are dropped; the app's own values win.
@@ -223,6 +240,11 @@ import Testing
         let old = try JSONDecoder().decode(VMConfig.self, from: JSONSerialization.data(withJSONObject: json))
         #expect(old.d3d12Submission == .metal4)
         #expect(old.d3d12Implementation == .dxmt)
+        // Configs written before WP7.11: KosmicKrisp.
+        json.removeValue(forKey: "vulkanDriver")
+        #expect(try JSONDecoder().decode(VMConfig.self, from: JSONSerialization.data(withJSONObject: json)).vulkanDriver == .kosmickrisp)
+        cfg.vulkanDriver = .moltenvk
+        #expect(try JSONDecoder().decode(VMConfig.self, from: JSONEncoder().encode(cfg)).vulkanDriver == .moltenvk)
         cfg.d3d12Submission = .metal3
         #expect(try JSONDecoder().decode(VMConfig.self, from: JSONEncoder().encode(cfg)).d3d12Submission == .metal3)
     }

@@ -1031,6 +1031,8 @@ struct VMCommand: AsyncParsableCommand {
         @Option(name: .customLong("d3d12"),
                 help: ArgumentHelp("Direct3D 12 library with dxmt: dxmt (default) or vkd3d-proton (fallback).", valueName: "lib"))
         var d3d12Implementation: String?
+        @Option(help: ArgumentHelp("Host Vulkan driver for the guest's Vulkan: kosmickrisp (default) or moltenvk (fallback, no swapchain).", valueName: "driver"))
+        var vulkanDriver: String?
         @Option(help: "Boot order: disk-first or removable-first.") var bootOrder: String?
         @Option(help: "TPM 2.0: on or off (Windows 11 needs it).") var tpm: String?
         @Option(help: "Seconds the firmware waits for a key (0-30).") var firmwareTimeout: Int?
@@ -1085,6 +1087,12 @@ struct VMCommand: AsyncParsableCommand {
                     throw ValidationError("--d3d12 must be dxmt or vkd3d-proton")
                 }
                 c.d3d12Implementation = i
+            }
+            if let vulkanDriver {
+                guard let d = VMConfig.VulkanDriver(rawValue: vulkanDriver) else {
+                    throw ValidationError("--vulkan-driver must be kosmickrisp or moltenvk")
+                }
+                c.vulkanDriver = d
             }
             if let bootOrder {
                 guard let o = VMConfig.BootSettings.Order(rawValue: bootOrder) else { throw ValidationError("--boot-order must be disk-first or removable-first") }
@@ -1730,7 +1738,7 @@ func printConfig(_ c: VMConfig) {
     print("memory   \(c.memoryMiB) MiB")
     print("disk     \(c.diskSizeGiB) GiB")
     print("network  \(c.network.rawValue)\(c.portForwards.isEmpty ? "" : ", forwards " + c.portForwards.map { "\($0.proto.rawValue) \($0.hostPort)->\($0.guestPort)" }.joined(separator: ", "))")
-    print("graphics \(c.graphicsBackend.rawValue)\(c.graphicsBackend == .dxmt ? ", d3d12 \(c.d3d12Implementation.rawValue)\(c.d3d12Implementation == .dxmt ? " on \(c.d3d12Submission.rawValue)" : "")" : "")")
+    print("graphics \(c.graphicsBackend.rawValue)\(c.graphicsBackend == .dxmt ? ", d3d12 \(c.d3d12Implementation.rawValue)\(c.d3d12Implementation == .dxmt ? " on \(c.d3d12Submission.rawValue)" : "")" : ""), vulkan \(c.vulkanDriver.rawValue)")
     print("mac      \(c.macAddress)")
     print("boot     \(c.boot.order.rawValue), tpm \(c.boot.tpm ? "on" : "off"), firmware wait \(c.boot.firmwareTimeoutSeconds) s")
     for m in c.media { print("media    \(m.kind.rawValue) \(m.path)\(m.exists ? "" : " (missing)")") }

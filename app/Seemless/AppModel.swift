@@ -314,10 +314,14 @@ final class AppModel {
         }
     }
 
-    /// Starts the VM with its screen exported (`-display seemless`) and
-    /// opens the app's desktop window (WP3.2). `qemuWindow` uses QEMU's own
-    /// Cocoa window instead (troubleshooting).
-    func start(_ name: String, keys: BootKeys? = nil, paused: Bool = false, qemuWindow: Bool = false) {
+    /// Starts the VM with its screen exported (`-display seemless`). The
+    /// desktop window does not open by itself (owner, 2026-12-20): Show
+    /// Display opens it. It opens here only when the start needs the user
+    /// at the screen: boot keys (firmware setup, installer media) or
+    /// `showWindow` (the first run's licence page). `qemuWindow` uses QEMU's
+    /// own Cocoa window instead (troubleshooting).
+    func start(_ name: String, keys: BootKeys? = nil, paused: Bool = false, qemuWindow: Bool = false,
+               showWindow: Bool = false) {
         guard let manager, !busy.contains(name) else { return }
         busy.insert(name)
         Task {
@@ -331,7 +335,7 @@ final class AppModel {
                 return
             }
             await refresh()
-            if !qemuWindow { showDisplay(name) }
+            if !qemuWindow, showWindow || keys != nil { showDisplay(name) }
         }
     }
 
@@ -1181,7 +1185,8 @@ final class AppModel {
                 progress.fail(String(describing: error))
             }
             await refresh()
-            if progress.succeeded, startWhenDone { start(name) }
+            // The licence page waits for the person: open the window (first run).
+            if progress.succeeded, startWhenDone { start(name, showWindow: true) }
         }
         Task {
             try? await Task.sleep(for: .seconds(2))

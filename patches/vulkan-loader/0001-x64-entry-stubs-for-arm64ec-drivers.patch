@@ -1,0 +1,110 @@
+Seemless: x64 entry stubs for ARM64EC driver functions (Windows on ARM).
+
+Our x64 vulkan-1.dll (guest/tools/vkloader) sits beside x64 Vulkan games.
+The guest's Venus driver is ARM64EC in x64 processes; its
+vkGetDeviceProcAddr returns ARM64 code addresses, and x64 hooking code that
+patches them (Ubisoft Connect's overlay) corrupts ARM64 instructions.
+loader_gpa_device_terminator now returns an x64 stub (Windows' ARM64EC
+fast-forward layout, then an absolute jump) for addresses RtlIsEcCode
+reports as ARM64EC. No change on x64 Windows or for x64 drivers.
+Local to this project (CLAUDE.md: nothing is sent upstream).
+
+diff --git a/loader/loader.c b/loader/loader.c
+index 53c8be0..6a80b56 100644
+--- a/loader/loader.c
++++ b/loader/loader.c
+@@ -4595,6 +4595,85 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL loader_gpa_instance_terminator(VkInstan
+     return NULL;
+ }
+ 
++#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
++// Seemless: x64 entry stubs for ARM64EC driver functions (Windows on ARM).
++//
++// An x64 process on Windows on ARM loads the driver as ARM64EC code. The
++// driver's vkGetDeviceProcAddr hands back addresses of that ARM64 code, and
++// x64 hooking code that patches what it is given (Ubisoft Connect's overlay)
++// writes x64 jumps into ARM64 instructions, so the program crashes. Each such
++// address is handed out behind a small x64 stub instead, laid out like the
++// "fast-forward sequence" Windows gives ARM64EC exports for exactly this
++// reason: 9 bytes of plain instructions a hook can relocate, then an
++// absolute jump. On x64 Windows, or for x64 drivers, nothing changes.
++typedef BOOLEAN(NTAPI *PFN_RtlIsEcCode)(ULONG64);
++#define LOADER_EC_STUB_BYTES 32
++static SRWLOCK loader_ec_lock = SRWLOCK_INIT;
++static PFN_RtlIsEcCode loader_ec_is_ec_code;
++static bool loader_ec_probed;
++static uint8_t *loader_ec_page;
++static size_t loader_ec_used, loader_ec_page_size;
++static struct { void *target, *stub; } *loader_ec_map;
++static size_t loader_ec_count, loader_ec_capacity;
++
++static PFN_vkVoidFunction loader_x64_entry(PFN_vkVoidFunction fn) {
++    if (fn == NULL) return NULL;
++    AcquireSRWLockExclusive(&loader_ec_lock);
++    if (!loader_ec_probed) {
++        loader_ec_probed = true;
++        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
++        if (ntdll) loader_ec_is_ec_code = (PFN_RtlIsEcCode)(void (*)(void))GetProcAddress(ntdll, "RtlIsEcCode");
++    }
++    void *target = (void *)fn, *stub = NULL;
++    if (loader_ec_is_ec_code == NULL || !loader_ec_is_ec_code((ULONG64)(uintptr_t)target)) {
++        ReleaseSRWLockExclusive(&loader_ec_lock);
++        return fn;
++    }
++    for (size_t i = 0; i < loader_ec_count; i++)
++        if (loader_ec_map[i].target == target) {
++            stub = loader_ec_map[i].stub;
++            break;
++        }
++    if (stub == NULL) {
++        if (loader_ec_count == loader_ec_capacity) {
++            size_t cap = loader_ec_capacity ? loader_ec_capacity * 2 : 256;
++            void *m = realloc(loader_ec_map, cap * sizeof *loader_ec_map);
++            if (m == NULL) goto out;
++            loader_ec_map = m;
++            loader_ec_capacity = cap;
++        }
++        if (loader_ec_page == NULL || loader_ec_used + LOADER_EC_STUB_BYTES > loader_ec_page_size) {
++            loader_ec_page_size = 64 * 1024;
++            loader_ec_page = VirtualAlloc(NULL, loader_ec_page_size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
++            loader_ec_used = 0;
++            if (loader_ec_page == NULL) goto out;
++        }
++        uint8_t *c = loader_ec_page + loader_ec_used;
++        static const uint8_t head[] = {0x48, 0x8b, 0xc4,              // mov rax, rsp
++                                       0x48, 0x89, 0x58, 0x20,        // mov [rax+20h], rbx
++                                       0x55,                          // push rbp
++                                       0x5d,                          // pop rbp
++                                       0x48, 0xb8};                   // mov rax, imm64
++        memset(c, 0xcc, LOADER_EC_STUB_BYTES);
++        memcpy(c, head, sizeof head);
++        memcpy(c + sizeof head, &target, sizeof target);
++        c[sizeof head + 8] = 0xff;  // jmp rax
++        c[sizeof head + 9] = 0xe0;
++        FlushInstructionCache(GetCurrentProcess(), c, LOADER_EC_STUB_BYTES);
++        loader_ec_used += LOADER_EC_STUB_BYTES;
++        loader_ec_map[loader_ec_count].target = target;
++        loader_ec_map[loader_ec_count].stub = c;
++        loader_ec_count++;
++        stub = c;
++    }
++out:
++    ReleaseSRWLockExclusive(&loader_ec_lock);
++    return stub ? (PFN_vkVoidFunction)stub : fn;
++}
++#else
++#define loader_x64_entry(fn) (fn)
++#endif
++
+ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL loader_gpa_device_terminator(VkDevice device, const char *pName) {
+     struct loader_device *dev;
+     struct loader_icd_term *icd_term = loader_get_icd_and_device(device, &dev);
+@@ -4628,7 +4707,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL loader_gpa_device_terminator(VkDevice d
+         return NULL;
+     }
+ 
+-    return icd_term->dispatch.GetDeviceProcAddr(device, pName);
++    return loader_x64_entry(icd_term->dispatch.GetDeviceProcAddr(device, pName));
+ }
+ 
+ struct loader_instance *loader_get_instance(const VkInstance instance) {

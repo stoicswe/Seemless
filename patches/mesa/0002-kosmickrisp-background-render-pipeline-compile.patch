@@ -1,0 +1,344 @@
+KosmicKrisp: compile ordinary render pipelines in the background (Seemless, WP7.11).
+
+Venus sends a game's pipeline creations to the host in one stream, and the
+renderer handles that stream on one thread, so every pipeline waited for the
+one before it (Rainbow Six Extraction: about an hour of "Optimizing shaders").
+About 70 % of a pipeline's time is Metal compiling the generated MSL and
+building the MTLRenderPipelineState. For vertex+fragment pipelines that now
+runs on one serial queue per performance core (at most 64 queued), and
+vkCreateGraphicsPipelines returns once the MSL exists. The first draw that
+binds the pipeline waits for it; a pipeline Metal fails to compile skips its
+draws instead of failing creation. Tessellation and geometry pipelines stay
+synchronous. Before/after: guest/tools/vkpipebench (docs/bench/).
+Local to this project (CLAUDE.md: nothing is sent upstream).
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index d097653..a73aab8 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -61,6 +61,16 @@ void mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
+    mtl_render_pipeline_descriptor *descriptor, uint32_t count);
+ 
+ /* Render pipeline */
++struct mtl_render_job;
++struct mtl_render_job *
++mtl_render_job_start(mtl_compiler *compiler, const char *vs_src,
++                     const char *vs_entry, const char *fs_src,
++                     const char *fs_entry,
++                     enum mtl_language_version msl_version,
++                     mtl_render_pipeline_descriptor *descriptor);
++mtl_render_pipeline_state *mtl_render_job_wait(struct mtl_render_job *job);
++void mtl_render_job_free(struct mtl_render_job *job);
++
+ mtl_render_pipeline_state *
+ mtl_new_render_pipeline(mtl_compiler *compiler,
+                         mtl_render_pass_descriptor *descriptor);
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index f0f6a61..5b0c172 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "mtl_compiler.h"
++#include "mtl_bridge.h"
+ #include "mtl_format.h"
+ 
+ #include <Metal/MTL4ComputePipeline.h>
+@@ -13,6 +14,11 @@
+ #include <Metal/MTL4RenderPipeline.h>
+ #include <Metal/MTLDevice.h>
+ 
++#include <dispatch/dispatch.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/sysctl.h>
++
+ /* Compiler */
+ mtl_compiler *
+ mtl_new_compiler(mtl_device *device)
+@@ -202,3 +208,124 @@
+       return pipeline;
+    }
+ }
++
++struct mtl_render_job {
++   dispatch_group_t group;
++   mtl_compiler *compiler;
++   char *vs_src, *vs_entry, *fs_src, *fs_entry;
++   enum mtl_language_version msl_version;
++   mtl_render_pipeline_descriptor *descriptor;
++   mtl_render_pipeline_state *result;
++};
++
++#define MTL_RENDER_JOB_QUEUES_MAX 8
++#define MTL_RENDER_JOB_PENDING_MAX 64
++
++static dispatch_queue_t render_job_queues[MTL_RENDER_JOB_QUEUES_MAX];
++static unsigned render_job_queue_count;
++static dispatch_semaphore_t render_job_slots;
++static dispatch_once_t render_job_once;
++static unsigned render_job_next;
++
++static void
++render_job_init(void *unused)
++{
++   int cores = 0;
++   size_t size = sizeof(cores);
++   if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &size, NULL, 0) != 0 || cores < 1)
++      cores = 4;
++   if (cores < 2)
++      cores = 2;
++   if (cores > MTL_RENDER_JOB_QUEUES_MAX)
++      cores = MTL_RENDER_JOB_QUEUES_MAX;
++   for (int i = 0; i < cores; i++)
++      render_job_queues[i] = dispatch_queue_create("kk.render-pipeline", DISPATCH_QUEUE_SERIAL);
++   render_job_queue_count = cores;
++   render_job_slots = dispatch_semaphore_create(MTL_RENDER_JOB_PENDING_MAX);
++}
++
++static void
++render_job_run(void *data)
++{
++   struct mtl_render_job *job = data;
++   @autoreleasepool {
++      mtl_library *vl = mtl_new_library(job->compiler, job->vs_src, job->msl_version,
++                                        MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++      mtl_library *fl = vl ? mtl_new_library(job->compiler, job->fs_src, job->msl_version,
++                                             MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST)
++                           : NULL;
++      if (vl && fl) {
++         mtl_function_descriptor *vf = mtl_new_library_function_descriptor(vl, job->vs_entry);
++         mtl_function_descriptor *ff = mtl_new_library_function_descriptor(fl, job->fs_entry);
++         mtl_render_pipeline_descriptor_set_vertex_shader(job->descriptor, vf);
++         mtl_render_pipeline_descriptor_set_fragment_shader(job->descriptor, ff);
++         job->result = mtl_new_render_pipeline(job->compiler, job->descriptor);
++         mtl_release(vf);
++         mtl_release(ff);
++      }
++      if (fl)
++         mtl_release(fl);
++      if (vl)
++         mtl_release(vl);
++   }
++   mtl_release(job->descriptor);
++   job->descriptor = NULL;
++   free(job->vs_src);
++   free(job->vs_entry);
++   free(job->fs_src);
++   free(job->fs_entry);
++   job->vs_src = job->vs_entry = job->fs_src = job->fs_entry = NULL;
++   dispatch_semaphore_signal(render_job_slots);
++}
++
++struct mtl_render_job *
++mtl_render_job_start(mtl_compiler *compiler, const char *vs_src,
++                     const char *vs_entry, const char *fs_src,
++                     const char *fs_entry,
++                     enum mtl_language_version msl_version,
++                     mtl_render_pipeline_descriptor *descriptor)
++{
++   dispatch_once_f(&render_job_once, NULL, render_job_init);
++   struct mtl_render_job *job = calloc(1, sizeof(*job));
++   if (!job)
++      return NULL;
++   job->vs_src = strdup(vs_src);
++   job->vs_entry = strdup(vs_entry);
++   job->fs_src = strdup(fs_src);
++   job->fs_entry = strdup(fs_entry);
++   if (!job->vs_src || !job->vs_entry || !job->fs_src || !job->fs_entry) {
++      free(job->vs_src);
++      free(job->vs_entry);
++      free(job->fs_src);
++      free(job->fs_entry);
++      free(job);
++      return NULL;
++   }
++   job->compiler = compiler;
++   job->msl_version = msl_version;
++   job->descriptor = [(id)descriptor retain];
++   job->group = dispatch_group_create();
++   dispatch_semaphore_wait(render_job_slots, DISPATCH_TIME_FOREVER);
++   unsigned q = __atomic_fetch_add(&render_job_next, 1, __ATOMIC_RELAXED) % render_job_queue_count;
++   dispatch_group_async_f(job->group, render_job_queues[q], job, render_job_run);
++   return job;
++}
++
++mtl_render_pipeline_state *
++mtl_render_job_wait(struct mtl_render_job *job)
++{
++   dispatch_group_wait(job->group, DISPATCH_TIME_FOREVER);
++   return job->result;
++}
++
++void
++mtl_render_job_free(struct mtl_render_job *job)
++{
++   if (!job)
++      return;
++   dispatch_group_wait(job->group, DISPATCH_TIME_FOREVER);
++   if (job->result)
++      mtl_release(job->result);
++   dispatch_release(job->group);
++   free(job);
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_compiler.c b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+index 11af4e7..66b3f50 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -99,3 +99,24 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
+ {
+    return NULL;
+ }
++
++struct mtl_render_job *
++mtl_render_job_start(mtl_compiler *compiler, const char *vs_src,
++                     const char *vs_entry, const char *fs_src,
++                     const char *fs_entry,
++                     enum mtl_language_version msl_version,
++                     mtl_render_pipeline_descriptor *descriptor)
++{
++   return NULL;
++}
++
++mtl_render_pipeline_state *
++mtl_render_job_wait(struct mtl_render_job *job)
++{
++   return NULL;
++}
++
++void
++mtl_render_job_free(struct mtl_render_job *job)
++{
++}
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 8f627aa..27627b4 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1002,7 +1002,9 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+ 
+    if (IS_SHADER_DIRTY(VERTEX)) {
+       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+-      mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
++      mtl_render_pipeline_state *render = kk_shader_render_pipeline(vs);
++      if (render)
++         mtl_render_set_pipeline_state(enc, render);
+       if (gfx->depth_stencil_state)
+          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+    }
+@@ -2061,6 +2063,11 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ 
+    kk_flush_gfx_state(cmd);
+ 
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   if (vs && vs->pipeline.gfx.pre_render_count == 0u &&
++       !kk_shader_render_pipeline(vs))
++      return;
++
+    data->restart = dyn->ia.primitive_restart_enable;
+    data->restart_index = dyn->ia.primitive_restart_index;
+    data->flatshade_first =
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index f5dd748..e540453 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -844,7 +844,10 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+       pipe->gfx.pre_render_count = 0u;
+ 
+       /* Graphics pipeline. */
+-      mtl_release(pipe->gfx.render);
++      mtl_render_job_free(pipe->gfx.render_job);
++      pipe->gfx.render_job = NULL;
++      if (pipe->gfx.render)
++         mtl_release(pipe->gfx.render);
+       if (pipe->gfx.ds_handle)
+          mtl_release(pipe->gfx.ds_handle);
+       pipe->gfx.render = NULL;
+@@ -1431,6 +1434,56 @@ gather_graphics_pipeline_create_info(
+       vk_primitive_topology_to_mtl_primitive_topology_class(topology);
+ }
+ 
++
++static void
++kk_fill_render_pipeline_descriptor(struct kk_device *device,
++                                   struct kk_shader *vs,
++                                   mtl_render_pipeline_descriptor *desc)
++{
++   struct kk_pipeline_handles *pipe = &vs->pipeline;
++
++   mtl_render_pipeline_descriptor_set_input_primitive_topology(
++      desc, vs->info.vs.topology);
++   for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
++      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
++         mtl_render_pipeline_descriptor_set_color_attachment_format(
++            desc, i, vs->info.vs.rt_formats[i]);
++   }
++   if (vs->info.vs.has_ds)
++      pipe->gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
++   if (vs->info.vs.view_mask) {
++      uint32_t max_amplification = util_bitcount(vs->info.vs.view_mask);
++      mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
++         desc, max_amplification);
++   }
++   if (vs->info.vs.has_ms)
++      mtl_render_pipeline_descriptor_set_raster_sample_count(
++         desc, vs->info.vs.sample_count);
++}
++
++static VkResult
++kk_start_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
++                           const struct msl_compile_data *vs_data)
++{
++   struct kk_physical_device *pdev = kk_device_physical(device);
++   const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
++   mtl_render_pipeline_descriptor *desc = mtl_new_render_pipeline_descriptor();
++   kk_fill_render_pipeline_descriptor(device, vs, desc);
++   vs->pipeline.gfx.render_job = mtl_render_job_start(
++      device->mtl_compiler_handle, vs_data->code, vs_data->entrypoint_name,
++      fs_data->code, fs_data->entrypoint_name, pdev->info.msl_version, desc);
++   mtl_release(desc);
++   return vs->pipeline.gfx.render_job ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
++}
++
++mtl_render_pipeline_state *
++kk_shader_render_pipeline(struct kk_shader *vs)
++{
++   if (vs->pipeline.gfx.render_job)
++      return mtl_render_job_wait(vs->pipeline.gfx.render_job);
++   return vs->pipeline.gfx.render;
++}
++
+ static VkResult
+ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+ {
+@@ -1459,6 +1512,9 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    }
+ 
+    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
++   if (pipe->gfx.pre_render_count == 0u)
++      return kk_start_graphics_pipeline(device, vs, vs_data);
++
+    mtl_library *vertex_library = mtl_new_library(
+       device->mtl_compiler_handle, vs_data->code, pdev->info.msl_version,
+       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index dc5e060..9c5bcd3 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -112,6 +112,7 @@ struct kk_pipeline_handles {
+    union {
+       struct {
+          mtl_render_pipeline_state *render;
++         struct mtl_render_job *render_job;
+          /* Vertex, tess ctrl and tess eval at most needed before pre-render. */
+          mtl_compute_pipeline_state *pre_render[3];
+          mtl_depth_stencil_state *ds_handle;
+@@ -139,6 +140,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
+ 
+ extern const struct vk_device_shader_ops kk_device_shader_ops;
+ 
++mtl_render_pipeline_state *kk_shader_render_pipeline(struct kk_shader *vs);
++
+ static inline nir_address_format
+ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
+ {

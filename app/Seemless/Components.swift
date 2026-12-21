@@ -230,6 +230,13 @@ enum Format {
         }
     }
 
+    static func vulkanDriver(_ d: VMConfig.VulkanDriver) -> String {
+        switch d {
+        case .kosmickrisp: return "KosmicKrisp (Mesa)"
+        case .moltenvk: return "MoltenVK (fallback)"
+        }
+    }
+
     static func d3d12Submission(_ s: VMConfig.D3D12Submission) -> String {
         switch s {
         case .metal4: return "Metal 4"

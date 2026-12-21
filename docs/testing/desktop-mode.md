@@ -18,7 +18,7 @@ open -n build/app/Seemless.app --args --root /tmp/sl-p2 --open welcome --firstru
 
 | Was (removed) | Now | Kind |
 |---------------|-----|------|
-| `SEEMLESS_OPEN=<action>` | `--open welcome\|welcome-setup\|new-vm\|new-vm-automatic\|new-vm-about\|select:<vm>\|screenshot:<vm>\|display:<vm>\|zen:<vm>\|start:<vm>\|log:<vm>` (`start:` starts the VM as the Start button does, 2026-12-15; `log:` shows the VM's Log/Terminal view without saving the tab, 2026-12-19) | one-shot launch argument |
+| `SEEMLESS_OPEN=<action>` | `--open welcome\|welcome-setup\|new-vm\|new-vm-automatic\|new-vm-about\|select:<vm>\|screenshot:<vm>\|display:<vm>\|zen:<vm>\|start:<vm>\|log:<vm>` (`start:` starts the VM as the Start button does, 2026-12-15, and since 2026-12-20 opens no desktop window, like Start; `display:` opens it; `log:` shows the VM's Log/Terminal view without saving the tab, 2026-12-19) | one-shot launch argument |
 | `SEEMLESS_FIRSTRUN_ISO/_PROFILE/_GO=1` | `--firstrun-iso <path>`, `--firstrun-profile lean\|leanXbox\|fat`, `--firstrun-go` | one-shot launch argument |
 | `SEEMLESS_DISPLAY_TYPE/_RESIZE/_FULLSCREEN=1/_KEYS/_DELAY` | `--display-type <script>` and `--display-keys <combo>` (debug builds only: real input only), `--display-resize WxH`, `--display-fullscreen`, `--display-delay <s>` | one-shot launch argument |
 | `SEEMLESS_DISPLAY_SCALE` | `--display-scale <points per guest pixel>` (the VM's display preference otherwise) | one-shot launch argument |
@@ -60,7 +60,7 @@ captures.
 |-------|--------|
 | Welcome on an empty library | Shown; requirements all met on this Mac (Apple silicon, macOS 27.3, 799 GB free, components, drivers `netkvm, viogpu3d, vioser`) (`welcome1.png`) |
 | Install from the ISO (`Windows11_Client_arm64_en-us_26300_9457.iso`, Lean) | Stages advanced in the app (`install1.png`); `FIRSTBOOT_OK`, `licenseAcceptedOnHost: false`, about 10 min; no QEMU window (exported display); viogpu3d already drove the screen during first boot (`source=metal`) |
-| Start after install | Automatic; desktop window opened with the licence bar (`firststart.png`); the app shows "Next: accept the licence in Windows" (`install2.png`) |
+| Start after install | Automatic; desktop window opened with the licence bar (still so after 2026-12-20, when plain Start stopped opening the window: the first run passes `showWindow`) (`firststart.png`); the app shows "Next: accept the licence in Windows" (`install2.png`) |
 | Licence | Windows showed "Please review the License Agreement" (`oobe.png`); **accepted by the owner** in the window, then auto-logon to the desktop (`desk.png`) |
 | Typing in Notepad | Lone ⌘ tap → Start, `notepad` ↵, `hello from seemless 123`, Shift-h `ello` Shift-w `orld`, ⌘A → Ctrl-A selected all: "36 of 36 characters" (`notepad.png`) |
 | Resize → guest resolution | Window content 1280×720 pt → `requested 1280x720 (255x143 mm)`, guest 1280×720 within a second, window filled with no bars (`resize.png`, `resize-win.png`). Opening the window restored a saved frame and asked for 1024×804 by itself, also applied |

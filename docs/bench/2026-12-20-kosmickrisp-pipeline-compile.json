@@ -1,0 +1,57 @@
+{
+  "date": "2026-12-20",
+  "wp": "WP7.11",
+  "change": "patches/mesa/0002 (KosmicKrisp compiles vertex+fragment render pipelines in the background)",
+  "mac": "Apple M3 (4 performance + 4 efficiency cores)",
+  "host": {
+    "tool": "hostpipebench (scratch; KosmicKrisp dlopened directly, 96 unique pipelines created from one thread, then one draw each, submitted and waited)",
+    "before": [
+      {
+        "create_s": 13.97,
+        "usable_s": 13.97
+      },
+      {
+        "create_s": 13.79,
+        "usable_s": 13.8
+      },
+      {
+        "create_s": 14.04,
+        "usable_s": 14.05
+      }
+    ],
+    "after": [
+      {
+        "create_s": 1.57,
+        "usable_s": 4.36
+      },
+      {
+        "create_s": 1.67,
+        "usable_s": 4.47
+      },
+      {
+        "create_s": 1.56,
+        "usable_s": 4.38
+      }
+    ],
+    "result": "usable after 13.94 s -> 4.40 s (mean of 3), x3.17"
+  },
+  "guest_before": {
+    "tool": "guest/tools/vkpipebench vkpipebench-x64.exe 48 1 4 8 (x64 vulkan-1.dll beside it), VM 'Windows 11', installed app's KosmicKrisp without 0002",
+    "runs": [
+      {
+        "threads": 1,
+        "seconds": 7.419
+      },
+      {
+        "threads": 4,
+        "seconds": 2.216
+      },
+      {
+        "threads": 8,
+        "seconds": 2.199
+      }
+    ]
+  },
+  "guest_after": "not run yet: needs the VM on a stack with 0002 (dev stack or a new release)",
+  "game": "Rainbow Six Extraction first start (no Metal cache): 'Optimizing shaders' 19:49-20:48 (59 min) on one host ring thread; second start with Metal's cache warm 21:04-21:21 (17 min); 6 guest threads compile, at most 6 calls overlap, all served in order on the host"
+}

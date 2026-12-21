@@ -46,7 +46,8 @@ DLOPENED = [
     "lib/libdxmt-native.dylib",            # virglrenderer (Neptune DXMT backend), by leaf name
     "lib/libvkd3d-proton-d3d12.dylib",     # NPT_D3D12_LIBRARY_PATH (absolute)
     "lib/libvkd3d-proton-d3d12core.dylib", # vkd3d-proton d3d12 -> d3d12core
-    "lib/libMoltenVK.dylib",               # vkd3d-proton, @loader_path/libMoltenVK.dylib; venus by leaf name
+    "lib/libMoltenVK.dylib",               # vkd3d-proton, @loader_path/libMoltenVK.dylib; venus fallback (VKR_VULKAN_LIBRARY_PATH)
+    "lib/libvulkan_kosmickrisp.dylib",     # venus default driver, VKR_VULKAN_LIBRARY_PATH (absolute; WP7.11)
 ]
 
 # Apple's Metal Shader Converter (WP7.10b part 2, owner "Bundle it", docs/10

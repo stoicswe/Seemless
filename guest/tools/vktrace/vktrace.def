@@ -1,0 +1,5 @@
+LIBRARY vktrace-x64.dll
+EXPORTS
+  vkNegotiateLoaderLayerInterfaceVersion
+  trace_GetInstanceProcAddr
+  trace_GetDeviceProcAddr
