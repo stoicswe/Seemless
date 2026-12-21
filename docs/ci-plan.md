@@ -212,3 +212,11 @@ cargo through `scripts/lib/rust-env.sh` instead of assuming
 `~/.cargo/bin/cargo` (absent on GitHub's runners), which would have been
 the next failure (`cargo vendor` of the agent's crates).
 
+Seventh beta run (50892651000): the first full cache hit (stack restored,
+no build), then packaging failed in `gen_notices.py`: "licence file
+missing: build/src/qemu/COPYING". The notices copy licence files from
+`build/src`, which the cache does not hold (it passed in the run before
+only because that run had just built the stack). `build-release.yml` now
+fetches the pinned sources (and QEMU's meson subprojects) in a "Pinned
+sources" step before packaging, not only before the source offer.
+

@@ -257,6 +257,22 @@ jobs:
             build/stamps
           key: ${{ steps.stack.outputs.cache-primary-key }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
 
+      - name: Pinned sources
+        # A cached stack restores build/prefix and build/stamps only, but the
+        # third-party notices (gen_notices.py, during packaging) copy licence
+        # files from build/src, and the source offer archives it. fetch only
+        # checks out what is not already at its pin.
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build-deps.sh fetch
+          # QEMU's configure downloads these meson subprojects (each .wrap pins
+          # its revision); without a QEMU build in this run, download them here.
+          ( cd build/src/qemu
+            for p in berkeley-softfloat-3 berkeley-testfloat-3 dtc keycodemapdb; do
+              [ -d "subprojects/$p" ] || meson subprojects download "$p"
+            done )
+
       - name: Signing keychain
         id: keychain
         shell: bash
@@ -330,14 +346,6 @@ jobs:
           LABEL: ${{ inputs.label }}
         run: |
           set -euo pipefail
-          # A cached stack has no build/src: fetch the pinned sources again.
-          scripts/build-deps.sh fetch
-          # QEMU's configure downloads these meson subprojects (each .wrap pins
-          # its revision); without a QEMU build in this run, download them here.
-          ( cd build/src/qemu
-            for p in berkeley-softfloat-3 berkeley-testfloat-3 dtc keycodemapdb; do
-              [ -d "subprojects/$p" ] || meson subprojects download "$p"
-            done )
           scripts/release/source-archive.sh --out "build/release/Seemless-$LABEL-sources"
           # GitHub release assets must be under 2 GiB each.
           big="$(find build/release -maxdepth 2 -type f -size +2047M)"
