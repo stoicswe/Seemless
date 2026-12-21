@@ -131,7 +131,7 @@ The three channels above, differing from the plan where noted:
 - **Build (`build-release.yml`):** on `xcode-27` with Xcode 27.2, like
   `ci.yml`. It frees disk (other Xcodes, Android SDK), installs Homebrew's
   build tools (meson, ninja, cmake, pkg-config, autotools, bison, zstd,
-  llvm@15, llvm), the Metal Toolchain, Apple's Metal Shader Converter, the
+  llvm@15, llvm, gawk for swtpm's configure, glslang), the Metal Toolchain, Apple's Metal Shader Converter, the
   pinned Rust toolchain + gnullvm target and LLVM-MinGW
   (`bootstrap.sh --fetch-llvm-mingw`, cached), then
   `build-deps.sh fetch && all` on a cache miss, `package-release.sh
@@ -180,4 +180,11 @@ Owner (2026-12-21): optional for nightlies, required for betas and
 releases; the next beta run (50864355718) then failed on purpose. Owner,
 same day: optional for betas too, so only a release needs the variable. Everything before that step (disk, Homebrew, Metal Toolchain)
 passed on the `xcode-27` runner.
+
+Third beta run (50867495680, 2026-12-21): the converter was skipped as
+intended, the stack build went through the libraries, ANGLE, epoxy, DXMT,
+virglrenderer and libtpms, then swtpm's configure stopped: "gawk is
+required" (the runner has only BSD awk). `gawk` (and `glslang`, which
+Mesa's Vulkan build may want) are now installed; the partial stack cache
+from that run lets the next one resume at swtpm.
 
