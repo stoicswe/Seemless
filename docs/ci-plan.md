@@ -220,3 +220,12 @@ only because that run had just built the stack). `build-release.yml` now
 fetches the pinned sources (and QEMU's meson subprojects) in a "Pinned
 sources" step before packaging, not only before the source offer.
 
+Eighth beta run (50896761365, `f86875a`): **passed**. Stack from the cache,
+packaging, source offer and publish all ran; it published the pre-release
+`beta_20261221.1` "Seemless 0.0.1 Beta 1" (not latest, no latest release
+exists yet): `Seemless-0.0.1-beta.1.dmg` (54 MiB), `.zip` (46 MiB),
+`SHA256SUMS.txt`, `SOURCES.txt` and the source offer as 70 separate
+`*.tar.gz` assets (largest Mesa, 128 MiB), so the release page lists ~75
+files. Ad-hoc signed and without the converter, as its notes say. The app
+itself was not opened or tested.
+
