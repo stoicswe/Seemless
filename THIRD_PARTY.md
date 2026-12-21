@@ -115,6 +115,8 @@ release by `scripts/release/agent_licenses.py` (shipped rows above).
 | SPIRV-Headers (translator's) | `cb42dec` | MIT-style Khronos licence | https://github.com/KhronosGroup/SPIRV-Headers | Same |
 | libclc (llvm-project `llvmorg-23.1.5`, `libclc/` only) | `392dfff` | Apache-2.0 WITH LLVM-exception | https://github.com/llvm/llvm-project | Same: OpenCL built-ins for `mesa_clc` |
 | Homebrew `llvm` (clang, llvm-config, static LLVM/clang libraries) | 23.1.x (23.1.7 on 2026-12-20) | Apache-2.0 WITH LLVM-exception | https://llvm.org | Same: links `mesa_clc` and compiles libclc; the driver links none of it (`build-deps.sh` fails if it links a non-system library) |
+| Homebrew `mingw-w64` (`x86_64-w64-mingw32-widl` only) | Homebrew's current (CI installs it unpinned) | widl: LGPL-2.1-or-later (Wine's IDL compiler) | https://www.mingw-w64.org | `build-deps.sh vkd3d`: vkd3d-proton's `build-widl.txt` generates headers from IDL files with it; nothing of it is in the app |
+| Homebrew `glslang` (`glslangValidator`) | 16.x (16.7.0 on the CI runner, 2026-12-21) | BSD-3-Clause and others (Khronos) | https://github.com/KhronosGroup/glslang | `build-deps.sh vkd3d`: compiles vkd3d-proton's internal shaders to SPIR-V at build time; nothing of it is in the app |
 | GitHub Actions `actions/checkout`, `actions/cache`, `actions/upload-artifact`, `actions/download-artifact` | v7.0.1, v6.1.0, v7.0.2, v8.0.2, used by commit SHA (`scripts/versions.lock`) | MIT | https://github.com/actions | CI workflows only (`.github/workflows/`, docs/ci-plan.md); they run on GitHub's runners, nothing of them is in the app |
 
 ## Downloaded by Windows in the VM, never bundled

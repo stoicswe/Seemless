@@ -131,7 +131,7 @@ The three channels above, differing from the plan where noted:
 - **Build (`build-release.yml`):** on `xcode-27` with Xcode 27.2, like
   `ci.yml`. It frees disk (other Xcodes, Android SDK), installs Homebrew's
   build tools (meson, ninja, cmake, pkg-config, autotools, bison, zstd,
-  llvm@15, llvm, glslang), the Metal Toolchain, Apple's Metal Shader Converter, the
+  llvm@15, llvm, glslang and mingw-w64 for vkd3d-proton's widl), the Metal Toolchain, Apple's Metal Shader Converter, the
   pinned Rust toolchain + gnullvm target and LLVM-MinGW
   (`bootstrap.sh --fetch-llvm-mingw`, cached), then
   `build-deps.sh fetch && all` on a cache miss, `package-release.sh
@@ -192,4 +192,13 @@ and build-deps.sh never runs them, so swtpm is now configured with
 build-deps.sh and so the stack cache key: the next run builds the stack
 from the start (about 14 min up to swtpm). `glslang` is installed as a
 precaution for Mesa's Vulkan build (not confirmed needed).
+
+Fifth beta run (50879813316): the whole stack built through swtpm, QEMU and
+MoltenVK (26 min from scratch, 19:33–19:59 UTC), then vkd3d-proton's meson setup
+stopped: `x86_64-w64-mingw32-widl` not found (its `build-widl.txt` names
+it; Homebrew's `mingw-w64` has it). The linker errors in that log are only
+meson's probes. `mingw-w64` is now installed. vkd3d-proton's meson.build at
+the pin needs only widl and glslang; Mesa's needs bison and flex (Xcode
+has flex) and Homebrew llvm 23.x (the runner had 23.1.7). That run saved a
+partial cache, so the next one resumes at vkd3d.
 

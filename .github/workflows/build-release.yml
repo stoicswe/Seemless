@@ -136,12 +136,13 @@ jobs:
       - name: Homebrew build tools
         # Build tools only: the libraries the app ships are built from pinned
         # source (build-deps.sh, docs/02). DXMT needs llvm@15, KosmicKrisp llvm;
-        # glslang for Mesa's Vulkan shaders. (swtpm is configured with
+        # vkd3d-proton needs glslang and widl (x86_64-w64-mingw32-widl, from
+        # mingw-w64; its native file names it). (swtpm is configured with
         # --disable-tests, so it needs no gawk, socat or expect.)
         shell: bash
         run: |
-          brew install meson ninja cmake pkg-config autoconf automake libtool bison zstd llvm@15 llvm glslang
-          brew list --versions meson ninja cmake llvm@15 llvm glslang
+          brew install meson ninja cmake pkg-config autoconf automake libtool bison zstd llvm@15 llvm glslang mingw-w64
+          brew list --versions meson ninja cmake llvm@15 llvm glslang mingw-w64
 
       - name: Metal Toolchain
         shell: bash
