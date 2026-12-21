@@ -1,0 +1,176 @@
+# nightly.yml — a nightly pre-release of `main`, only when something changed (docs/ci-plan.md).
+#
+#   1. `changes`  compares HEAD with the newest `nightly_*` tag. Only changes to
+#                 files the app is built from count (not docs/, *.md, LICENSE,
+#                 .github/ISSUE_TEMPLATE/). Nothing changed: no build, no release.
+#                 A failed nightly publishes no tag, so the next night tries again.
+#                 A manual run always builds.
+#   2. `build`    build-release.yml (host stack from the cache; hours on a miss).
+#   3. `publish`  a NEW pre-release per run, never replacing or deleting one:
+#                   tag    nightly_<version>.<UTC YYYYMMDD>_<12-char sha>
+#                   title  Seemless <version> Nightly <YYYY-MM-DD> (<7-char sha>)
+#                 `--latest=false`: a nightly is never the repository's latest release.
+#
+# Nothing is announced outside GitHub (owner, docs/ci-plan.md).
+
+name: nightly
+
+on:
+  schedule:
+    - cron: "0 4 * * *" # 04:00 UTC; GitHub may start scheduled runs late
+  workflow_dispatch: # always builds and publishes
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    name: Changes since the last nightly
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.gate.outputs.build }}
+      previous: ${{ steps.gate.outputs.previous }}
+      commits: ${{ steps.gate.outputs.commits }}
+      stamp: ${{ steps.gate.outputs.stamp }}
+      label: ${{ steps.gate.outputs.label }}
+      bundle_version: ${{ steps.gate.outputs.bundle_version }}
+      version: ${{ steps.gate.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # history and tags: the baseline is the newest nightly_* tag
+
+      - name: Change gate
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Tags are nightly_<version>.<YYYYMMDD>_<sha>; sort by the tag's own date
+          # (creatordate), since the version part changes between releases.
+          PREV="$(git for-each-ref 'refs/tags/nightly_*' --sort=-creatordate --count=1 --format='%(refname:short)')"
+          if [ -n "$PREV" ]; then
+            BASE="$(git rev-parse "${PREV}^{commit}")"
+            echo "previous nightly: $PREV ($BASE)"
+          else
+            BASE=""
+            echo "no nightly yet"
+          fi
+
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            BUILD=true; echo "manual run: building"
+          elif [ -z "$BASE" ]; then
+            BUILD=true
+          elif [ "$BASE" = "$GITHUB_SHA" ]; then
+            BUILD=false; echo "HEAD already has $PREV"
+          else
+            CHANGED="$(git diff --name-only "$BASE" HEAD \
+              | grep -Ev '^(docs/|\.github/ISSUE_TEMPLATE/)|\.md$|^LICENSE$' || true)"
+            if [ -n "$CHANGED" ]; then
+              BUILD=true; printf 'build-affecting changes:\n%s\n' "$CHANGED" | head -n 40
+            else
+              BUILD=false; echo "only docs changed since $PREV"
+            fi
+          fi
+
+          VERSION="$(sed -n 's/.*static let version = "\(.*\)".*/\1/p' kit/Sources/SeemlessKit/Seemless.swift)"
+          DAY="$(date -u +%Y%m%d)"
+          SHORT="${GITHUB_SHA:0:7}"
+          {
+            echo "build=$BUILD"
+            echo "previous=$PREV"
+            echo "version=$VERSION"
+            echo "stamp=${VERSION}.${DAY}_${GITHUB_SHA:0:12}"
+            echo "label=${VERSION}-nightly.${DAY}.${SHORT}"
+            # One build number for every channel: the UTC time of the build (docs/ci-plan.md).
+            echo "bundle_version=${DAY}.$(date -u +%H%M)"
+            echo "commits<<EOT_COMMITS"
+            if [ -n "$BASE" ]; then git log --oneline --no-decorate "$BASE"..HEAD | head -n 500
+            else git log --oneline --no-decorate -n 50; fi
+            echo "EOT_COMMITS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Summary
+        shell: bash
+        env:
+          BUILD: ${{ steps.gate.outputs.build }}
+          PREV: ${{ steps.gate.outputs.previous }}
+        run: |
+          if [ "$BUILD" = true ]; then echo "Building a nightly (previous: ${PREV:-none})." >> "$GITHUB_STEP_SUMMARY"
+          else echo "No build-affecting changes since ${PREV}: no nightly tonight." >> "$GITHUB_STEP_SUMMARY"; fi
+
+  build:
+    name: Build
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    uses: ./.github/workflows/build-release.yml
+    with:
+      channel: nightly
+      label: ${{ needs.changes.outputs.label }}
+      bundle_version: ${{ needs.changes.outputs.bundle_version }}
+    secrets:
+      MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+      MACOS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
+
+  publish:
+    name: Nightly pre-release
+    needs: [changes, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # the release and its tag
+    env:
+      TAG: nightly_${{ needs.changes.outputs.stamp }}
+      LABEL: ${{ needs.changes.outputs.label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: seemless-nightly
+          path: dl
+
+      - name: Assets
+        shell: bash
+        run: .github/scripts/collect_assets.sh dl assets "$LABEL"
+
+      - name: Notes
+        shell: bash
+        env:
+          NOTES_CHANNEL: nightly
+          NOTES_VERSION: ${{ needs.changes.outputs.version }}
+          NOTES_LABEL: ${{ needs.changes.outputs.label }}
+          NOTES_SHA: ${{ github.sha }}
+          NOTES_REF: ${{ github.ref_name }}
+          NOTES_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NOTES_SIGN_KIND: ${{ needs.build.outputs.sign_kind }}
+          NOTES_PREVIOUS: ${{ needs.changes.outputs.previous }}
+          NOTES_COMMITS: ${{ needs.changes.outputs.commits }}
+        run: |
+          export NOTES_TITLE="Seemless $NOTES_VERSION Nightly $(date -u +%F) (${NOTES_SHA:0:7})"
+          echo "TITLE=$NOTES_TITLE" >> "$GITHUB_ENV"
+          python3 .github/scripts/release_notes.py notes.md
+          cat notes.md
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A re-run of the same commit on the same day: published releases stay as they are.
+            echo "$TAG already exists: keeping it"
+          else
+            # With assets, gh uploads to a draft and publishes last (immutable releases).
+            gh release create "$TAG" assets/* \
+              --prerelease --latest=false \
+              --target "$GITHUB_SHA" --title "$TITLE" --notes-file notes.md
+          fi
+          gh release view "$TAG" --json name,tagName,isPrerelease,url --jq '"\(.name) — \(.url)"' | tee -a "$GITHUB_STEP_SUMMARY"

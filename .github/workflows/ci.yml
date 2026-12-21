@@ -15,7 +15,7 @@ jobs:
       # Newest Xcode on the image; the image's default is older.
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # GitHub's macOS images install rustup with Homebrew (keg-only, no
       # ~/.cargo/bin); scripts/lib/rust-env.sh finds it there.

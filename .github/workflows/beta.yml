@@ -1,0 +1,168 @@
+# beta.yml — beta pre-releases from `beta/**` branches (docs/ci-plan.md).
+#
+#   1. `plan`     numbers the beta: one more than the highest number of any
+#                 `beta_*` tag, across all branches and dates. A commit that
+#                 already has a beta is not built or published again.
+#   2. `build`    build-release.yml.
+#   3. `publish`  a pre-release, never "latest":
+#                   tag    beta_<UTC YYYYMMDD>.<n>
+#                   title  Seemless <version> Beta <n>
+#                 A failed build publishes nothing and uses up no number.
+#
+# Triggers: a push to a beta/** branch (creating one included), or Actions ▸
+# beta ▸ Run workflow on such a branch. Its own concurrency group, so betas
+# and nightlies neither queue behind nor cancel each other, and two betas
+# never get the same number.
+
+name: beta
+
+on:
+  push:
+    branches: ["beta/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beta
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Number the beta
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      number: ${{ steps.plan.outputs.number }}
+      previous: ${{ steps.plan.outputs.previous }}
+      commits: ${{ steps.plan.outputs.commits }}
+      label: ${{ steps.plan.outputs.label }}
+      bundle_version: ${{ steps.plan.outputs.bundle_version }}
+      version: ${{ steps.plan.outputs.version }}
+      day: ${{ steps.plan.outputs.day }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Plan
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/heads/beta/*) ;;
+            *) echo "::error::Betas are built from beta/* branches; this run is on ${GITHUB_REF_NAME}."; exit 1 ;;
+          esac
+
+          HIGHEST=0; PREVIOUS=""; EXISTING=""
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            n="${tag##*.}"
+            case "$n" in ''|*[!0-9]*) continue ;; esac
+            [ "$(git rev-parse "${tag}^{commit}")" = "$GITHUB_SHA" ] && EXISTING="$tag"
+            if [ "$n" -gt "$HIGHEST" ]; then HIGHEST="$n"; PREVIOUS="$tag"; fi
+          done < <(git for-each-ref 'refs/tags/beta_*' --format='%(refname:short)')
+
+          if [ -n "$EXISTING" ]; then
+            echo "::notice::$GITHUB_SHA already is $EXISTING: nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NUMBER=$((HIGHEST + 1))
+          VERSION="$(sed -n 's/.*static let version = "\(.*\)".*/\1/p' kit/Sources/SeemlessKit/Seemless.swift)"
+          DAY="$(date -u +%Y%m%d)"
+
+          # Notes: the commits since the previous beta when this branch carries on
+          # from it, else what this branch has that main does not.
+          BASE=""; SINCE=""
+          if [ -n "$PREVIOUS" ] && git merge-base --is-ancestor "${PREVIOUS}^{commit}" HEAD; then
+            BASE="$(git rev-parse "${PREVIOUS}^{commit}")"; SINCE="$PREVIOUS"
+          elif git rev-parse -q --verify refs/remotes/origin/main >/dev/null; then
+            BASE="$(git merge-base refs/remotes/origin/main HEAD)"; SINCE="main"
+          fi
+          {
+            echo "build=true"
+            echo "number=$NUMBER"
+            echo "previous=$SINCE"
+            echo "version=$VERSION"
+            echo "day=$DAY"
+            echo "label=${VERSION}-beta.${NUMBER}"
+            echo "bundle_version=${DAY}.$(date -u +%H%M)"
+            echo "commits<<EOT_COMMITS"
+            if [ -n "$BASE" ]; then git log --oneline --no-decorate "$BASE"..HEAD | head -n 500; fi
+            echo "EOT_COMMITS"
+          } >> "$GITHUB_OUTPUT"
+          echo "Beta $NUMBER of $VERSION from $GITHUB_REF_NAME at ${GITHUB_SHA:0:7}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/build-release.yml
+    with:
+      channel: beta
+      label: ${{ needs.plan.outputs.label }}
+      bundle_version: ${{ needs.plan.outputs.bundle_version }}
+    secrets:
+      MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+      MACOS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
+
+  publish:
+    name: Beta pre-release
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      TAG: beta_${{ needs.plan.outputs.day }}.${{ needs.plan.outputs.number }}
+      TITLE: Seemless ${{ needs.plan.outputs.version }} Beta ${{ needs.plan.outputs.number }}
+      LABEL: ${{ needs.plan.outputs.label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: seemless-beta
+          path: dl
+
+      - name: Assets
+        shell: bash
+        run: .github/scripts/collect_assets.sh dl assets "$LABEL"
+
+      - name: Notes
+        shell: bash
+        env:
+          NOTES_CHANNEL: beta
+          NOTES_TITLE: ${{ env.TITLE }}
+          NOTES_VERSION: ${{ needs.plan.outputs.version }}
+          NOTES_LABEL: ${{ needs.plan.outputs.label }}
+          NOTES_SHA: ${{ github.sha }}
+          NOTES_REF: ${{ github.ref_name }}
+          NOTES_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NOTES_SIGN_KIND: ${{ needs.build.outputs.sign_kind }}
+          NOTES_PREVIOUS: ${{ needs.plan.outputs.previous }}
+          NOTES_COMMITS: ${{ needs.plan.outputs.commits }}
+        run: |
+          python3 .github/scripts/release_notes.py notes.md
+          cat notes.md
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG already exists (re-run): keeping it"
+          else
+            gh release create "$TAG" assets/* \
+              --prerelease --latest=false \
+              --target "$GITHUB_SHA" --title "$TITLE" --notes-file notes.md
+          fi
+          gh release view "$TAG" --json name,tagName,isPrerelease,url --jq '"\(.name) — \(.url)"' | tee -a "$GITHUB_STEP_SUMMARY"

@@ -154,3 +154,12 @@ neptune-drivers   https://github.com/utmapp/viogpu-wddm/releases/download/v0.6/v
 # matched), 297,008,245 bytes. build-deps.sh never fetches it. Bump with the
 # Swift pin (a kit test checks they match).
 virtio-win        https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302-1.noarch.rpm 0.1.302-1 2f58eea024e0221a873032761dc3ed3262409cd80860b7b27d3d5a0f206616c9
+
+# --- GitHub Actions used by .github/workflows (CI only, nothing shipped) ---
+# The workflows use each action by this SHA (`uses: <name>@<sha> # <ref>`);
+# scripts/check.sh fails when a workflow names an action or SHA not listed
+# here. build-deps.sh never fetches these. Recorded 2026-12-21 (latest releases).
+actions/checkout          https://github.com/actions/checkout.git           v7.0.1  3d3c42e5aac5ba805825da76410c181273ba90b1
+actions/cache             https://github.com/actions/cache.git              v6.1.0  55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+actions/upload-artifact   https://github.com/actions/upload-artifact.git    v7.0.2  cf430e030ddbb5b0abf93d22962f4752f3646cd9
+actions/download-artifact https://github.com/actions/download-artifact.git  v8.0.2  9000827ccba6bdab643e8b6fd33ac0654aef8333

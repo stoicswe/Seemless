@@ -28,6 +28,11 @@
 # --keychain <path> (or SEEMLESS_SIGN_KEYCHAIN) signs from another keychain
 # (tests). Flags win over the variables, which CI keeps using.
 #
+# --bundle-version <v> sets CFBundleVersion (default: Seemless.version, like
+# CFBundleShortVersionString). CI passes the UTC build time, YYYYMMDD.HHMM,
+# one counter for every channel (docs/ci-plan.md); the short version is
+# always Seemless.version.
+#
 # A self-contained, signed release app (QEMU, libraries, firmware and image
 # assets inside the bundle) is scripts/package-release.sh, which starts from
 # this script's --release output (docs/release.md).
@@ -36,6 +41,7 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 config=debug
 open_after=0
+bundle_version=""
 app_args=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -47,6 +53,9 @@ while [[ $# -gt 0 ]]; do
     --keychain) [[ $# -ge 2 ]] || { echo "--keychain needs a value" >&2; exit 2; }
                 export SEEMLESS_SIGN_KEYCHAIN="$2"; shift ;;
     --keychain=*) export SEEMLESS_SIGN_KEYCHAIN="${1#*=}" ;;
+    --bundle-version) [[ $# -ge 2 ]] || { echo "--bundle-version needs a value" >&2; exit 2; }
+                      bundle_version="$2"; shift ;;
+    --bundle-version=*) bundle_version="${1#*=}" ;;
     --) shift; app_args=("$@"); break ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
@@ -56,10 +65,15 @@ if [[ ${#app_args[@]} -gt 0 && $open_after == 0 ]]; then
   echo "app arguments after -- need --open" >&2; exit 2
 fi
 
+if [[ -n "$bundle_version" && ! "$bundle_version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+  echo "--bundle-version must be 1-3 dot-separated integers, got '$bundle_version'" >&2; exit 2
+fi
+
 swift build --package-path "$repo/app" -c "$config"
 bin="$(swift build --package-path "$repo/app" -c "$config" --show-bin-path)/Seemless"
 
 version="$(sed -n 's/.*static let version = "\(.*\)".*/\1/p' "$repo/kit/Sources/SeemlessKit/Seemless.swift")"
+bundle_version="${bundle_version:-$version}"
 bundle="$repo/build/app/Seemless.app"
 rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
@@ -81,7 +95,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Seemless</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
-  <key>CFBundleVersion</key><string>${version}</string>
+  <key>CFBundleVersion</key><string>${bundle_version}</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>

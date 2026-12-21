@@ -23,9 +23,16 @@ scripts/release/source-archive.sh  # → build/release/Seemless-<version>-source
 | `build/release/audit.txt` | The otool audit (below) |
 | `build/release/notarize.txt` | notarytool output, when notarized |
 
-Options: `--skip-notarize`, and `--allow-newer-minos` (local testing only:
+Options: `--skip-notarize`, `--allow-newer-minos` (local testing only:
 turns a too-new minimum macOS into a warning and marks the build NOT
-RELEASABLE).
+RELEASABLE), `--label <name>` (files named `Seemless-<name>.dmg/.zip`
+instead of `Seemless-<version>`) and `--bundle-version <n>`
+(`CFBundleVersion`, 1–3 dot-separated integers; default `Seemless.version`).
+
+CI builds the same way: nightly, beta and release workflows run this script
+on GitHub's `xcode-27` runner and publish GitHub releases
+(`docs/ci-plan.md` "What is built", with the secrets and variables the
+owner sets up). Publishing by hand is unchanged.
 
 ## Bundle layout (WP8.1)
 

@@ -18,6 +18,10 @@
 #   --allow-newer-minos    let the audit pass when bundled libraries need a
 #                          newer macOS than LSMinimumSystemVersion (local
 #                          testing only; the output is marked NOT RELEASABLE)
+#   --bundle-version <v>   CFBundleVersion (default Seemless.version; CI's
+#                          UTC build time YYYYMMDD.HHMM, docs/ci-plan.md)
+#   --label <name>         dmg/zip name Seemless-<name> (default Seemless.version;
+#                          CI: e.g. 0.0.1-nightly.20261221.abc1234)
 #
 # Steps: build the app (release), seemlessctl and the guest tools, copy the bundle to
 # build/release/, bundle the host stack from build/prefix
@@ -49,6 +53,9 @@ prefix="$repo/build/prefix"
 out="$repo/build/release"
 notarize=1
 audit_flags=()
+app_flags=()
+label=""
+
 need() { [[ $2 -ge 2 ]] || { echo "$1 needs a value" >&2; exit 2; }; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -60,7 +67,11 @@ while [[ $# -gt 0 ]]; do
     --keychain=*) export SEEMLESS_SIGN_KEYCHAIN="${1#*=}" ;;
     --notary-profile) need "$1" $#; export SEEMLESS_NOTARY_PROFILE="$2"; shift ;;
     --notary-profile=*) export SEEMLESS_NOTARY_PROFILE="${1#*=}" ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    --bundle-version) need "$1" $#; app_flags+=(--bundle-version "$2"); shift ;;
+    --bundle-version=*) app_flags+=(--bundle-version "${1#*=}") ;;
+    --label) need "$1" $#; label="$2"; shift ;;
+    --label=*) label="${1#*=}" ;;
+    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -70,10 +81,12 @@ profile="${SEEMLESS_NOTARY_PROFILE:-}"
 
 [[ -x "$prefix/bin/qemu-system-aarch64" ]] || { echo "package: $prefix missing: run scripts/build-deps.sh all" >&2; exit 1; }
 version="$(sed -n 's/.*static let version = "\(.*\)".*/\1/p' "$repo/kit/Sources/SeemlessKit/Seemless.swift")"
+label="${label:-$version}"
+[[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "--label may only hold letters, digits, '.', '_' and '-'" >&2; exit 2; }
 step() { printf '\n== %s\n' "$*"; }
 
 step "build app and seemlessctl (release)"
-"$repo/scripts/build-app.sh" --release >/dev/null
+"$repo/scripts/build-app.sh" --release ${app_flags[@]+"${app_flags[@]}"} >/dev/null
 swift build --package-path "$repo/kit" -c release --product seemlessctl >/dev/null
 swift build --package-path "$repo/kit" -c release --product seemless-finewine-runner >/dev/null
 ctl="$(swift build --package-path "$repo/kit" -c release --show-bin-path)/seemlessctl"
@@ -122,7 +135,7 @@ dmg_flags=(--force)
 [[ $kind == developer-id ]] && dmg_flags+=(--timestamp)
 
 step "dmg"
-dmg="$out/Seemless-$version.dmg"
+dmg="$out/Seemless-$label.dmg"
 stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
 ditto "$app" "$stage/Seemless.app"
 ln -s /Applications "$stage/Applications"
@@ -158,7 +171,7 @@ case "$kind" in
 esac
 
 step "zip and checksums"
-zip="$out/Seemless-$version.zip"
+zip="$out/Seemless-$label.zip"
 ditto -c -k --keepParent "$app" "$zip"
 ( cd "$out" && shasum -a 256 "$(basename "$dmg")" "$(basename "$zip")" > SHA256SUMS )
 du -sh "$app" "$dmg" "$zip"

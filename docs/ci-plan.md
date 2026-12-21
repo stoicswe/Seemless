@@ -1,9 +1,15 @@
-# CI and release channels (plan)
+# CI and release channels
+
+**Status (2026-12-21):** nightly, beta and release are written
+(`.github/workflows/nightly.yml`, `beta.yml`, `release.yml`, sharing
+`build-release.yml`); see "What is built" below. None has run on GitHub
+yet. `pr.yml`, `validate-issue-version.yml`, the LLM notes, the Sparkle
+feed and the wiki are not done.
 
 Owner request (2026-11-24): once Preview 1 is ready for testing, replace
 the single `ci.yml` with **PR builds, nightly builds, beta builds and
 release builds**. The feature set should be similar to the Endfield FineWine
-project's workflows (`~/Github/Endfield_FineWine/.github/`). One difference:
+project's workflows (`~/Github/FineWine/.github/`; the doc's first draft called it `~/Github/Endfield_FineWine`). One difference:
 **nothing is announced outside GitHub.** No Discord, Bluesky, webhooks or
 other outside notifications. The only signs of a new build are GitHub
 Releases, tags, job summaries, and the app's own update check against
@@ -88,3 +94,80 @@ model secret. It is optional and off by default.
   `~/.cargo/bin`), which `scripts/lib/rust-env.sh` handles.
 - **Repository settings:** immutable releases, and tag protection for
   `nightly_*`, `beta_*` and version tags.
+
+## What is built (2026-12-21)
+
+The three channels above, differing from the plan where noted:
+
+| Workflow | Tag | Title | Files |
+|----------|-----|-------|-------|
+| `nightly.yml` (04:00 UTC, or Run workflow) | `nightly_<version>.<YYYYMMDD>_<12-char sha>` | Seemless `<version>` Nightly `<YYYY-MM-DD>` (`<sha7>`) | `Seemless-<version>-nightly.<YYYYMMDD>.<sha7>.dmg/.zip` |
+| `beta.yml` (push to `beta/**`, or Run workflow on one) | `beta_<YYYYMMDD>.<n>` | Seemless `<version>` Beta `<n>` | `Seemless-<version>-beta.<n>.dmg/.zip` |
+| `release.yml` (push to `release/<x.y.z>`, or Run workflow with a version) | `<x.y.z>` | Seemless `<x.y.z>` | `Seemless-<x.y.z>.dmg/.zip` |
+
+- **Every release** also carries the whole source offer
+  (`scripts/release/source-archive.sh`: each `*.tar.gz` and `SOURCES.txt`)
+  and `SHA256SUMS.txt` over all assets (`.github/scripts/collect_assets.sh`).
+  Notes come from `.github/scripts/release_notes.py`: requirements, how to
+  open a self-signed app, the files, and the commits since the previous
+  build of the same channel. No outside service is asked.
+- **Nightly gate:** compared with the newest `nightly_*` tag (by tag date).
+  Changes only under `docs/`, `.github/ISSUE_TEMPLATE/`, `*.md` or `LICENSE`
+  build nothing. A manual run always builds. It is not also compared with
+  the newest release (FineWine does that); add it if nightlies after a
+  release feel redundant.
+- **Nightly/beta are `--prerelease --latest=false`**; a release is
+  `--latest`. A tag that already exists is kept (re-runs publish nothing
+  new). A release refuses a version that is published, or a tag at another
+  commit, before building, and refuses to publish an ad-hoc signed build.
+- **Release version:** `release/<x.y.z>` must equal `Seemless.version`
+  (`kit/Sources/SeemlessKit/Seemless.swift`): bump it on the branch first.
+  After packaging, `CFBundleShortVersionString` is checked against it.
+- **CFBundleVersion** is the UTC build time `YYYYMMDD.HHMM` in every
+  channel (`build-app.sh` / `package-release.sh --bundle-version`), one
+  counter that only goes up, which is what Sparkle compares (WP8.3).
+  `CFBundleShortVersionString` stays `Seemless.version`. Local builds keep
+  `Seemless.version` for both.
+- **Build (`build-release.yml`):** on `xcode-27` with Xcode 27.2, like
+  `ci.yml`. It frees disk (other Xcodes, Android SDK), installs Homebrew's
+  build tools (meson, ninja, cmake, pkg-config, autotools, bison, zstd,
+  llvm@15, llvm), the Metal Toolchain, Apple's Metal Shader Converter, the
+  pinned Rust toolchain + gnullvm target and LLVM-MinGW
+  (`bootstrap.sh --fetch-llvm-mingw`, cached), then
+  `build-deps.sh fetch && all` on a cache miss, `package-release.sh
+  --label … --bundle-version …`, a signature and version check, and the
+  source offer. It uploads `seemless-<channel>` (7 days) and, on failure,
+  `build/logs` as `build-logs-<channel>`.
+- **Host stack cache:** `build/prefix` + `build/stamps`, key
+  `stack-v1-xcode27.2-<hash of versions.lock, build-deps.sh, scripts/lib,
+  patches>`. The stack step stops at 300 min; a run that fails or times out
+  saves the finished components as `…-partial-<run>` and the next run with
+  the same inputs restores that and goes on (a stamp means "done for these
+  inputs"). Caches made on `main` are visible to `beta/*` and `release/*`;
+  the cache limit (10 GB per repository by default) is untested against the
+  stack's real size, and so is whether a cold stack build fits the runner's
+  disk and 6 h.
+- **Actions** are used by commit SHA, pinned in `scripts/versions.lock`;
+  `scripts/check.sh` fails on a workflow action not pinned there.
+
+### Owner setup before the first run
+
+| Where | Name | What |
+|-------|------|------|
+| Secret | `MACOS_SIGNING_CERTIFICATE` | base64 of the `.p12` from docs/release.md step 3 (`base64 -i seemless-signing.p12 \| pbcopy`) |
+| Secret | `MACOS_SIGNING_CERTIFICATE_PASSWORD` | its export password |
+| Variable | `MACOS_SIGNING_IDENTITY` | optional; default `Seemless Self-Signed` |
+| Variable | `METAL_SHADER_CONVERTER_PKG_URL` | a URL CI can download Apple's Metal Shader Converter installer from (Apple's own link needs an Apple ID). The installed dylib must match the SHA-256 pinned in `versions.lock` (4.0.4), or the build stops. Required: the release bundles it (docs/10 Q14) |
+| Settings | Immutable releases; tag protection for `nightly_*`, `beta_*`, `[0-9]*` | as above |
+
+Without the certificate, nightlies and betas are ad-hoc signed and their
+notes say so; a release stops instead.
+
+### Not done
+
+- `pr.yml` (PR builds with path filters) and `validate-issue-version.yml`
+  (there are no issue forms yet), and release.yml's PR that refreshes
+  issue-form version lists.
+- Notarization in CI (Developer ID and a notary key are later).
+- The Sparkle appcast (WP8.3) and the optional LLM notes and wiki.
+

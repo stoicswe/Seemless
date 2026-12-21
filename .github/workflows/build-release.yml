@@ -1,0 +1,388 @@
+# build-release.yml — the shared build of a release bundle (docs/ci-plan.md).
+#
+# Called by nightly.yml, beta.yml and release.yml. Publishes nothing: it
+# uploads one workflow artifact, `seemless-<channel>`, holding
+#   Seemless-<label>.dmg, Seemless-<label>.zip   the signed app (package-release.sh)
+#   Seemless-<label>-sources/                    the source offer (source-archive.sh)
+#   audit.txt, sign.txt, build-info.txt          what the build checked and how it signed
+# and the callers' publish jobs turn that into a GitHub release.
+#
+# Steps: tools (Homebrew build tools, Metal Toolchain, Apple's Metal Shader
+# Converter, the pinned Rust toolchain + gnullvm target, LLVM-MinGW), the host
+# stack (scripts/build-deps.sh all, cached; hours on a miss), then
+# scripts/package-release.sh and scripts/release/source-archive.sh.
+#
+# Host stack cache: build/prefix + build/stamps, keyed by everything the stack
+# is built from (versions.lock, build-deps.sh, scripts/lib, patches). A stamp
+# means "done for these inputs", so a run that times out saves what it
+# finished under a `-partial-` key and the next run with the same inputs
+# carries on from there. Caches made on main are visible to beta/* and
+# release/* branches, so the nightly usually warms them.
+#
+# Owner settings (Settings ▸ Secrets and variables ▸ Actions):
+#   secret   MACOS_SIGNING_CERTIFICATE           base64 of the .p12 (docs/release.md step 3)
+#   secret   MACOS_SIGNING_CERTIFICATE_PASSWORD  its export password
+#   variable MACOS_SIGNING_IDENTITY              default "Seemless Self-Signed"
+#   variable METAL_SHADER_CONVERTER_PKG_URL      where CI downloads Apple's Metal Shader
+#            Converter installer (Apple's own link needs an Apple ID sign-in). The dylib it
+#            installs must match the SHA-256 in versions.lock, or the build stops.
+# Without the certificate the app is ad-hoc signed, and the notes say so.
+# Nothing here notarizes (Preview 1 is self-signed, owner 2026-11-24).
+
+name: build-release
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: nightly, beta or release
+        required: true
+        type: string
+      label:
+        description: File label, Seemless-<label>.dmg (e.g. 0.0.1-nightly.20261221.abc1234)
+        required: true
+        type: string
+      bundle_version:
+        description: CFBundleVersion (1-3 dot-separated integers)
+        required: true
+        type: string
+      expect_version:
+        description: When set, Seemless.version (CFBundleShortVersionString) must equal it
+        required: false
+        type: string
+        default: ""
+      runner:
+        required: false
+        type: string
+        default: xcode-27
+    outputs:
+      sign_kind:
+        description: adhoc, self-signed, apple-development or developer-id
+        value: ${{ jobs.build.outputs.sign_kind }}
+      version:
+        description: Seemless.version of the build
+        value: ${{ jobs.build.outputs.version }}
+      stack_cache:
+        description: hit, partial or miss
+        value: ${{ jobs.build.outputs.stack_cache }}
+    secrets:
+      MACOS_SIGNING_CERTIFICATE:
+        required: false
+      MACOS_SIGNING_CERTIFICATE_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Seemless.app (${{ inputs.channel }})
+    runs-on: ${{ inputs.runner }}
+    # GitHub-hosted jobs stop at 6 h. The stack step has its own limit below so
+    # that the partial cache is still saved when it runs out.
+    timeout-minutes: 355
+    env:
+      # Same Xcode as ci.yml (docs/01 D10).
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    outputs:
+      sign_kind: ${{ steps.package.outputs.sign_kind }}
+      version: ${{ steps.version.outputs.version }}
+      stack_cache: ${{ steps.stack-state.outputs.state }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Version
+        id: version
+        shell: bash
+        env:
+          EXPECT: ${{ inputs.expect_version }}
+          LABEL: ${{ inputs.label }}
+          BUNDLE_VERSION: ${{ inputs.bundle_version }}
+        run: |
+          set -euo pipefail
+          v="$(sed -n 's/.*static let version = "\(.*\)".*/\1/p' kit/Sources/SeemlessKit/Seemless.swift)"
+          [ -n "$v" ] || { echo "::error::no Seemless.version in kit/Sources/SeemlessKit/Seemless.swift"; exit 1; }
+          if [ -n "$EXPECT" ] && [ "$EXPECT" != "$v" ]; then
+            echo "::error::Release $EXPECT, but kit/Sources/SeemlessKit/Seemless.swift says $v. Bump Seemless.version on the release branch first."
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Seemless $v, label $LABEL, CFBundleVersion $BUNDLE_VERSION"
+
+      - name: Free disk space
+        # The stack build (ANGLE, QEMU, Mesa, MoltenVK, vkd3d-proton, …) needs
+        # tens of GB; the image's other Xcodes and the Android SDK are not used.
+        shell: bash
+        run: |
+          df -h /
+          keep="$(cd "$DEVELOPER_DIR/../.." && pwd -P)"
+          for x in /Applications/Xcode*.app; do
+            # Links (Xcode.app → a version) go with nothing; the Xcode in use stays.
+            [ -L "$x" ] && continue
+            [ "$(cd "$x" && pwd -P)" = "$keep" ] || sudo rm -rf "$x"
+          done
+          sudo rm -rf "${ANDROID_HOME:-/nonexistent}" ~/Library/Android 2>/dev/null || true
+          df -h /
+
+      - name: Homebrew build tools
+        # Build tools only: the libraries the app ships are built from pinned
+        # source (build-deps.sh, docs/02). DXMT needs llvm@15, KosmicKrisp llvm.
+        shell: bash
+        run: |
+          brew install meson ninja cmake pkg-config autoconf automake libtool bison zstd llvm@15 llvm
+          brew list --versions meson ninja cmake llvm@15 llvm
+
+      - name: Metal Toolchain
+        shell: bash
+        run: |
+          xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+          xcrun metal --version
+
+      - name: Apple's Metal Shader Converter
+        # DXMT's DXIL front end, bundled as Apple ships it (docs/10 Q14). The
+        # pinned SHA-256 decides, not where the installer came from.
+        shell: bash
+        env:
+          PKG_URL: ${{ vars.METAL_SHADER_CONVERTER_PKG_URL }}
+        run: |
+          set -euo pipefail
+          lib=/usr/local/lib/libmetalirconverter.dylib
+          want="$(awk '$1=="metal-shader-converter"{print $NF}' scripts/versions.lock)"
+          if [ ! -f "$lib" ] || [ "$(shasum -a 256 "$lib" | cut -d' ' -f1)" != "$want" ]; then
+            if [ -z "${PKG_URL:-}" ]; then
+              echo "::error::Apple's Metal Shader Converter is not on the runner. Set the repository variable METAL_SHADER_CONVERTER_PKG_URL to a copy of its installer (docs/ci-plan.md)."
+              exit 1
+            fi
+            dl="$RUNNER_TEMP/metal-shader-converter"; mkdir -p "$dl"
+            curl -fsSL --retry 3 -o "$dl/converter.pkg" "$PKG_URL"
+            sudo installer -pkg "$dl/converter.pkg" -target /
+            rm -rf "$dl"
+          fi
+          got="$(shasum -a 256 "$lib" | cut -d' ' -f1)"
+          [ "$got" = "$want" ] || { echo "::error::$lib has SHA-256 $got; versions.lock pins $want"; exit 1; }
+          [ -f /usr/local/include/metal_irconverter/metal_irconverter.h ] || { echo "::error::converter header missing"; exit 1; }
+          echo "Metal Shader Converter $got"
+
+      - name: Rust toolchain from guest/agent/rust-toolchain.toml, plus the Windows target
+        working-directory: guest/agent
+        shell: bash
+        run: |
+          rustup --version
+          rustup toolchain install --no-self-update
+          rustup target add aarch64-pc-windows-gnullvm
+          rustup show active-toolchain
+
+      - name: Cache LLVM-MinGW
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/toolchains
+          key: llvm-mingw-${{ hashFiles('scripts/lib/llvm-mingw.sh', 'scripts/versions.lock') }}
+
+      - name: LLVM-MinGW (pinned, SHA-256 checked)
+        # Owner approved fetching it (2026-12-14); the agent's published toolchain (docs/10 Q12).
+        shell: bash
+        run: scripts/bootstrap.sh --fetch-llvm-mingw
+
+      - name: Restore the host stack
+        id: stack
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/prefix
+            build/stamps
+          key: stack-v1-xcode27.2-${{ hashFiles('scripts/versions.lock', 'scripts/build-deps.sh', 'scripts/lib/**', 'patches/**') }}
+          restore-keys: |
+            stack-v1-xcode27.2-${{ hashFiles('scripts/versions.lock', 'scripts/build-deps.sh', 'scripts/lib/**', 'patches/**') }}-partial-
+
+      - name: Stack cache state
+        id: stack-state
+        shell: bash
+        env:
+          HIT: ${{ steps.stack.outputs.cache-hit }}
+          MATCHED: ${{ steps.stack.outputs.cache-matched-key }}
+        run: |
+          if [ "$HIT" = "true" ]; then s=hit; elif [ -n "$MATCHED" ]; then s=partial; else s=miss; fi
+          echo "state=$s" >> "$GITHUB_OUTPUT"
+          echo "host stack cache: $s ${MATCHED:-}"
+          ls build/stamps 2>/dev/null | tr '\n' ' '; echo
+
+      - name: Build the host stack
+        id: build-stack
+        if: steps.stack.outputs.cache-hit != 'true'
+        timeout-minutes: 300
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build-deps.sh fetch
+          scripts/build-deps.sh all
+
+      - name: Save the host stack
+        if: steps.stack.outputs.cache-hit != 'true' && steps.build-stack.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/prefix
+            build/stamps
+          key: ${{ steps.stack.outputs.cache-primary-key }}
+
+      - name: Save the partly built host stack
+        # Timed out or failed: keep the finished components (their stamps) for the next run.
+        if: always() && steps.stack.outputs.cache-hit != 'true' && steps.build-stack.outcome != 'success' && steps.build-stack.outcome != 'skipped' && hashFiles('build/stamps/*') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/prefix
+            build/stamps
+          key: ${{ steps.stack.outputs.cache-primary-key }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Signing keychain
+        id: keychain
+        shell: bash
+        env:
+          CERT: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY || 'Seemless Self-Signed' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CERT:-}" ]; then
+            echo "::warning::No MACOS_SIGNING_CERTIFICATE secret: this build is ad-hoc signed (runs only on the Mac that built it)."
+            echo "keychain=" >> "$GITHUB_OUTPUT"; echo "identity=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/seemless-signing.keychain-db"
+          kcpw="$(openssl rand -hex 24)"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          p12="$RUNNER_TEMP/signing.p12"
+          printf '%s' "$CERT" | base64 --decode > "$p12"
+          security import "$p12" -k "$kc" -P "${CERT_PASSWORD:-}" -T /usr/bin/codesign
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$kc" >/dev/null
+          # shellcheck disable=SC2046 # the existing list, one word per keychain
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          security find-identity -p codesigning "$kc"
+          echo "keychain=$kc" >> "$GITHUB_OUTPUT"
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+
+      - name: Package (scripts/package-release.sh)
+        id: package
+        shell: bash
+        env:
+          LABEL: ${{ inputs.label }}
+          BUNDLE_VERSION: ${{ inputs.bundle_version }}
+          KEYCHAIN: ${{ steps.keychain.outputs.keychain }}
+          IDENTITY: ${{ steps.keychain.outputs.identity }}
+        run: |
+          set -euo pipefail
+          args=(--label "$LABEL" --bundle-version "$BUNDLE_VERSION")
+          if [ -n "$KEYCHAIN" ]; then args+=(--sign-identity "$IDENTITY" --keychain "$KEYCHAIN"); fi
+          scripts/package-release.sh "${args[@]}"
+          if grep -q "NOT RELEASABLE" build/release/audit.txt; then
+            echo "::error::audit-bundle.sh marked this build NOT RELEASABLE (build/release/audit.txt)"; exit 1
+          fi
+          kind="$(sed -n 's/^sign: kind=\([a-z-]*\).*/\1/p' build/release/sign.txt)"
+          echo "sign_kind=${kind:-adhoc}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the bundle's version
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUNDLE_VERSION: ${{ inputs.bundle_version }}
+        run: |
+          set -euo pipefail
+          plist=build/release/Seemless.app/Contents/Info.plist
+          short="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+          build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"
+          [ "$short" = "$VERSION" ] || { echo "::error::CFBundleShortVersionString $short, expected $VERSION"; exit 1; }
+          [ "$build" = "$BUNDLE_VERSION" ] || { echo "::error::CFBundleVersion $build, expected $BUNDLE_VERSION"; exit 1; }
+          codesign --verify --deep --strict build/release/Seemless.app
+          echo "Seemless.app $short ($build), signature verifies"
+
+      - name: Source offer (scripts/release/source-archive.sh)
+        # Copyleft source goes with every binary we publish, nightlies too (docs/ci-plan.md).
+        shell: bash
+        env:
+          LABEL: ${{ inputs.label }}
+        run: |
+          set -euo pipefail
+          # A cached stack has no build/src: fetch the pinned sources again.
+          scripts/build-deps.sh fetch
+          # QEMU's configure downloads these meson subprojects (each .wrap pins
+          # its revision); without a QEMU build in this run, download them here.
+          ( cd build/src/qemu
+            for p in berkeley-softfloat-3 berkeley-testfloat-3 dtc keycodemapdb; do
+              [ -d "subprojects/$p" ] || meson subprojects download "$p"
+            done )
+          scripts/release/source-archive.sh --out "build/release/Seemless-$LABEL-sources"
+          # GitHub release assets must be under 2 GiB each.
+          big="$(find build/release -maxdepth 2 -type f -size +2047M)"
+          [ -z "$big" ] || { echo "::error::too big for a release asset: $big"; exit 1; }
+          du -sh "build/release/Seemless-$LABEL-sources"
+
+      - name: Build info
+        shell: bash
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          LABEL: ${{ inputs.label }}
+          BUNDLE_VERSION: ${{ inputs.bundle_version }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SIGN_KIND: ${{ steps.package.outputs.sign_kind }}
+          STACK: ${{ steps.stack-state.outputs.state }}
+        run: |
+          {
+            echo "channel=$CHANNEL"
+            echo "version=$VERSION"
+            echo "label=$LABEL"
+            echo "bundle_version=$BUNDLE_VERSION"
+            echo "commit=$GITHUB_SHA"
+            echo "sign_kind=$SIGN_KIND"
+            echo "stack_cache=$STACK"
+            echo "xcode=$(xcodebuild -version | tr '\n' ' ')"
+            echo "macos=$(sw_vers -productVersion)"
+          } | tee build/release/build-info.txt
+          {
+            echo "## Seemless $LABEL ($CHANNEL)"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Version | \`$VERSION\` (CFBundleVersion \`$BUNDLE_VERSION\`) |"
+            echo "| Signing | $SIGN_KIND |"
+            echo "| Host stack cache | $STACK |"
+            echo
+            echo '```text'
+            cat build/release/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seemless-${{ inputs.channel }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            build/release/Seemless-${{ inputs.label }}.dmg
+            build/release/Seemless-${{ inputs.label }}.zip
+            build/release/Seemless-${{ inputs.label }}-sources/
+            build/release/audit.txt
+            build/release/sign.txt
+            build/release/build-info.txt
+
+      - name: Upload the build logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-logs-${{ inputs.channel }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: build/logs/
+
+      - name: Remove the signing keychain
+        if: always() && steps.keychain.outputs.keychain != ''
+        shell: bash
+        env:
+          KEYCHAIN: ${{ steps.keychain.outputs.keychain }}
+        run: security delete-keychain "$KEYCHAIN" || true

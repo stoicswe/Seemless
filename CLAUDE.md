@@ -140,6 +140,14 @@ and shows each Windows window as a native Mac window. The plan lives in
   (`HostStack.locate()`); test relocated bundles under `sandbox-exec`
   denying `build/prefix` and `/opt/homebrew` rather than renaming the
   prefix other sessions use.
+- CI channels (P8, `docs/ci-plan.md` "What is built"): `.github/workflows/`
+  `nightly.yml` (daily, skipped without build-affecting changes), `beta.yml`
+  (push to `beta/**`), `release.yml` (push to `release/<x.y.z>`, equal to
+  `Seemless.version`), all on the reusable `build-release.yml`
+  (`package-release.sh --label … --bundle-version <UTC YYYYMMDD.HHMM>`).
+  Owner secrets/variables: `MACOS_SIGNING_CERTIFICATE(_PASSWORD)`,
+  `METAL_SHADER_CONVERTER_PKG_URL`. Actions are used by SHA pinned in
+  `versions.lock` (`check.sh` checks).
 - Windows image (M2): `seemlessctl image inspect <iso>`, `image build --iso`,
   `image payload --out`, `image result`. Runbook: `docs/testing/first-iso.md`.
 - Guest power and elevation (D15/D16, agent 0.0.12): the service re-applies

@@ -38,9 +38,17 @@ step "app bundle (SwiftUI, app/)"
 "$ROOT/scripts/build-app.sh" >/dev/null
 
 step "release scripts (syntax, THIRD_PARTY.md shipped table)"
-for f in "$ROOT"/scripts/package-release.sh "$ROOT"/scripts/release/*.sh; do bash -n "$f"; done
-for f in "$ROOT"/scripts/release/*.py; do python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f"; done
+for f in "$ROOT"/scripts/package-release.sh "$ROOT"/scripts/release/*.sh "$ROOT"/.github/scripts/*.sh; do bash -n "$f"; done
+for f in "$ROOT"/scripts/release/*.py "$ROOT"/.github/scripts/*.py; do python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f"; done
 python3 -I "$ROOT/scripts/release/gen_notices.py" --check "$ROOT"
+# Every GitHub Action a workflow uses is pinned by a SHA listed in versions.lock.
+for use in $(sed -n 's/^[[:space:]]*-\{0,1\}[[:space:]]*uses:[[:space:]]*\([^[:space:]#]*\).*/\1/p' "$ROOT"/.github/workflows/*.yml | sort -u); do
+  case "$use" in ./*) continue ;; esac
+  name="${use%@*}"; sha="${use##*@}"
+  name="$(cut -d/ -f1-2 <<<"$name")"  # actions/cache/save is in actions/cache
+  awk -v n="$name" -v s="$sha" '$1 == n && $NF == s { found=1 } END { exit !found }' "$ROOT/scripts/versions.lock" \
+    || { echo "check: $use is not pinned in scripts/versions.lock (actions are used by SHA)" >&2; exit 1; }
+done
 plutil -lint -s "$ROOT"/app/Entitlements/*.entitlements
 
 # Cargo and rustup run inside guest/agent: rustup picks the toolchain from
