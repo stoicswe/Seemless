@@ -14,7 +14,7 @@ comes from the environment, so commit subjects never pass through a shell:
   NOTES_SIGN_KIND  adhoc | self-signed | apple-development | developer-id
   NOTES_PREVIOUS   the previous build of the same channel (tag), may be empty
   NOTES_COMMITS    `git log --oneline` since then, may be empty
-  NOTES_METAL_SHADER_CONVERTER  false when the app was built without Apple's converter (nightly only)
+  NOTES_METAL_SHADER_CONVERTER  false when the app was built without Apple's converter (nightly or beta)
 
 Usage: release_notes.py <out.md>
 
@@ -75,8 +75,8 @@ def main() -> int:
     if env("NOTES_METAL_SHADER_CONVERTER", "true") == "false":
         out += [
             "> ⚠️ Built **without Apple's Metal Shader Converter**: Direct3D 12 shaders (DXIL) compile "
-            "with airconv at Shader Model 6.1 instead of 6.6, so some D3D12 games that run in betas "
-            "and releases will not run here.",
+            "with airconv at Shader Model 6.1 instead of 6.6, so some D3D12 games that run in releases "
+            "will not run here.",
             "",
         ]
     out += [

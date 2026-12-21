@@ -145,6 +145,7 @@ jobs:
           NOTES_REF: ${{ github.ref_name }}
           NOTES_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           NOTES_SIGN_KIND: ${{ needs.build.outputs.sign_kind }}
+          NOTES_METAL_SHADER_CONVERTER: ${{ needs.build.outputs.metal_shader_converter }}
           NOTES_PREVIOUS: ${{ needs.plan.outputs.previous }}
           NOTES_COMMITS: ${{ needs.plan.outputs.commits }}
         run: |

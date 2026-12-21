@@ -157,7 +157,7 @@ The three channels above, differing from the plan where noted:
 | Secret | `MACOS_SIGNING_CERTIFICATE` | base64 of the `.p12` from docs/release.md step 3 (`base64 -i seemless-signing.p12 \| pbcopy`) |
 | Secret | `MACOS_SIGNING_CERTIFICATE_PASSWORD` | its export password |
 | Variable | `MACOS_SIGNING_IDENTITY` | optional; default `Seemless Self-Signed` |
-| Variable | `METAL_SHADER_CONVERTER_PKG_URL` | a URL CI can download Apple's Metal Shader Converter installer from (Apple's own link needs an Apple ID). The installed dylib must match the SHA-256 pinned in `versions.lock` (4.0.4), or the build stops. Required for beta and release (the app bundles it, docs/10 Q14). A nightly without it is built with `package-release.sh --no-metal-shader-converter`: no converter in the app, DXIL on airconv (SM 6.1), a warning in the job and the notes, its own stack cache (`-msc-false-`) |
+| Variable | `METAL_SHADER_CONVERTER_PKG_URL` | a URL CI can download Apple's Metal Shader Converter installer from (Apple's own link needs an Apple ID). The installed dylib must match the SHA-256 pinned in `versions.lock` (4.0.4), or the build stops. Required for a release (the app bundles it, docs/10 Q14). A nightly or beta without it is built with `package-release.sh --no-metal-shader-converter`: no converter in the app, DXIL on airconv (SM 6.1), a warning in the job and the notes, its own stack cache (`-msc-false-`) |
 | Settings | Immutable releases; tag protection for `nightly_*`, `beta_*`, `[0-9]*` | as above |
 
 Without the certificate, nightlies and betas are ad-hoc signed and their
@@ -177,7 +177,7 @@ notes say so; a release stops instead.
 `METAL_SHADER_CONVERTER_PKG_URL` was set (no variables or secrets at all),
 and Apple's download needs an Apple ID, so CI cannot fetch it itself.
 Owner (2026-12-21): optional for nightlies, required for betas and
-releases. So betas stay red until the variable is set; nightlies now build
-without it. Everything before that step (disk, Homebrew, Metal Toolchain)
+releases; the next beta run (50864355718) then failed on purpose. Owner,
+same day: optional for betas too, so only a release needs the variable. Everything before that step (disk, Homebrew, Metal Toolchain)
 passed on the `xcode-27` runner.
 

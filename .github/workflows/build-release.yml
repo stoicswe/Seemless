@@ -26,7 +26,7 @@
 #   variable METAL_SHADER_CONVERTER_PKG_URL      where CI downloads Apple's Metal Shader
 #            Converter installer (Apple's own link needs an Apple ID sign-in). The dylib it
 #            installs must match the SHA-256 in versions.lock, or the build stops.
-#            Required for beta and release. A nightly without it builds with
+#            Required for a release. A nightly or beta without it builds with
 #            `package-release.sh --no-metal-shader-converter` (DXIL on airconv,
 #            SM 6.1) and its notes say so.
 # Without the certificate the app is ad-hoc signed, and the notes say so.
@@ -150,7 +150,7 @@ jobs:
       - name: Apple's Metal Shader Converter
         # DXMT's DXIL front end, bundled as Apple ships it (docs/10 Q14). The
         # pinned SHA-256 decides, not where the installer came from. Required
-        # for beta and release; a nightly goes on without it.
+        # for a release; a nightly or beta goes on without it (owner, 2026-12-21).
         id: msc
         shell: bash
         env:
@@ -162,8 +162,8 @@ jobs:
           want="$(awk '$1=="metal-shader-converter"{print $NF}' scripts/versions.lock)"
           if [ ! -f "$lib" ] || [ "$(shasum -a 256 "$lib" | cut -d' ' -f1)" != "$want" ]; then
             if [ -z "${PKG_URL:-}" ]; then
-              if [ "$CHANNEL" = nightly ]; then
-                echo "::warning::No METAL_SHADER_CONVERTER_PKG_URL: this nightly is built without Apple's Metal Shader Converter (DXIL on airconv, SM 6.1)."
+              if [ "$CHANNEL" = nightly ] || [ "$CHANNEL" = beta ]; then
+                echo "::warning::No METAL_SHADER_CONVERTER_PKG_URL: this $CHANNEL is built without Apple's Metal Shader Converter (DXIL on airconv, SM 6.1)."
                 echo "present=false" >> "$GITHUB_OUTPUT"
                 exit 0
               fi

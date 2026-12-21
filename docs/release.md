@@ -27,7 +27,7 @@ Options: `--skip-notarize`, `--allow-newer-minos` (local testing only:
 turns a too-new minimum macOS into a warning and marks the build NOT
 RELEASABLE), `--label <name>` (files named `Seemless-<name>.dmg/.zip`
 instead of `Seemless-<version>`) and `--bundle-version <n>`
-(`CFBundleVersion`, 1–3 dot-separated integers; default `Seemless.version`), and `--no-metal-shader-converter` (CI nightlies without Apple's installer only: the converter and its notice row are left out, DXIL stays on airconv; never for a beta or release).
+(`CFBundleVersion`, 1–3 dot-separated integers; default `Seemless.version`), and `--no-metal-shader-converter` (CI nightlies and betas without Apple's installer only: the converter and its notice row are left out, DXIL stays on airconv; never for a release).
 
 CI builds the same way: nightly, beta and release workflows run this script
 on GitHub's `xcode-27` runner and publish GitHub releases

@@ -32,12 +32,13 @@ Owner asked for CI build jobs for nightly, beta and release, following
   in full here: this Mac's `xcode-select` points at the Command Line Tools
   and there is no rustup, so bootstrap fails before the checks.
 - First beta run (`beta/1.0.0`) failed: no `METAL_SHADER_CONVERTER_PKG_URL`.
-  Owner: the converter is optional for nightlies (built with
+  Owner: the converter is optional for nightlies and betas (built with
   `package-release.sh --no-metal-shader-converter`, which also drops its
-  notice row via `gen_notices.py --omit`), required for betas and releases.
+  notice row via `gen_notices.py --omit`), required for releases. (Betas
+  required it for one run, 50864355718, which failed as expected.)
 - Owner, before the first run: secrets `MACOS_SIGNING_CERTIFICATE` +
   `MACOS_SIGNING_CERTIFICATE_PASSWORD`, variable
-  `METAL_SHADER_CONVERTER_PKG_URL` (required for betas and releases), immutable releases and tag
+  `METAL_SHADER_CONVERTER_PKG_URL` (required for releases), immutable releases and tag
   protection (docs/ci-plan.md "Owner setup").
 
 ## No desktop window at VM start (owner, 2026-12-20)
