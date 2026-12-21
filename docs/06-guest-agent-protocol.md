@@ -933,7 +933,7 @@ ACPI power button and finally a forced stop. `seemlessctl agent shutdown
 | `WindowCommand { id, cmd: close|minimize|restore|maximize }` | H→G | Title-bar-equivalent actions from Mac menus/Dock |
 | `HitTest { id, point } → HitTestResult { code }` | H→G | For host-driven move (v2) |
 | `CursorState { visible, clipped, clip_rect }` | G→H | Game-mode detection (08) |
-| `FullscreenState { id, exclusive }` | G→H | Game-mode trigger (docs/05 "Game mode"). `id` = the fullscreen-class window, 0 for none; `exclusive` = the display mode differs from the registry's (a game changed it; always false before 0.0.23). Since 0.0.23 it is re-sent after every snapshot and when `exclusive` changes, and the atlas overlay is down while that window is foreground or front-most; the host checks `id` against its window list |
+| `FullscreenState { id, exclusive, in_front }` | G→H | Game-mode trigger (docs/05 "Game mode"). `id` = the fullscreen-class window, 0 for none; `exclusive` = the display mode differs from the registry's (a game changed it; always false before 0.0.23); `in_front` (0.0.32) = that window is the foreground window or the front-most reported window in Windows' z-order (the same rule that takes the atlas overlay down), so a game a launcher started without the foreground still counts. Since 0.0.23 it is re-sent after every snapshot and when `exclusive` changes; since 0.0.32 also when `in_front` changes. Older agents leave `in_front` false and hosts go by `ForegroundChanged`. The host checks `id` against its window list. Fullscreen-class since 0.0.32: also a borderless window reaching past display 1 on every side |
 
 Window ids are agent-assigned `u64`s, not raw HWNDs (HWNDs get reused).
 

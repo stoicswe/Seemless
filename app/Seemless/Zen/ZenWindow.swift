@@ -149,6 +149,14 @@ final class ZenWindow: NSWindow {
         if let c = contentView as? ZenRoundedContainer { c.radius = radiusBeforeGame }
         backgroundColor = .clear
         apply(info, geometry: geometry)
+        // The window the game has now (it went windowed, or the user left
+        // full screen): an app window's Mac frame never follows the guest
+        // otherwise, and the frame macOS restores after full screen is the
+        // one from before it, or worse (the whole grown display, 1512x1964
+        // at y −982, with a game gone windowed through the runner on
+        // 2026-12-20).
+        offset = .zero
+        followGuestFrame(geometry)
     }
 
     func apply(_ info: ZenWindowInfo, geometry: ZenGeometry) {

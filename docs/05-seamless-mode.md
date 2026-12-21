@@ -248,7 +248,8 @@ top-level window:
 3. **Style rules:**
    - `WS_EX_NOACTIVATE` → popup.
    - **Fullscreen** (WP7.1, agent 0.0.23): an unowned window with no
-     caption and no thick frame that covers display 1 exactly is normal +
+     caption and no thick frame that covers display 1 (exactly, or reaching
+     past its edges since agent 0.0.32) is normal +
      fullscreen (the game-mode trigger, sent as `FullscreenState`). A
      system menu or minimise box no longer disqualifies it: SDL2's
      fullscreen windows are `WS_POPUP | WS_MINIMIZEBOX` and never counted
@@ -270,10 +271,14 @@ top-level window:
 
 The last three kinds in the protocol (`menu`, `tooltip`, `popup`) are the
 "transient" class in the table above. `splash` and `tool` are mirrored too.
-The host shows `normal`, `dialog` and `unspecified` as app windows and,
-since 2026-12-19, `menu`, `tooltip` and `popup` as transients (below). Two
-consequences for the host when Z5's remaining kinds (splash, tool) land: an app that is still starting shows nothing until its
-main window appears, and `ZenLastWindowWatch` does not count a splash.
+The host shows `normal`, `dialog`, `splash` and `unspecified` as app
+windows and, since 2026-12-19, `menu`, `tooltip` and `popup` as transients
+(below). `splash` became an app window on 2026-12-20: before, a program
+still starting showed nothing until its main window appeared, and Rainbow
+Six Extraction's "Optimizing shaders" window (up to an hour of shader
+compiling on Venus) never showed in Zen. A splash now starts its program's
+host and counts as an open app window (`ZenLastWindowWatch`,
+`isOpenAppWindow`). `tool` is still not shown by the host.
 
 **App identity** (`app_key`, docs/05 "App identity"), in order:
 
@@ -967,10 +972,33 @@ Logic: kit `ZenGameMode` and `ZenLetterbox`
 (`kit/Sources/SeemlessKit/Zen/ZenGameMode.swift`, tests in
 `ZenGameModeTests`); the app wires them in `ZenSession` and `ZenWindow`.
 
-**Trigger.** The agent reports `FullscreenState { id, exclusive }` for the
-fullscreen-class window (classification above; `id = 0` when there is
-none). When that window has been foreground for 500 ms, its Mac window
-enters game mode. A fullscreen window behind another one does not.
+Owner, 2026-12-20: a full-screen game gets its own native macOS
+full-screen Space, like FineWine's default "Mac full screen"
+(FineWine `docs/project-information/23-behaving-like-a-mac-game.md`), and
+the Windows desktop is never shown unless the user presses Show Display.
+
+**Trigger.** The agent reports `FullscreenState { id, exclusive, in_front }`
+for the fullscreen-class window (classification above; `id = 0` when there
+is none). When that window has been in front for 500 ms, its Mac window
+enters game mode. In front: the guest's foreground window, or the
+front-most window in Windows' z-order (`in_front`, agent 0.0.32, re-sent
+whenever it changes). A fullscreen window behind another one does not.
+
+- Why `in_front` (2026-12-20): Rainbow Six Extraction started by
+  FineWine's Play showed as a borderless window under the menu bar and
+  behind the Dock, never in a Space. The game is started by a launcher
+  chain (FineWine's Steam stand-in → Ubisoft's starter → Ubisoft Connect →
+  game) while the Mac has FineWine in front, so Windows' foreground lock
+  (or Zen's `Deactivate`, which parks the foreground on the agent's sink)
+  keeps the foreground away from the game, though it covers the screen on
+  top. The agent already counted such a window as in front for the atlas
+  overlay (`game_in_front`); the hosts went by `ForegroundChanged` alone.
+  Reproduced with `fullscreentest --no-activate` through the runner:
+  `fullscreen window 3 … in front 1` with the foreground on window 1, game
+  mode 0.5 s later (before: never). Not checked with the real game.
+- A borderless window that reaches past the display's edges on every side
+  counts as covering it too (0.0.32; before, the rectangle had to equal
+  the display's).
 
 - `exclusive` is true when the current display mode differs from the
   registry's (`EnumDisplaySettingsW`, current vs registry size): a game
@@ -981,6 +1009,8 @@ enters game mode. A fullscreen window behind another one does not.
   fullscreen and cursor state and replays it to a host that connects after
   the snapshot (`RelayGuestState`). A host always connects after its
   window appears, so without this the game's host never entered game mode.
+  The game's own window gets the Space: its per-app host's Mac window, one
+  per program.
 
 **Presentation (tier 3).** The game's Mac window enters native macOS full
 screen (its own Space; `fullScreenPrimary`, square corners, black
@@ -997,10 +1027,22 @@ tests stop and the whole window passes input to the guest, still through
   Example: an 800×600 guest on a 1512×982 pt Retina screen is upscaled to
   2619×1964 px. Machines without MetalFX draw directly.
 - **Guest resolution.** On entry, for a borderless (not exclusive) game,
-  Seemless asks the guest for the Mac screen's size at the VM's scaling
-  (`ZenLetterbox.guestDisplaySize`; with a picked VM resolution, that
-  resolution: "Monitor resolution" above), and restores the previous size on
-  leaving. It never fights a game: an exclusive game keeps its own mode; a
+  Seemless asks the guest for the full-screen Space's size at the VM's
+  scaling (`ZenLetterbox.guestDisplaySize` of `fullScreenArea`; with a
+  picked VM resolution, that resolution: "Monitor resolution" above), and
+  restores the previous size on leaving.
+- **Camera housing** (2026-12-20). On a display with one the Space ends
+  below it, as for every Mac app: full-screen windows are 1512×949 at y 33
+  of 1512×982 on a 14-inch MacBook Pro (CGWindowList). Windows is asked for
+  that area, not the whole screen (`ZenLetterbox.fullScreenArea`: the
+  height minus the menu bar's band when `safeAreaInsets.top` > 0; minus
+  the safe area rounded up plus 1 when the menu bar hides itself), so the
+  picture fills the Space and a click maps to the same guest pixel. Before,
+  the guest stayed 1512×982 and was letterboxed into 1512×949 (bars at the
+  sides); a game that keeps its window at the display's size would have
+  its clicks land low, as FineWine saw with Zenless Zone Zero. Guest
+  heights are even (`DisplayResize.guestSize`), so at standard scaling
+  Windows gets 1512×948 (half a point of bar); with Retina 3024×1898. It never fights a game: an exclusive game keeps its own mode; a
   window that loses fullscreen after our resize (the game didn't follow)
   is left within 3 s and never resized again in that run (`keepsDisplay`);
   a guest that ignored the last size request is not asked again.
@@ -1014,21 +1056,51 @@ tests stop and the whole window passes input to the guest, still through
   game leaves. Zen draws scanout 0 meanwhile.
 
 **Leaving.** Game mode ends when the window closes, loses fullscreen or the
-game quits; the Mac window leaves full screen and goes back to its frame.
+game quits; the Mac window leaves full screen and takes the game's window
+as Windows has it now (`ZenWindow.finishLeavingGameMode` →
+`followGuestFrame`: an app window's Mac frame otherwise never follows the
+guest, and after a game went windowed through the runner the host's window
+came out of full screen as the whole grown display, 1512×1964 at y −982).
 Switching to another Mac app or guest window does not end it (the game
 keeps its Space). The user can leave with the usual controls (⌃⌘F, the
-green button, Window ▸ Exit Full Screen); that is respected until
-the game leaves fullscreen, and View ▸ Enter Full Screen enters again.
+green button, Window ▸ Exit Full Screen); as in FineWine the game then
+stays out until it resizes its window (`WindowUpdated` with a new rect, or
+an `exclusive` change) or stops being full screen, and View ▸ Enter Full
+Screen enters again. The game keeps the Space-sized display meanwhile (an
+ordinary Zen window of that size): putting the display back would resize
+the game, which would count as the game resizing and enter again at once.
+It goes back when the game leaves fullscreen or closes
+(`ZenGameMode.Action.restoreDisplay`).
+
+**macOS Game Mode** (2026-12-20). macOS turns Game Mode on for an app whose
+bundle says it is a game (`LSApplicationCategoryType` =
+`public.app-category.games`) while one of its windows is in a full-screen
+Space, and reads the category when the app starts. Seemless's own
+Info.plist stays "utilities"; per-app host bundles of games carry the
+games category (`AppHostIdentity.infoPlist(game:)`). A host is a game's
+when its program entered game mode before (recorded in
+`app-hosts/<vm>/games.json`, `AppHostGames`) or its window is the agent's
+fullscreen window when the host launches. A game that shows another window
+first (a launcher window, a splash) and only then goes full screen runs its
+first start without Game Mode; it is recorded then and has it from the next
+start (a running host is not re-signed). Checked with Xcode's
+`gamepolicyctl game-mode status` ("Game mode is on") while fullscreentest
+was in its Space through the runner. Single-process Zen (per-app hosts
+off) has no Game Mode: its windows belong to Seemless.
 During the full-screen animation no `SetWindowRect` is sent: the animation
 is a live resize, and a work-area-sized rect sent back to the game ended
 game mode at once in the first runs.
 
 **Known limits.** macOS only switches the user to the new Space when the
 host app may activate itself; a per-app host started in the background
-(by FineWine's runner, say) enters full screen on its Space without moving
-the user there. With per-app hosts, the main app's relay doesn't see a
-user leaving full screen in a host, so the guest keeps the screen-sized
-display until the game leaves fullscreen.
+could enter full screen on its Space without moving the user there (in the
+2026-12-20 runner checks, with FineWine in front, macOS did switch: the
+current Space was the full-screen one). With per-app hosts, the main app's
+relay doesn't see a user leaving full screen in a host, so the guest keeps
+the Space-sized display until the game leaves fullscreen (the same as the
+single-process rule above, by a different route). Not built from
+FineWine's list: a game minimising itself in its Space, an owned overlay
+window of another process in the game's Space, Metal HUD.
 
 ## Mode transitions
 

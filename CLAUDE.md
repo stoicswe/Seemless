@@ -323,7 +323,7 @@ and shows each Windows window as a native Mac window. The plan lives in
   for 500 ms puts its Zen window in native full screen (letterbox, MetalFX).
   Test program: `guest/tools/fullscreentest/build.sh` →
   `build/guest-tests/fullscreentest.exe borderless|sdl|exclusive WxH
-  [--seconds N] [--windowed-after N] [--no-follow]`; results in
+  [--seconds N] [--windowed-after N] [--no-follow] [--no-activate]` (`--no-activate`: covers the screen without Windows' foreground, as a launcher-started game); results in
   `docs/testing/seamless.md` "Game mode".
 - Zen bench (`docs/testing/zen-bench.md`): `guest/tools/zenbench/build.sh`, then, with
   the VM running exported and Seemless quit, `seemlessctl bench zen --root <r> --name <vm>

@@ -459,6 +459,43 @@ in the background, so macOS didn't switch to its Space (cooperative
 activation). One p2 `run-file` failed with "%1 is not a valid Win32
 application (os error 193)" and passed on retry (follow-up).
 
+## Game mode through FineWine's runner — 2026-12-20, owner's 'Windows 11', agent 0.0.32
+
+Owner's report: Rainbow Six Extraction started by FineWine's Play
+(installed app) showed as a borderless window under the menu bar and
+behind the Dock, not in a Space; its "Optimizing shaders" window never
+showed in Zen. Setup (owner approved using 'Windows 11'): snapshot
+`before-gamemode-runner`, installed app's VM shut down, `build/app` started
+from the shell (`--runner-broker`, log captured), `developer --zen-stats
+on` (off again after), FineWine in front (`open -a FineWine`) before every
+start. `build/app`'s tools updated the agent 0.0.31 → 0.0.32 by itself at
+start. Programs started with `seemless-finewine-runner run-file`
+(`fullscreentest.exe`, LLVM-MinGW). Window probe: CGWindowList plus the
+current Space's type (SkyLight `CGSCopyManagedDisplaySpaces`: 4 = full
+screen, 0 = desktop). Pixels: `seemlessctl screenshot` (guest scanout).
+No Screen Recording on this Mac: nothing below was seen on the Mac screen
+by eye.
+
+| Check | Result |
+|-------|--------|
+| `borderless`, before the changes (agent 0.0.31, `build/app` from the tree before them) | ✅ Space type 4, host window 1512×949 at (0,33), game mode 0.6 s after start, left on exit; guest stayed 1512×982 (letterboxed into 949) |
+| `borderless --no-activate` (covers the display on top, foreground elsewhere: the launcher case), per-app hosts off for the log | ✅ `foreground window 1`, then `fullscreen window 3 (exclusive 0)`, `in front 1`, game mode 0.5 s later; the old host rule (foreground only) would never enter |
+| Same, per-app hosts on | ✅ Space type 4, host window 1512×949 at (0,33), `fullscreentest.exe starts as a game`, `gamepolicyctl game-mode status`: "Game mode is on" |
+| Camera housing | ✅ guest asked for and at 1512×948 (`asking for a 1512x948 display for the game`); screenshot: the four corner squares whole, centre text "1512x948"; back to 1512×982 on leaving |
+| `--windowed-after 8` | ✅ Space type 4 → 0 when the window took a caption; host window then 626×473 at (130,95) (the game's window), closed on exit. Before `followGuestFrame` on leaving: 1512×1964 at (0,−982) |
+| Host bundle | ✅ `LSApplicationCategoryType` = `public.app-category.games`; `app-hosts/Windows 11/games.json` lists the program (keyed by the `SLFILE` drive letter, d: or e:) |
+| User leaves with the green button / ⌃⌘F, then the game resizes | Not run: needs real input; unit tests only (`ZenGameModeTests`); left to the owner |
+| Rainbow Six Extraction | Not run (owner only) |
+
+Seen alongside: in one `--windowed-after` run (display grown to 1512×1964
+by the atlas first) the host's `SetPointerHidden`/`SetAtlas` renewals timed
+out 1 s before the switch, the guest overlay stopped updating after the
+program exited, and quitting waited on it; the agent log shows the switch
+and the exit, nothing after, then a new session agent at shutdown. Not
+reproduced in the next identical run. Follow-up. Also with per-app hosts
+off: an empty 1512×982 main-app window (2.4 KB backing store) on the
+desktop Space from Zen's start; not investigated.
+
 ## Windows' pointer in Zen — 2026-12-19, owner's 'Windows 11' (viogpu3d), agent 0.0.26
 
 Owner rule: docs/05 "Pointer". Setup: snapshot `pre-pointer-0.0.26`

@@ -18,6 +18,11 @@
 //                    captioned window (leaves full screen while running).
 //   --no-follow      Don't re-cover the display when its size changes
 //                    (a game that ignores WM_DISPLAYCHANGE).
+//   --no-activate    Cover the display on top of the z-order without taking
+//                    the foreground (SW_SHOWNA, SWP_NOACTIVATE): what a game
+//                    started by a launcher gets when Windows' foreground lock
+//                    keeps the foreground elsewhere (Rainbow Six Extraction
+//                    through FineWine's Play, 2026-12-20).
 //
 // The picture: a checkerboard, a coloured square in each corner (red top
 // left, green top right, blue bottom left, white bottom right), the client
@@ -31,6 +36,7 @@
 #include <wchar.h>
 
 static int g_follow = 1;
+static int g_noactivate = 0;
 static int g_windowed = 0;
 static int g_frame;
 static HWND g_hwnd;
@@ -38,7 +44,8 @@ static DWORD g_style;
 
 static void cover_display(HWND h) {
     int w = GetSystemMetrics(SM_CXSCREEN), hgt = GetSystemMetrics(SM_CYSCREEN);
-    SetWindowPos(h, HWND_TOP, 0, 0, w, hgt, SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    SetWindowPos(h, HWND_TOP, 0, 0, w, hgt,
+                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW | (g_noactivate ? SWP_NOACTIVATE : 0));
 }
 
 static void go_windowed(HWND h) {
@@ -132,6 +139,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
         if (!wcscmp(argv[i], L"--seconds") && i + 1 < argc) seconds = _wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--windowed-after") && i + 1 < argc) windowed_after = _wtoi(argv[++i]);
         else if (!wcscmp(argv[i], L"--no-follow")) g_follow = 0;
+        else if (!wcscmp(argv[i], L"--no-activate")) g_noactivate = 1;
         else if (!wcscmp(argv[i], L"exclusive") && i + 1 < argc) { mode = argv[i]; swscanf(argv[++i], L"%dx%d", &ew, &eh); }
         else mode = argv[i];
     }
@@ -153,11 +161,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wc.lpszClassName = L"SeemlessFullscreenTest";
     RegisterClassW(&wc);
-    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"Seemless full-screen test", g_style, 0, 0,
+    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"Seemless full-screen test",
+                             g_noactivate ? (g_style & ~WS_VISIBLE) : g_style, 0, 0,
                              GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, inst, NULL);
     if (!g_hwnd) return 2;
+    if (g_noactivate) ShowWindow(g_hwnd, SW_SHOWNA);
     cover_display(g_hwnd);
-    SetForegroundWindow(g_hwnd);
+    if (!g_noactivate) SetForegroundWindow(g_hwnd);
     SetTimer(g_hwnd, 1, 33, NULL);
     if (seconds > 0) SetTimer(g_hwnd, 2, (UINT)seconds * 1000, NULL);
     if (windowed_after > 0) SetTimer(g_hwnd, 3, (UINT)windowed_after * 1000, NULL);
