@@ -2242,6 +2242,13 @@ public nonisolated struct Seemless_V1_FullscreenState: Sendable {
 
   public var exclusive: Bool = false
 
+  /// The window is in front: the foreground window, or the front-most
+  /// reported window in Windows' z-order (the foreground can sit on the
+  /// agent's own window after Deactivate, or stay with a launcher that
+  /// started the game). Re-sent when it changes. Agent 0.0.32; older agents
+  /// leave it false and hosts go by ForegroundChanged alone.
+  public var inFront: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -6138,7 +6145,7 @@ nonisolated extension Seemless_V1_CursorShape.Kind: SwiftProtobuf._ProtoNameProv
 
 nonisolated extension Seemless_V1_FullscreenState: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".FullscreenState"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}exclusive\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}exclusive\0\u{3}in_front\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -6148,6 +6155,7 @@ nonisolated extension Seemless_V1_FullscreenState: SwiftProtobuf.Message, SwiftP
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularUInt64Field(value: &self.id) }()
       case 2: try { try decoder.decodeSingularBoolField(value: &self.exclusive) }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self.inFront) }()
       default: break
       }
     }
@@ -6160,12 +6168,16 @@ nonisolated extension Seemless_V1_FullscreenState: SwiftProtobuf.Message, SwiftP
     if self.exclusive != false {
       try visitor.visitSingularBoolField(value: self.exclusive, fieldNumber: 2)
     }
+    if self.inFront != false {
+      try visitor.visitSingularBoolField(value: self.inFront, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Seemless_V1_FullscreenState, rhs: Seemless_V1_FullscreenState) -> Bool {
     if lhs.id != rhs.id {return false}
     if lhs.exclusive != rhs.exclusive {return false}
+    if lhs.inFront != rhs.inFront {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

@@ -28,7 +28,7 @@
 
 use proto::v1::envelope::Body;
 pub use proto::v1::cursor_shape::Kind as CursorKind;
-use proto::v1::{error, launch, window_command, Ack, Activated, CursorShape, Error as ProtoError, ForegroundChanged, HitTestResult, IconImage, Point};
+use proto::v1::{error, launch, window_command, Ack, Activated, CursorShape, Error as ProtoError, ForegroundChanged, FullscreenState, HitTestResult, IconImage, Point};
 
 use crate::icon::{IconCache, INLINE_SIZES, MAX_ICON_PNG};
 use crate::programs::{Programs, RawProgram};
@@ -334,6 +334,9 @@ pub struct Windows {
     foreground: Option<u64>,
     /// How the last `Activate` or `Launch` went, for the agent's log.
     pub last_activation: Option<String>,
+    /// The `FullscreenState` last sent (id, exclusive, in front); `None`
+    /// after a snapshot, so a new host hears about a game already in front.
+    fullscreen_sent: Option<(u64, bool, bool)>,
     icons: IconCache,
     programs: Programs,
 }
@@ -344,7 +347,7 @@ fn err(code: error::Code, message: impl Into<String>) -> Body {
 
 impl Windows {
     pub fn new(rules: Rules) -> Self {
-        Self { tracker: Tracker::new(rules), active: false, foreground: None, last_activation: None, icons: IconCache::default(), programs: Programs::default() }
+        Self { tracker: Tracker::new(rules), active: false, foreground: None, last_activation: None, fullscreen_sent: None, icons: IconCache::default(), programs: Programs::default() }
     }
 
     pub fn active(&self) -> bool {
@@ -366,8 +369,10 @@ impl Windows {
         self.active = true;
         let display = desk.display();
         let windows = desk.windows();
-        // The snapshot is followed by the current foreground (next refresh).
+        // The snapshot is followed by the current foreground and fullscreen
+        // state (next refresh).
         self.foreground = None;
+        self.fullscreen_sent = None;
         Body::WindowSnapshot(self.tracker.snapshot(&display, &windows))
     }
 
@@ -400,7 +405,32 @@ impl Windows {
             self.foreground = Some(fg);
             out.push(Body::ForegroundChanged(ForegroundChanged { id: fg }));
         }
+        // `FullscreenState` carries `in_front` (0.0.32), which also changes
+        // with the foreground and the z-order: sent from here, whenever any
+        // of its fields changes, instead of the tracker's.
+        out.retain(|b| !matches!(b, Body::FullscreenState(_)));
+        if let Some(f) = self.fullscreen_update() {
+            out.push(Body::FullscreenState(f));
+        }
         out
+    }
+
+    /// The `FullscreenState` to send, if it changed since the last one.
+    fn fullscreen_update(&mut self) -> Option<FullscreenState> {
+        let (id, exclusive) = self.tracker.fullscreen_state();
+        let now = (id, exclusive, self.game_in_front());
+        match self.fullscreen_sent {
+            Some(sent) if sent == now => None,
+            // After a snapshot the host assumes none: nothing to say.
+            None if id == 0 => {
+                self.fullscreen_sent = Some(now);
+                None
+            }
+            _ => {
+                self.fullscreen_sent = Some(now);
+                Some(FullscreenState { id, exclusive, in_front: now.2 })
+            }
+        }
     }
 
     /// A full-screen window is the foreground window: game mode in the
@@ -915,6 +945,49 @@ mod tests {
         // A new host gets the foreground after its snapshot.
         w.host_connected(&mut desk);
         assert_eq!(fg(&w.refresh(&mut desk)), [id]);
+    }
+
+    #[test]
+    fn a_game_front_most_but_not_foreground_is_in_front() {
+        // A launcher (Notepad here) keeps the foreground while the game it
+        // started covers the display on top (Windows' foreground lock):
+        // Rainbow Six Extraction through FineWine's Play, 2026-12-20.
+        let (mut w, mut desk, _id, hwnd) = setup();
+        desk.fg = hwnd;
+        w.refresh(&mut desk);
+        let fs = |out: &[Body]| out.iter().filter_map(|b| if let Body::FullscreenState(f) = b { Some((f.id, f.in_front)) } else { None }).collect::<Vec<_>>();
+        let game = RawWindow {
+            hwnd: 0x9000,
+            class: "R6Extraction".into(),
+            style: windows_model::raw::style::VISIBLE | windows_model::raw::style::POPUP,
+            pid: 4242,
+            process: r"C:\Games\Game.exe".into(),
+            rect: desk.display.rect,
+            ..Default::default()
+        };
+        desk.windows.insert(0, game);
+        let out = w.refresh(&mut desk);
+        let sent = fs(&out);
+        assert_eq!(sent.len(), 1, "{out:?}");
+        assert!(sent[0].0 != 0 && sent[0].1, "in front without the foreground: {out:?}");
+        let game_id = sent[0].0;
+        assert!(fs(&w.refresh(&mut desk)).is_empty(), "sent once");
+        // Deactivate (the Mac switched away): still front-most, no change.
+        w.request(&Body::Deactivate(Deactivate {}), &mut desk);
+        assert!(fs(&w.refresh(&mut desk)).is_empty());
+        // Another window comes on top of it: not in front any more.
+        let mut other = desk.windows.iter().find(|r| r.hwnd == hwnd).unwrap().clone();
+        other.hwnd = 0xc0c0;
+        other.owner = 0;
+        desk.windows.insert(0, other);
+        assert_eq!(fs(&w.refresh(&mut desk)), [(game_id, false)]);
+        // A new host hears the state after its snapshot.
+        desk.windows.retain(|r| r.hwnd != 0xc0c0);
+        w.host_connected(&mut desk);
+        assert_eq!(fs(&w.refresh(&mut desk)), [(game_id, true)]);
+        // The game closes.
+        desk.windows.retain(|r| r.hwnd != 0x9000);
+        assert_eq!(fs(&w.refresh(&mut desk)), [(0, false)]);
     }
 
     #[test]

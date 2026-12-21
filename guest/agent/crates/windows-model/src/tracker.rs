@@ -126,7 +126,7 @@ impl Tracker {
         let now = self.fullscreen_state();
         if now != self.reported {
             self.reported = now;
-            out.push(Body::FullscreenState(FullscreenState { id: now.0, exclusive: now.1 }));
+            out.push(Body::FullscreenState(FullscreenState { id: now.0, exclusive: now.1, in_front: false }));
         }
         out
     }

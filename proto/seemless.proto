@@ -522,6 +522,12 @@ message CursorShape {
 message FullscreenState {
   uint64 id = 1;
   bool exclusive = 2;
+  // The window is in front: the foreground window, or the front-most
+  // reported window in Windows' z-order (the foreground can sit on the
+  // agent's own window after Deactivate, or stay with a launcher that
+  // started the game). Re-sent when it changes. Agent 0.0.32; older agents
+  // leave it false and hosts go by ForegroundChanged alone.
+  bool in_front = 3;
 }
 
 // ---------------------------------------------------------------------------

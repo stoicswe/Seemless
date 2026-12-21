@@ -13,14 +13,20 @@ import Foundation
 /// on the same events, so they agree.
 ///
 /// - Seamless → Game: a fullscreen-class window (`FullscreenState.id`) has
-///   been the guest's foreground window for `enterDelay`.
+///   been in front for `enterDelay`: the guest's foreground window, or the
+///   front-most window by the agent's z-order (`FullscreenState.in_front`,
+///   agent 0.0.32). A game a launcher starts while the Mac has another app
+///   in front can't take Windows' foreground (Windows' foreground lock;
+///   Zen's `Deactivate` gave it to the agent's sink), yet it covers the
+///   screen: Rainbow Six Extraction through FineWine's Play, 2026-12-20.
 /// - Game → Seamless: the window closes or loses fullscreen (the game quit
 ///   or went windowed), or the user leaves macOS full screen. Another window
 ///   taking the foreground doesn't leave: the game keeps its Space, as a
 ///   native Mac game does when the user switches apps.
 /// - The user leaving full screen is respected: the same window doesn't
-///   enter again until it stops being full screen or the user enters full
-///   screen on it again.
+///   enter again until the game resizes it (its rectangle or display mode
+///   changes, or it stops being full screen) or the user enters full screen
+///   on it again (as FineWine's "Mac full screen" does).
 /// - When the game runs at the desktop's own mode (not `exclusive`), Zen asks
 ///   the guest for a display the size of the Mac screen (`resize`). The game
 ///   may take a moment to follow, so losing fullscreen within `resizeGrace`
@@ -39,6 +45,11 @@ public struct ZenGameMode: Sendable, Equatable {
         /// Leave game mode. `restoreDisplay`: ask for the normal Zen display
         /// size again (a resize was asked for on entry).
         case leave(id: UInt64, restoreDisplay: Bool)
+        /// Ask for the normal Zen display size again, game mode not being
+        /// active: the user left full screen earlier (the game kept its
+        /// size meanwhile, as in FineWine) and now the game left full
+        /// screen or closed.
+        case restoreDisplay
         /// Call `tick` after this many seconds.
         case checkAfter(Double)
     }
@@ -49,6 +60,9 @@ public struct ZenGameMode: Sendable, Equatable {
     public private(set) var exclusive = false
     /// The guest's foreground window.
     public private(set) var foreground: UInt64 = 0
+    /// The agent says `fullscreen` is in front (front-most in its z-order,
+    /// or the foreground window). Older agents never set it.
+    public private(set) var inFront = false
     /// Since when `fullscreen` has been in front (candidate for entering).
     private var candidateSince: Double?
     /// The window in game mode, if any.
@@ -63,6 +77,10 @@ public struct ZenGameMode: Sendable, Equatable {
     public private(set) var dismissed: UInt64?
     /// Windows that didn't follow a display resize.
     public private(set) var keepsDisplay: Set<UInt64> = []
+    /// The user left full screen while the display had the game's size: it
+    /// stays so (the game's window keeps its size, now an ordinary Zen
+    /// window) and goes back when the game stops being full screen.
+    public private(set) var owesDisplay = false
 
     public init() {}
 
@@ -70,11 +88,28 @@ public struct ZenGameMode: Sendable, Equatable {
 
     // MARK: Events
 
-    public mutating func fullscreenChanged(id: UInt64, exclusive: Bool, now: Double) -> [Action] {
+    public mutating func fullscreenChanged(id: UInt64, exclusive: Bool, inFront: Bool = false, now: Double) -> [Action] {
+        var out: [Action] = []
         if id != fullscreen, dismissed != nil, dismissed != id { dismissed = nil }
         if id == 0 { dismissed = nil }
+        if dismissed == nil, owesDisplay, active == nil, id != fullscreen {
+            owesDisplay = false
+            out.append(.restoreDisplay)
+        }
+        // The game changed its display mode: a resize of its own.
+        if id != 0, id == dismissed, id == fullscreen, exclusive != self.exclusive { dismissed = nil }
         fullscreen = id
         self.exclusive = id == 0 ? false : exclusive
+        self.inFront = id != 0 && inFront
+        return out + evaluate(now: now)
+    }
+
+    /// The window's rectangle in the guest changed (`WindowUpdated`). Only
+    /// matters after the user left full screen: the game resizing its
+    /// window lets it enter again.
+    public mutating func windowResized(id: UInt64, now: Double) -> [Action] {
+        guard dismissed == id else { return [] }
+        dismissed = nil
         return evaluate(now: now)
     }
 
@@ -86,9 +121,12 @@ public struct ZenGameMode: Sendable, Equatable {
     /// A window closed.
     public mutating func windowRemoved(id: UInt64, now: Double) -> [Action] {
         keepsDisplay.remove(id)
-        if dismissed == id { dismissed = nil }
         var out: [Action] = []
-        if fullscreen == id { fullscreen = 0; exclusive = false }
+        if dismissed == id {
+            dismissed = nil
+            if owesDisplay { owesDisplay = false; out.append(.restoreDisplay) }
+        }
+        if fullscreen == id { fullscreen = 0; exclusive = false; inFront = false }
         if foreground == id { foreground = 0 }
         if active == id { out.append(leave()) }
         out += evaluate(now: now)
@@ -100,9 +138,15 @@ public struct ZenGameMode: Sendable, Equatable {
     public mutating func snapshot(now: Double) -> [Action] {
         fullscreen = 0
         exclusive = false
+        inFront = false
         dismissed = nil
         keepsDisplay = []
-        return evaluate(now: now)
+        // The agent re-sends the game's state: if it is still full screen
+        // and in front it enters again (asking for its size); if not, the
+        // display goes back.
+        let owed = owesDisplay
+        owesDisplay = false
+        return (owed ? [.restoreDisplay] : []) + evaluate(now: now)
     }
 
     /// The timer from `.checkAfter` fired.
@@ -114,6 +158,12 @@ public struct ZenGameMode: Sendable, Equatable {
     public mutating func userLeftFullScreen(id: UInt64, now: Double) -> [Action] {
         guard active == id else { return [] }
         dismissed = id
+        // The game keeps the screen-sized display: putting the display back
+        // would resize its window, which counts as the game resizing it and
+        // would enter again at once. It goes back when the game stops being
+        // full screen (`restoreDisplay`).
+        owesDisplay = owesDisplay || resized
+        resized = false
         return [leave()]
     }
 
@@ -124,7 +174,10 @@ public struct ZenGameMode: Sendable, Equatable {
         dismissed = nil
         candidateSince = nil
         active = id
-        resized = false
+        // The display still has the game's size if the user left earlier:
+        // leaving again later puts it back.
+        resized = owesDisplay
+        owesDisplay = false
         graceUntil = nil
         return []
     }
@@ -155,7 +208,7 @@ public struct ZenGameMode: Sendable, Equatable {
             }
             return [leave()] + evaluate(now: now)
         }
-        guard fullscreen != 0, foreground == fullscreen, dismissed != fullscreen else {
+        guard fullscreen != 0, foreground == fullscreen || inFront, dismissed != fullscreen else {
             candidateSince = nil
             return []
         }
@@ -168,7 +221,10 @@ public struct ZenGameMode: Sendable, Equatable {
         let id = fullscreen
         let resize = !exclusive && !keepsDisplay.contains(id)
         active = id
-        resized = resize
+        // Owed from an earlier user exit: the display has the game's size
+        // already, and leaving puts it back either way.
+        resized = resize || owesDisplay
+        owesDisplay = false
         graceUntil = resize ? now + Self.resizeGrace : nil
         return [.enter(id: id, resize: resize)]
     }
@@ -234,8 +290,27 @@ public struct ZenLetterbox: Sendable, Equatable {
     }
 
     /// The guest display size game mode asks for when the game allows it:
-    /// the whole Mac screen (not just its usable area) at Zen's scaling.
+    /// the whole full-screen Space (not just the usable area) at Zen's
+    /// scaling. Pass `fullScreenArea`, not the screen's frame: on a display
+    /// with a camera housing the Space ends below it.
     public static func guestDisplaySize(forScreen screen: CGSize, pointsPerPixel: CGFloat) -> (width: Int, height: Int) {
         DisplayResize.guestSize(forContent: screen, pixelsPerPoint: 1 / max(pointsPerPixel, 0.25))
+    }
+
+    /// The size of a full-screen window on this screen, in points. On a
+    /// display with a camera housing (`safeAreaTop` > 0) macOS puts
+    /// full-screen windows below it: 1512×949 of 1512×982 on a 14-inch
+    /// MacBook Pro, measured with CGWindowList; the band it leaves is the
+    /// menu bar's height (`frame.maxY − visibleFrame.maxY`, 33 pt), one more
+    /// than `safeAreaInsets.top` (32). If the menu bar hides itself (no
+    /// band in `visibleFrame`), `safeAreaTop` rounded up plus one. Windows
+    /// must see this size, or its picture is letterboxed into it and, for a
+    /// game that keeps the whole display, clicks land low (FineWine,
+    /// docs/project-information/23 "camera housing").
+    public static func fullScreenArea(frame: CGRect, visibleFrame: CGRect, safeAreaTop: CGFloat) -> CGSize {
+        guard safeAreaTop > 0 else { return frame.size }
+        let menuBar = frame.maxY - visibleFrame.maxY
+        let band = menuBar > safeAreaTop - 1e-6 ? menuBar : safeAreaTop.rounded(.up) + 1
+        return CGSize(width: frame.width, height: max(frame.height - band, 1))
     }
 }

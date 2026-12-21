@@ -83,9 +83,20 @@ public struct AppHostIdentity: Sendable, Equatable, Hashable {
         return s.isEmpty ? fallbackName : s
     }
 
-    /// The host bundle's `Info.plist`.
-    public var infoPlist: [String: Any] {
-        [
+    /// The host bundle's `Info.plist` (as for a program that isn't a game).
+    public var infoPlist: [String: Any] { infoPlist(game: false) }
+
+    /// macOS turns Game Mode on for an app whose bundle says it is a game,
+    /// while one of its windows is in a full-screen Space (FineWine,
+    /// docs/project-information/23 "Game Mode"; check with Xcode's
+    /// `gamepolicyctl game-mode status`). It reads the category when the app
+    /// starts.
+    public static let gameCategory = "public.app-category.games"
+
+    /// The host bundle's `Info.plist`. `game`: the program is a game
+    /// (`AppHostGames`): the bundle carries the games category.
+    public func infoPlist(game: Bool) -> [String: Any] {
+        var plist: [String: Any] = [
             "CFBundleIdentifier": bundleIdentifier,
             "CFBundleName": displayName,
             "CFBundleDisplayName": displayName,
@@ -102,6 +113,68 @@ public struct AppHostIdentity: Sendable, Equatable, Hashable {
             "SeemlessAppHostVM": vm,
             "SeemlessAppHostAppKey": appKey,
         ]
+        if game { plist["LSApplicationCategoryType"] = Self.gameCategory }
+        return plist
+    }
+}
+
+// MARK: - Games
+
+/// The programs of one VM known to be games, so their hosts start with the
+/// games category (`AppHostIdentity.infoPlist(game:)`) and get macOS Game
+/// Mode in full screen. macOS reads the category when an app starts, so a
+/// host must know before it launches:
+/// - a program whose window entered game mode before (recorded here, in
+///   `app-hosts/<vm>/games.json`, kept across runs), or
+/// - a program whose window is the agent's fullscreen window when its host
+///   launches (a game that opens straight into full screen).
+/// A game that showed another window first (a splash, a launcher window)
+/// and only then went full screen runs its first time without Game Mode;
+/// from then on it is recorded.
+public struct AppHostGames: Sendable, Equatable, Codable {
+    public private(set) var keys: Set<String> = []
+    public static let fileName = "games.json"
+    public static let maxKeys = 512
+
+    public init() {}
+
+    static func normalized(_ key: String) -> String { key.lowercased() }
+
+    public func contains(_ key: String) -> Bool { keys.contains(Self.normalized(key)) }
+
+    /// Records a game. False when it was known already (or the list is full).
+    @discardableResult
+    public mutating func insert(_ key: String) -> Bool {
+        let k = Self.normalized(key)
+        guard !k.isEmpty, !keys.contains(k), keys.count < Self.maxKeys else { return false }
+        keys.insert(k)
+        return true
+    }
+
+    public static func url(vm: String, layout: StorageLayout) -> URL {
+        layout.appHosts(vm: vm).appending(path: fileName)
+    }
+
+    /// A missing or unreadable file is an empty list.
+    public static func load(vm: String, layout: StorageLayout) -> AppHostGames {
+        guard let data = try? Data(contentsOf: url(vm: vm, layout: layout)),
+              let games = try? JSONDecoder().decode(AppHostGames.self, from: data) else { return AppHostGames() }
+        var out = AppHostGames()
+        for k in games.keys.prefix(maxKeys) { out.insert(k) }
+        return out
+    }
+
+    public func save(vm: String, layout: StorageLayout) throws {
+        let u = Self.url(vm: vm, layout: layout)
+        try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try enc.encode(self).write(to: u, options: .atomic)
+    }
+
+    /// Whether the host about to launch for `key` is a game's.
+    public func isGame(_ key: String, fullscreenWindow: ZenWindowInfo?) -> Bool {
+        contains(key) || fullscreenWindow.map { Self.normalized($0.appKey) == Self.normalized(key) } == true
     }
 }
 
@@ -123,7 +196,7 @@ public enum AppHostBundle {
     }
 
     /// Makes sure the bundle exists and matches `identity` and `executable`.
-    public static func ensure(_ identity: AppHostIdentity, executable: URL, layout: StorageLayout) throws -> Result {
+    public static func ensure(_ identity: AppHostIdentity, executable: URL, layout: StorageLayout, game: Bool = false) throws -> Result {
         let fm = FileManager.default
         let url = identity.bundleURL(in: layout)
         let contents = url.appending(path: "Contents", directoryHint: .isDirectory)
@@ -134,7 +207,7 @@ public enum AppHostBundle {
         var changed = false
 
         let plistURL = contents.appending(path: "Info.plist")
-        let plist = try PropertyListSerialization.data(fromPropertyList: identity.infoPlist, format: .xml, options: 0)
+        let plist = try PropertyListSerialization.data(fromPropertyList: identity.infoPlist(game: game), format: .xml, options: 0)
         if (try? Data(contentsOf: plistURL)) != plist {
             try plist.write(to: plistURL, options: .atomic)
             changed = true

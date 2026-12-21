@@ -519,8 +519,11 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
             // Untrusted: only a window the model knows can be the game.
             let id = model.windows[f.id] != nil ? f.id : 0
             if Self.stats { NSLog("Zen %@: fullscreen window %llu (exclusive %d)", vm, id, f.exclusive ? 1 : 0) }
-            gameActions(gameMode.fullscreenChanged(id: id, exclusive: f.exclusive, now: now))
+            if Self.stats { NSLog("Zen %@: fullscreen window in front %d", vm, f.inFront ? 1 : 0) }
+            gameActions(gameMode.fullscreenChanged(id: id, exclusive: f.exclusive, inFront: f.inFront, now: now))
         case .windowAdded(let a): stack.raise(a.window.id)   // new windows open on top
+        case .windowUpdated(let u) where u.changed.contains(.rect):
+            gameActions(gameMode.windowResized(id: u.window.id, now: now))
         case .windowRemoved(let r):
             stack.remove(r.id)
             atlas.remove(r.id)
@@ -620,6 +623,9 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
                 if restore { requestDisplaySize() }
                 // A closed window just closes (its Space goes with it).
                 if model.windows[id] != nil { windows[id]?.leaveGameMode(geometry: geometry) }
+            case .restoreDisplay:
+                NSLog("Zen %@: the game left full screen after the user did: display back", vm)
+                requestDisplaySize()
             }
         }
     }
@@ -810,7 +816,7 @@ final class ZenSession: NSObject, ZenInputSink, ZenWindowBehavior, NSWindowDeleg
                 if Self.stats { NSLog("Zen %@: the guest kept %dx%d after asking for %dx%d: no game resize", vm, geometry.guestWidth, geometry.guestHeight, last.width, last.height) }
                 return
             }
-            size = GuestDisplayTarget.gameSize(options.resolution, screen: screen.frame.size, pointsPerPixel: geometry.pointsPerPixel)
+            size = GuestDisplayTarget.gameSize(options.resolution, screen: screen.fullScreenArea, pointsPerPixel: geometry.pointsPerPixel)
             mm = (0, 0)
         }
         if let last = lastDisplayRequest, last == size { return }

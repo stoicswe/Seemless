@@ -57,13 +57,18 @@ public struct ZenWindowInfo: Sendable, Equatable {
     public var hasAlpha: Bool
     public var iconID: UInt64
 
-    /// Shown as its own Zen window in Z1: app windows and dialogs that are
-    /// not minimised and have a visible area. Menus, tooltips and other
-    /// transients become non-activating panels in Z5.
+    /// Shown as its own Zen window in Z1: app windows, dialogs and splash
+    /// screens that are not minimised and have a visible area. Menus,
+    /// tooltips and other transients become non-activating panels in Z5.
+    /// A splash (the agent's `splash`: the only, frameless window of a
+    /// program that is still starting) counts as the app's window: before
+    /// 2026-12-20 it showed nowhere, so a game compiling its shaders behind
+    /// an "Optimizing shaders" splash had no window in Zen and no host
+    /// (Rainbow Six Extraction through FineWine's Play).
     public var isMirrored: Bool {
         guard !rect.isEmpty, state != .minimized else { return false }
         switch kind {
-        case .normal, .dialog, .unspecified: return true
+        case .normal, .dialog, .splash, .unspecified: return true
         default: return false
         }
     }
@@ -95,7 +100,7 @@ extension ZenWindowInfo {
         if isMirrored { return true }
         guard state == .minimized else { return false }
         switch kind {
-        case .normal, .dialog, .unspecified: return true
+        case .normal, .dialog, .splash, .unspecified: return true
         default: return false
         }
     }

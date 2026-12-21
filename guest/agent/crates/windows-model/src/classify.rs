@@ -14,7 +14,8 @@
 //!    - `WS_EX_NOACTIVATE` without `WS_EX_APPWINDOW` → `popup`.
 //!    - Unowned, no caption and no sizing frame (a system menu or minimise
 //!      box may stay, as SDL's full-screen windows keep), covering display 1
-//!      exactly → `normal` + fullscreen (game mode, WP7.1).
+//!      (exactly, or reaching past its edges, as Windows' own full-screen
+//!      detection allows; 0.0.32) → `normal` + fullscreen (game mode, WP7.1).
 //!    - Unowned `WS_POPUP` with no caption, frame, system menu, minimise box
 //!      or `WS_EX_APPWINDOW` ("frameless"):
 //!      - else the only candidate window of its process → `splash` (it has
@@ -160,6 +161,14 @@ pub fn classify(windows: &[RawWindow], display: &Display, rules: &Rules) -> Vec<
     out
 }
 
+/// `outer` covers all of `inner` (a game window may reach past the display's
+/// edges; Windows counts such a window as full screen too).
+fn covers(outer: &Rect, inner: &Rect) -> bool {
+    let (ox2, oy2) = (outer.x as i64 + outer.w as i64, outer.y as i64 + outer.h as i64);
+    let (ix2, iy2) = (inner.x as i64 + inner.w as i64, inner.y as i64 + inner.h as i64);
+    !inner.is_empty() && outer.x <= inner.x && outer.y <= inner.y && ox2 >= ix2 && oy2 >= iy2
+}
+
 fn is_dialog_class(w: &RawWindow) -> bool {
     w.class == DIALOG_CLASS
 }
@@ -207,7 +216,7 @@ fn classify_one(w: &RawWindow, display: &Display, rules: &Rules) -> Class {
         && !w.has_caption()
         && !w.has(style::THICKFRAME)
         && !w.minimized()
-        && rect == display.rect;
+        && covers(&rect, &display.rect);
 
     let kind = rule_kind.unwrap_or_else(|| {
         if w.has_ex(ex_style::NOACTIVATE) && !appwindow {
@@ -343,7 +352,15 @@ mod tests {
         assert!(!classify(&[game.clone()], &DISPLAY, &Rules::defaults())[0].mirrored().unwrap().fullscreen);
         game.rect = DISPLAY.rect;
         game.style |= style::CAPTION;
-        assert!(!classify(&[game], &DISPLAY, &Rules::defaults())[0].mirrored().unwrap().fullscreen);
+        assert!(!classify(&[game.clone()], &DISPLAY, &Rules::defaults())[0].mirrored().unwrap().fullscreen);
+        // Reaching past the display on every side still covers it.
+        let mut over = game.clone();
+        over.style &= !style::CAPTION;
+        over.rect = Rect::new(DISPLAY.rect.x - 8, DISPLAY.rect.y - 8, DISPLAY.rect.w + 16, DISPLAY.rect.h + 16);
+        assert!(classify(&[over.clone()], &DISPLAY, &Rules::defaults())[0].mirrored().unwrap().fullscreen);
+        // ... but not if it leaves a strip of the display uncovered.
+        over.rect.x += 9;
+        assert!(!classify(&[over], &DISPLAY, &Rules::defaults())[0].mirrored().unwrap().fullscreen);
         // A maximised sizable window is not full screen either.
         let mut max = w(2, "Main", OVERLAPPED);
         max.rect = DISPLAY.rect;

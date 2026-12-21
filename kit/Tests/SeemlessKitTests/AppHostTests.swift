@@ -107,6 +107,63 @@ private func png(width: Int, height: Int) -> Data {
         #expect(try AppHostBundle.ensure(id, executable: exe, layout: layout).changed)
     }
 
+    @Test func gamesGetTheGamesCategory() throws {
+        let id = AppHostIdentity(vm: "vm1", appKey: "c:\\games\\fullscreentest.exe")
+        #expect(id.infoPlist["LSApplicationCategoryType"] == nil)
+        #expect(id.infoPlist(game: true)["LSApplicationCategoryType"] as? String == "public.app-category.games")
+        let dir = try tempDir("slgame")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let layout = StorageLayout(root: dir)
+        let exe = dir.appending(path: "Seemless")
+        try FileManager.default.copyItem(at: URL(filePath: "/usr/bin/true"), to: exe)
+        _ = try AppHostBundle.ensure(id, executable: exe, layout: layout)
+        // Becoming a game rewrites the plist (and so asks for signing again).
+        let game = try AppHostBundle.ensure(id, executable: exe, layout: layout, game: true)
+        #expect(game.changed)
+        let plist = try #require(NSDictionary(contentsOf: game.url.appending(path: "Contents/Info.plist")))
+        #expect(plist["LSApplicationCategoryType"] as? String == AppHostIdentity.gameCategory)
+        #expect(try AppHostBundle.ensure(id, executable: exe, layout: layout, game: true).changed == false)
+    }
+
+    @Test func theGamesListIsKeptPerVM() throws {
+        let dir = try tempDir("slgames")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let layout = StorageLayout(root: dir)
+        #expect(AppHostGames.load(vm: "vm1", layout: layout).keys.isEmpty)
+        var g = AppHostGames()
+        let added = g.insert("C:\\Games\\R6X.exe")
+        let again = g.insert("c:\\games\\r6x.exe")
+        let empty = g.insert("")
+        #expect(added)
+        #expect(!again, "keys compare without case, as Windows paths do")
+        #expect(!empty)
+        try g.save(vm: "vm1", layout: layout)
+        let back = AppHostGames.load(vm: "vm1", layout: layout)
+        #expect(back.contains("c:\\games\\R6X.EXE"))
+        #expect(!AppHostGames.load(vm: "vm2", layout: layout).contains("c:\\games\\r6x.exe"))
+        // A garbled file is an empty list.
+        try Data("{".utf8).write(to: AppHostGames.url(vm: "vm1", layout: layout))
+        #expect(AppHostGames.load(vm: "vm1", layout: layout).keys.isEmpty)
+        // Bounded.
+        var big = AppHostGames()
+        for i in 0..<(AppHostGames.maxKeys + 5) { big.insert("c:\\g\\\(i).exe") }
+        #expect(big.keys.count == AppHostGames.maxKeys)
+    }
+
+    @Test func aHostIsAGameIfRecordedOrItsWindowIsFullScreen() {
+        var g = AppHostGames()
+        g.insert("c:\\a\\known.exe")
+        #expect(g.isGame("C:\\A\\KNOWN.EXE", fullscreenWindow: nil))
+        var w = ZenWindowInfo(id: 4, ownerID: 0, kind: .normal, rect: GuestRect(x: 0, y: 0, width: 1512, height: 949),
+                              fullRect: GuestRect(x: 0, y: 0, width: 1512, height: 949), title: "", appKey: "d:\\fullscreentest.exe",
+                              pid: 1, state: .normal, resizable: false, topmost: false, hasAlpha: false, iconID: 0)
+        #expect(g.isGame("d:\\fullscreentest.exe", fullscreenWindow: w))
+        #expect(!g.isGame("c:\\windows\\notepad.exe", fullscreenWindow: w))
+        w.appKey = "x"
+        #expect(!g.isGame("d:\\fullscreentest.exe", fullscreenWindow: w))
+        #expect(!g.isGame("d:\\fullscreentest.exe", fullscreenWindow: nil))
+    }
+
     @Test func launchArgumentsRoundTripAndAreChecked() throws {
         let launch = AppHostLaunch(vm: "wp42", appKey: "c:\\windows\\notepad.exe", runDirectory: "/r", agentSocket: "/tmp/a.agent",
                                    qmpSocket: "/tmp/a.qmp", pointsPerPixel: 0.5, activate: true, parentPID: 42)

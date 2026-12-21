@@ -115,6 +115,21 @@ private func window(_ id: UInt64, _ x: Int32, _ y: Int32, _ w: UInt32, _ h: UInt
         #expect(m.mirrored.map(\.id) == [1, 2])
     }
 
+    // Rainbow Six Extraction's "Optimizing shaders" splash (2026-12-20)
+    // never showed in Zen: `splash` was neither an app window nor a
+    // transient. It is its program's window now (and starts its host).
+    @Test func aSplashIsShownAsTheAppsWindow() {
+        var m = ZenWindowModel(bounds: display)
+        _ = m.apply(.windowSnapshot(.with { $0.windows = [
+            window(1, 300, 200, 640, 360, title: "Optimizing shaders", kind: .splash),
+            window(2, 0, 0, 100, 100, kind: .splash, state: .minimized),
+        ] }))
+        #expect(m.mirrored.map(\.id) == [1])
+        #expect(m.windows[1]!.isOpenAppWindow && m.windows[2]!.isOpenAppWindow)
+        #expect(m.hasOpenAppWindows)
+        #expect(AppHostPlan.openApps(m.windows, order: m.order).keys.count == 1)
+    }
+
     // Owner, 2026-12-19: with the atlas on, Notepad's File/Edit/View menus
     // (owned `PopupWindowSiteBridge` windows, kind popup) never appeared:
     // each atlas slot holds one window, so transients need their own.

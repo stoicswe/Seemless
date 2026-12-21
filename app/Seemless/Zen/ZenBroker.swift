@@ -68,6 +68,9 @@ final class ZenBroker {
         var app: NSRunningApplication?
     }
     private var hosts: [String: Host] = [:]
+    /// Programs known to be games: their hosts get the games category, so
+    /// macOS Game Mode turns on in full screen (`AppHostGames`).
+    private lazy var games = AppHostGames.load(vm: vm, layout: layout)
     /// Whether `pid` is one of this VM's per-app hosts (the clipboard bridge's "frontmost VM").
     func hostsProcess(_ pid: pid_t) -> Bool { hosts.values.contains { $0.app?.processIdentifier == pid } }
     /// Launches in progress, so a quick quit/relaunch doesn't double up.
@@ -276,10 +279,12 @@ final class ZenBroker {
             gameActions(gameMode.snapshot(now: now))
         case .windowRemoved(let r):
             gameActions(gameMode.windowRemoved(id: r.id, now: now))
+        case .windowUpdated(let u) where u.changed.contains(.rect):
+            gameActions(gameMode.windowResized(id: u.window.id, now: now))
         case .windowAdded, .windowUpdated: break
         case .fullscreenState(let f):
             let id = model.windows[f.id] != nil ? f.id : 0
-            gameActions(gameMode.fullscreenChanged(id: id, exclusive: f.exclusive, now: now))
+            gameActions(gameMode.fullscreenChanged(id: id, exclusive: f.exclusive, inFront: f.inFront, now: now))
             return
         case .foregroundChanged(let f):
             gameActions(gameMode.foregroundChanged(id: f.id, now: now))
@@ -359,9 +364,13 @@ final class ZenBroker {
             do {
                 guard let exe = Bundle.main.executableURL else { throw AppHostError.badLaunch("no executable") }
                 await prefetchIcon(identity)
+                // Decided as late as possible: the agent's FullscreenState
+                // follows the window's WindowAdded.
+                let game = games.isGame(key, fullscreenWindow: gameMode.fullscreen != 0 ? model.windows[gameMode.fullscreen] : nil)
+                if game { NSLog("Zen %@: %@ starts as a game (Game Mode in full screen)", vm, identity.displayName) }
                 // Writing and signing touch the disk (codesign runs ~0.1 s): off the main actor.
                 let bundle = try await Task.detached {
-                    let r = try AppHostBundle.ensure(identity, executable: exe, layout: layout)
+                    let r = try AppHostBundle.ensure(identity, executable: exe, layout: layout, game: game)
                     if r.changed { try AppHostBundle.sign(r.url) }
                     return r.url
                 }.value
@@ -513,9 +522,21 @@ final class ZenBroker {
             case .enter(let id, let resize):
                 NSLog("Zen %@: game mode for window %llu%@", vm, id, resize ? ": asking for the screen's size" : "")
                 if resize { requestDisplaySize() }
+                // Its host starts as a game from now on. A running host keeps
+                // its category (macOS read it at launch; re-signing a running
+                // bundle is not safe): the next launch has it.
+                if let key = model.windows[id]?.appKey, games.insert(key) {
+                    NSLog("Zen %@: %@ recorded as a game", vm, AppHostIdentity.displayName(forAppKey: key))
+                    do { try games.save(vm: vm, layout: layout) } catch {
+                        NSLog("Zen %@: couldn't save the games list: %@", vm, String(describing: error))
+                    }
+                }
             case .leave(let id, let restore):
                 NSLog("Zen %@: game mode ends for window %llu", vm, id)
                 if restore { requestDisplaySize() }
+            case .restoreDisplay:
+                NSLog("Zen %@: the game left full screen after the user did: display back", vm)
+                requestDisplaySize()
             }
         }
     }
@@ -548,7 +569,7 @@ final class ZenBroker {
                 NSLog("Zen %@: the guest kept %dx%d after asking for %dx%d: no game resize", vm, model.bounds.width, model.bounds.height, last.width, last.height)
                 return
             }
-            size = GuestDisplayTarget.gameSize(resolution, screen: screen.frame.size, pointsPerPixel: pointsPerPixel)
+            size = GuestDisplayTarget.gameSize(resolution, screen: screen.fullScreenArea, pointsPerPixel: pointsPerPixel)
             mm = (0, 0)
             NSLog("Zen %@: asking for a %dx%d display for the game (now %dx%d)", vm, size.width, size.height, model.bounds.width, model.bounds.height)
         }

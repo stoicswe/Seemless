@@ -4,6 +4,14 @@ import MetalFX
 import QuartzCore
 import SeemlessKit
 
+extension NSScreen {
+    /// What a full-screen window gets on this screen: the part below the
+    /// camera housing, if there is one (`ZenLetterbox.fullScreenArea`).
+    var fullScreenArea: CGSize {
+        ZenLetterbox.fullScreenArea(frame: frame, visibleFrame: visibleFrame, safeAreaTop: safeAreaInsets.top)
+    }
+}
+
 /// One Windows top-level window shown as a chrome-less Mac window
 /// (docs/05 "The Zen window"): no title bar, no traffic lights; the Windows
 /// app's own frame and buttons are the window.
